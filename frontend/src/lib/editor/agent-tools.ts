@@ -35,7 +35,7 @@ import { canVerifyFree, verifyCost, verifyFinalAudio } from './verify-audio';
 import { installGoogleFont, listFonts } from './fonts';
 import { KIT_CATALOG, KitError, KitInputSchema, buildKitPiece, changeZones, designCover } from './kit/kit';
 import { loadBrands } from './kit/brands';
-import { ensureLocal, findItem, libraryForClaude, LibrarySearchSchema, loadLibrary, materializeLibraryRefs } from './audio-library';
+import { addClaudeAudio, AUDIO_KINDS, captureClaudeAudio, ensureLocal, findItem, libraryForClaude, LibrarySearchSchema, loadLibrary, materializeLibraryRefs } from './audio-library';
 import { fontsDir } from './media';
 import { totalDuration } from './timeline';
 import { FONT_SUGGESTIONS, SUBTITLE_STYLES } from '@/config/editor-looks';
@@ -622,6 +622,29 @@ const bibliotecaAudio = tool({
         ? {}
         : { nota: 'No hay nada con esos filtros: quita alguno, prueba otra etiqueta del vocabulario (llama sin texto ni etiquetas) o usa los efectos y la música generados por la app (catalogo_edicion).' }),
     };
+  },
+});
+
+const guardarEnBiblioteca = tool({
+  name: 'guardar_en_biblioteca',
+  description:
+    'Suma a la biblioteca de audio DEL EQUIPO un audio que bajaste de internet (origen «descargado», va a «agregados por claude») o que creaste tú (origen «creado», va a «creados por claude»), para que sirva en otros videos. Ponle nombre claro, tipo, etiquetas (ánimo/categoría del vocabulario de biblioteca_audio) y nota de uso; con descargado, la fuente (URL o sitio). Los audios propios que uses en el plan se guardan solos al llamar a dirigir_edicion; usa esta herramienta para hacerlo bien etiquetado (o para guardar uno que no usaste). No guardes recortes de audios que ya están en la biblioteca. $0.',
+  schema: z.object({
+    archivo: z.string().min(1).max(300),
+    origen: z.enum(['descargado', 'creado']),
+    nombre: z.string().max(80).optional(),
+    tipo: z.enum(AUDIO_KINDS).optional(),
+    etiquetas: z.array(z.string().max(30)).max(8).optional(),
+    nota: z.string().max(300).optional(),
+    fuente: z.string().max(300).optional(),
+  }),
+  run: async (editId, input) => {
+    const carpeta = (await getEdit(editId)).carpeta;
+    const abs = path.resolve(carpeta, input.archivo);
+    if (!abs.startsWith(path.resolve(carpeta) + path.sep)) throw new AgentToolError('El archivo tiene que estar dentro de la carpeta de la edición.');
+    const it = await addClaudeAudio(abs, input);
+    if (!it) return { ok: false, nota: 'No se guardó: no es un audio válido, ya está en la biblioteca (misma huella) o es un recorte de un audio de la biblioteca.' };
+    return { ok: true, ref: `biblioteca:${it.id}`, nombre: it.nombre, carpeta: it.pack, tipo: it.tipo, etiquetas: it.etiquetas };
   },
 });
 
@@ -1260,8 +1283,11 @@ const dirigirEdicion = tool({
     const lib = await musicDir();
     if (!borrar) {
       // «biblioteca:<id>» → copia en la carpeta de la edición
-      const probs = await materializeLibraryRefs((await getEdit(editId)).carpeta, plan);
+      const carpeta = (await getEdit(editId)).carpeta;
+      const probs = await materializeLibraryRefs(carpeta, plan);
       if (probs.length) throw new AgentToolError(`El plan tiene problemas, corrígelos y vuelve a mandarlo:\n${probs.join('\n')}`);
+      // Los audios propios que use (bajados o creados por Claude) se suman a la biblioteca del equipo
+      captureClaudeAudio(carpeta, plan);
     }
     const { edit } = await updateEdit(editId, (p) => {
       assertIdle(p);
@@ -1309,7 +1335,7 @@ const dirigirEdicion = tool({
   },
 });
 
-export const EDITOR_AGENT_TOOLS: AgentTool[] = [verManual, aprenderDelFeedback, catalogoEdicion, bibliotecaAudio, beatsMusica, kitGrafico, zonasDeCambio, marcasTool, disenarPortada, pistaPersona, analizarImagen, crearVariante, exportarRedes, textoPost, puntuarBorrador, registrarMetricas, mejorHora, analizarReferencia, guardarReferencia, referenciasTool, pedirAprobacion, costoVozIdioma, vocesTool, corregirPalabra, doblarVideo, vocesDeFondo, estandarMarca, usarMarca, cortarPalabras, instalarFuente, verificarAudioFinal, dirigirEdicion, verFeedback, tomarFeedback, responderFeedback, verEdicion, palabrasBorrador, escucharAudio, cambiarPerfil, cambiarGuion, planearGraficos, renderizar, esperarRender, revisarHtmlVideo, renderizarHtmlVideo, publicarBorrador];
+export const EDITOR_AGENT_TOOLS: AgentTool[] = [verManual, aprenderDelFeedback, catalogoEdicion, bibliotecaAudio, guardarEnBiblioteca, beatsMusica, kitGrafico, zonasDeCambio, marcasTool, disenarPortada, pistaPersona, analizarImagen, crearVariante, exportarRedes, textoPost, puntuarBorrador, registrarMetricas, mejorHora, analizarReferencia, guardarReferencia, referenciasTool, pedirAprobacion, costoVozIdioma, vocesTool, corregirPalabra, doblarVideo, vocesDeFondo, estandarMarca, usarMarca, cortarPalabras, instalarFuente, verificarAudioFinal, dirigirEdicion, verFeedback, tomarFeedback, responderFeedback, verEdicion, palabrasBorrador, escucharAudio, cambiarPerfil, cambiarGuion, planearGraficos, renderizar, esperarRender, revisarHtmlVideo, renderizarHtmlVideo, publicarBorrador];
 
 export function editorAgentToolsManifest() {
   return EDITOR_AGENT_TOOLS.map((t) => ({

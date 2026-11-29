@@ -280,6 +280,7 @@ export const CAPABILITIES_RADAR: Array<{ titulo: string; items: string[] }> = [
     items: [
       'Cuadrícula de beats de la música (generada: exacta; archivo: detectada): cortes, punch y entradas en el beat; cambios grandes al inicio de compás; impactos en los golpes. El informe de ritmo avisa si los cortes no caen en el beat.',
       'Biblioteca de audio del equipo (pestaña «Audio», compartida): música, efectos, ambientes y audios virales reales con etiquetas de ánimo, colección y categoría, BPM y nota de uso; búsqueda por etiquetas, BPM y duración (biblioteca_audio); se usan como «biblioteca:<id>».',
+      'Si en la biblioteca no hay nada acorde: efectos, música y ambientes generados por la app, o audio libre bajado de internet; lo que Claude baja o crea y usa se suma solo a la biblioteca («agregados por claude» / «creados por claude», también con guardar_en_biblioteca).',
       'Medidas de la biblioteca: «golpes» de cada efecto (si hay varios es un paquete) y su silencio inicial, y «entradaFuerte» de cada tema (segundo donde entra la parte fuerte, para usarlo con inicioArchivo).',
       'Efectos de archivo con precisión: desde/duracion para tomar UN golpe de un paquete y alinear inicio (salta el silencio inicial) | golpe (el punto fuerte cae en el segundo pedido: whoosh en el corte) | final (termina en el segundo pedido: riser en la revelación).',
       'Los efectos reales se igualan por cómo suenan, no por su pico, y su nivel se fija en el plan con efectosBajoVozDb (8–10 dB bajo la voz en videos virales, 12–16 en tono sobrio).',

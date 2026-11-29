@@ -580,3 +580,91 @@ export async function analyzeAudio(file: string, tipo: AudioKind): Promise<Pick<
   }
   return { golpes, silencioInicial: Math.round(silencio * W * 100) / 100 };
 }
+
+// ── Audios que Claude baja de internet o crea ────────────────────────────────
+
+export type ClaudeAudioOrigin = 'descargado' | 'creado';
+const CLAUDE_FOLDER: Record<ClaudeAudioOrigin, { key: string; pack: string }> = {
+  descargado: { key: 'audio/agregados-por-claude', pack: 'Agregados por Claude' },
+  creado: { key: 'audio/creados-por-claude', pack: 'Creados por Claude' },
+};
+
+/**
+ * Añade a la biblioteca un audio que Claude bajó de internet («agregados por claude») o creó
+ * («creados por claude»). Sin duplicados (huella); se saltan los recortes de audios que ya están
+ * en la biblioteca (Claude los nombra con el id del original). Devuelve el audio o null si se saltó.
+ */
+export async function addClaudeAudio(
+  file: string,
+  o: { origen: ClaudeAudioOrigin; nombre?: string; tipo?: AudioKind; etiquetas?: string[]; nota?: string; fuente?: string }
+): Promise<LibraryItem | null> {
+  const ext = path.extname(file).toLowerCase();
+  if (!LIBRARY_EXT[ext] || !fsSync.existsSync(file)) return null;
+  const { biblioteca } = await loadLibrary();
+  const base = path.basename(file, ext);
+  if (biblioteca.items.some((it) => it.id === base)) return null; // recorte de un audio de la biblioteca
+  const huella = await fileHash(file);
+  if (biblioteca.items.some((it) => it.huella === huella && it.estado === 'activa')) return null;
+  const info = await probeMedia(file).catch(() => null);
+  const duracion = Math.round((info?.duration ?? 0) * 100) / 100;
+  if (!duracion) return null;
+  const tipo = o.tipo ?? (duracion <= 20 ? 'efecto' : 'musica');
+  const folder = CLAUDE_FOLDER[o.origen];
+  const id = `a${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  const safe = base.replace(/[^\p{L}\p{N} ._-]+/gu, '-').slice(0, 80) || id;
+  const key = `${folder.key}/${safe}-${id.slice(1, 5)}${ext}`;
+  const item: LibraryItem = {
+    id,
+    nombre: (o.nombre?.trim() || nameFromKey(base)).slice(0, 80),
+    tipo,
+    etiquetas: mergeTags(o.etiquetas ?? [], [folder.pack.toLowerCase()]).slice(0, 12),
+    licencia: o.origen === 'descargado' ? (o.fuente ? `Descargado por Claude de ${o.fuente}` : 'Descargado por Claude') : 'Creado por Claude',
+    ...(o.fuente ? { fuente: o.fuente } : {}),
+    ...(o.nota ? { nota: o.nota.slice(0, 300) } : {}),
+    pack: folder.pack,
+    ...(feedbackConfigured() ? { clave: key } : {}),
+    huella,
+    duracion,
+    ext,
+    bytes: fsSync.statSync(file).size,
+    subidoPor: 'Claude',
+    fecha: new Date().toISOString(),
+    estado: 'activa',
+  };
+  if (tipo === 'musica') {
+    const b = await detectBeats(file, 0, Math.min(90, duracion)).catch(() => null);
+    if (b && (b.confianza ?? 0) >= 0.3) item.bpm = Math.round(b.bpm);
+  }
+  Object.assign(item, await analyzeAudio(file, tipo).catch(() => ({})));
+  await fs.mkdir(localDir(), { recursive: true });
+  await fs.copyFile(file, localItemPath(item));
+  if (feedbackConfigured()) await putFile(key, file, LIBRARY_EXT[ext], { nombre: encodeURIComponent(item.nombre) });
+  await updateLibrary((l) => {
+    if (!l.items.some((x) => x.huella === huella && x.estado === 'activa')) l.items.push(item);
+  });
+  return item;
+}
+
+/**
+ * Red de seguridad al guardar el plan de Claude: cada audio PROPIO de la edición que use (sonidos,
+ * música o ambientes con un archivo de su carpeta, no de la biblioteca) se suma a la biblioteca.
+ * Rutas con «descarg/download/internet/web» = descargado; si no, creado. En segundo plano.
+ */
+export function captureClaudeAudio(carpeta: string, plan: { sonidos?: Array<{ tipo: string; archivo?: string }>; musica?: { modo: string; archivo?: string }; ambientes?: Array<{ tipo: string; archivo?: string }> }) {
+  const refs = new Set<string>();
+  for (const s of plan.sonidos ?? []) if (s.tipo === 'archivo' && s.archivo) refs.add(s.archivo);
+  if (plan.musica?.modo === 'archivo' && plan.musica.archivo) refs.add(plan.musica.archivo);
+  for (const a of plan.ambientes ?? []) if (a.archivo) refs.add(a.archivo);
+  const files = [...refs]
+    // Los de la biblioteca ya están dentro (biblioteca:<id> o su copia en biblioteca/)
+    .filter((r) => !REF.test(r) && !r.replace(/\\/g, '/').startsWith('biblioteca/'))
+    .map((r) => path.resolve(/*turbopackIgnore: true*/ carpeta, r))
+    .filter((abs) => abs.startsWith(path.resolve(/*turbopackIgnore: true*/ carpeta) + path.sep));
+  if (!files.length) return;
+  void (async () => {
+    for (const abs of files) {
+      const origen: ClaudeAudioOrigin = /descarg|download|internet|web/i.test(path.relative(carpeta, abs)) ? 'descargado' : 'creado';
+      await addClaudeAudio(abs, { origen }).catch((err) => console.warn('[audio] No se pudo guardar en la biblioteca:', err instanceof Error ? err.message : err));
+    }
+  })();
+}
