@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Pencil, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { Batch, BatchItemState, BatchPreview } from '@/lib/editor/batch';
 import { FolderPickerModal } from '@/components/material/FolderPickerModal';
@@ -500,6 +500,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
                 ))}
               </div>
             )}
+            <p className="text-[11px] text-fg-subtle">Para darle a un proyecto su propio prompt, estilo o marca, pulsa «Prompt, estilo y marca» en su fila.</p>
             <div className="desktop-scroll max-h-80 divide-y divide-line overflow-y-auto rounded-lg border border-line">
               {v0.videos.map((v) => {
                 const a = ajuste(f, v.nombre);
@@ -522,13 +523,19 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
                       {v.problema ? (
                         <span className="text-rose-600 dark:text-rose-400">{v.problema}</span>
                       ) : (
-                        <button type="button" onClick={() => setAjuste(fi, v.nombre, { abierto: !a.abierto })} className="text-[11px] text-fg-muted underline-offset-2 hover:text-fg hover:underline">
-                          {a.abierto ? 'Cerrar' : 'Ajustar'}
+                        <button
+                          type="button"
+                          onClick={() => setAjuste(fi, v.nombre, { abierto: !a.abierto })}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] ${a.abierto ? 'border-accent bg-surface-2 text-fg' : 'border-line text-fg-muted hover:border-fg-subtle hover:text-fg'}`}
+                          title="Instrucción propia, estilo y marca de este proyecto"
+                        >
+                          <Pencil className="h-3 w-3" /> {a.abierto ? 'Cerrar' : 'Prompt, estilo y marca'}
                         </button>
                       )}
                     </div>
                     {a.abierto && (
                       <div className="mt-2 grid gap-2 pb-1 pl-7 sm:grid-cols-2">
+                        <span className="text-[11px] font-medium text-fg sm:col-span-2">Prompt de este proyecto (se suma al del lote y manda si chocan)</span>
                         <textarea
                           value={a.instruccion ?? v.instruccionTexto ?? ''}
                           onChange={(e) => setAjuste(fi, v.nombre, { instruccion: e.target.value })}
