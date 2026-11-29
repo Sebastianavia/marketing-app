@@ -472,9 +472,10 @@ const UNATTENDED = `MODO LOTE (sin nadie mirando, probablemente de noche):
 - Termina el pedido completo en este turno: render, revisión y correcciones.
 - Sé eficiente: el cupo de Claude se comparte con otros videos del lote.`;
 
-function firstPassPedido(b: Batch, it: BatchItem): string {
+function firstPassPedido(b: Batch, it: BatchItem, estilo: string): string {
   return [
     UNATTENDED,
+    `ESTILO ELEGIDO para este proyecto: «${estilo}». En este lote la persona lo eligió a propósito: úsalo como BASE OBLIGATORIA del video — fuentes, colores y diseño de subtítulos del perfil (no inventes otra paleta ni otra tipografía), además de su formato, red y firma. Tu creatividad va en el ritmo, la cámara, los gráficos, el sonido y la estructura. Solo cámbialo si la instrucción lo pide.${it.marcaId !== null && (it.marcaId ?? b.marcaId) ? ' Si el estándar de la marca dice otra cosa, manda la marca.' : ''}`,
     `Instrucción general del lote «${b.titulo}»:\n${b.instruccion}`,
     it.instruccionPropia ? `Instrucción propia de este video (${it.nombre}), manda sobre la general si chocan:\n${it.instruccionPropia}` : '',
     it.carpetaProyecto
@@ -530,7 +531,7 @@ async function lastTurnOutcome(
 async function prepareItem(b: Batch, it: BatchItem) {
   const meta = NewEditMetaSchema.parse({
     titulo: (it.carpetaProyecto ? it.nombre : path.parse(it.nombre).name).slice(0, 80),
-    pedido: firstPassPedido(b, it).slice(0, 30000),
+    pedido: firstPassPedido(b, it, (await getProfile(it.perfilId ?? b.perfilId).catch(() => null))?.nombre ?? 'el del lote').slice(0, 30000),
     perfilId: it.perfilId ?? b.perfilId,
     revisarAntes: false,
     rutaLocal: it.ruta,
