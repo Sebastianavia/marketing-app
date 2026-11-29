@@ -190,6 +190,7 @@ export function MaterialFolderBar({ clave }: { clave: string }) {
       {error && <p className="text-[11px] text-rose-600 dark:text-rose-400">{error}</p>}
       <FolderPickerModal open={picking} initial={info?.carpeta} onClose={() => setPicking(false)} onPick={(ruta) => save(ruta)} />
       <TaggedFolderPickerModal
+        key={`tag-${pickingTaggedIdx ?? 'cerrado'}`}
         open={pickingTaggedIdx !== null}
         initialFolder={typeof pickingTaggedIdx === 'number' ? extras[pickingTaggedIdx]?.carpeta : info?.carpeta}
         initialTag={typeof pickingTaggedIdx === 'number' ? (extras[pickingTaggedIdx]?.etiqueta ?? '') : newTagDraft}
@@ -228,12 +229,7 @@ function TaggedFolderPickerModal({
   const [tag, setTag] = useState(initialTag);
   const [tagError, setTagError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (open) {
-      setTag(initialTag);
-      setTagError(null);
-    }
-  }, [open, initialTag]);
+  // El estado se reinicia porque quien la usa la vuelve a montar al abrirla (key distinta)
 
   return (
     <FolderPickerModal
@@ -304,11 +300,14 @@ export function MaterialFolderField({
   onChange,
   taggedFolders,
   onTaggedFoldersChange,
+  soloEtiquetadas = false,
 }: {
   value: string | null;
   onChange: (ruta: string | null) => void;
   taggedFolders?: TaggedFolderInput[];
   onTaggedFoldersChange?: (next: TaggedFolderInput[]) => void;
+  /** Sin la carpeta principal (p. ej. en los lotes, donde la da cada proyecto). */
+  soloEtiquetadas?: boolean;
 }) {
   const [picking, setPicking] = useState(false);
   const [pickingTaggedIdx, setPickingTaggedIdx] = useState<number | 'new' | null>(null);
@@ -316,7 +315,7 @@ export function MaterialFolderField({
 
   return (
     <>
-      {value ? (
+      {soloEtiquetadas ? null : value ? (
         <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-fg" title={value}>
           <FolderOpen className="h-3.5 w-3.5 shrink-0 text-accent" />
           <span className="truncate">Material: {folderName(value)}</span>
@@ -394,6 +393,7 @@ export function MaterialFolderField({
 
       {onTaggedFoldersChange && (
         <TaggedFolderPickerModal
+          key={`tag-${pickingTaggedIdx ?? 'cerrado'}`}
           open={pickingTaggedIdx !== null}
           initialFolder={typeof pickingTaggedIdx === 'number' ? extras[pickingTaggedIdx]?.carpeta : value}
           initialTag={typeof pickingTaggedIdx === 'number' ? (extras[pickingTaggedIdx]?.etiqueta ?? '') : ''}

@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
 }
 
 const Body = z.discriminatedUnion('accion', [
-  z.object({ accion: z.literal('previsualizar'), carpeta: z.string().trim().min(2).max(1000), archivos: z.array(z.string().max(260)).max(60).optional() }),
+  z.object({ accion: z.literal('previsualizar'), carpeta: z.string().trim().min(2).max(1000), archivos: z.array(z.string().max(260)).max(60).optional(), modo: z.enum(['videos', 'carpetas']).optional() }),
   BatchInputSchema.extend({ accion: z.literal('crear') }),
 ]);
 
@@ -38,7 +38,7 @@ export async function POST(req: NextRequest) {
     const parsed = Body.safeParse(await req.json().catch(() => null));
     if (!parsed.success) return NextResponse.json({ error: parsed.error.issues[0]?.message ?? 'Datos no válidos.' }, { status: 400 });
     const b = parsed.data;
-    if (b.accion === 'previsualizar') return NextResponse.json({ vista: await previewBatch(b.carpeta, b.archivos) });
+    if (b.accion === 'previsualizar') return NextResponse.json({ vista: await previewBatch(b.carpeta, b.archivos, b.modo) });
     const { accion: _a, ...input } = b;
     void _a;
     return NextResponse.json({ lote: await createBatch(input) });

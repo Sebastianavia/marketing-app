@@ -7,7 +7,7 @@ import { errorMessage } from '@/lib/errors';
 import { sttCost } from '@/config/cost-rates';
 import { resolveMode } from '@/lib/ai/orchestrator';
 import { cancelResume, getResume } from '@/lib/ai/claude-code/quota-resume';
-import { validateMaterialFolder, setMaterialFolder } from '@/lib/material/material';
+import { setMaterialFolder, setTaggedMaterialFolders, validateMaterialFolder, validateTaggedMaterialFolders } from '@/lib/material/material';
 import { keepAwake, releaseAwake } from '@/lib/system/keep-awake';
 import { createEdit, NewEditMetaSchema, VIDEO_EXTENSIONS } from '@/lib/editor/actions';
 import { EditError, getEdit, logActivity, updateEdit } from '@/lib/editor/edit-store';
@@ -44,8 +44,10 @@ export interface BatchItem {
   ruta: string;
   nombre: string;
   duracion: number;
-  /** Instrucción propia del video (archivo `<nombre>.txt` junto al video). */
+  /** Instrucción propia del video (archivo `<nombre>.txt` junto al video, o instrucciones.txt del proyecto). */
   instruccionPropia?: string;
+  /** Modo «una subcarpeta = un proyecto»: la subcarpeta (material de ese proyecto). */
+  carpetaProyecto?: string;
   editId?: string;
   estado: BatchItemState;
   /** Turnos de Claude terminados bien (1 = primer pase). */
@@ -76,6 +78,10 @@ export interface Batch {
   /** Costo estimado de la transcripción (informativo). */
   presupuestoUSD: number;
   transcriptor: 'elevenlabs' | 'whisper';
+  /** videos = cada video suelto es un proyecto; carpetas = cada subcarpeta (lotes antiguos: videos). */
+  modo?: 'videos' | 'carpetas';
+  /** Carpetas con etiqueta (uso condicional por tema) para todos los proyectos. */
+  carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
   estado: BatchState;
   /** Con estado 'sin_cupo': cuándo se sigue. */
   pausaHasta?: string;
@@ -168,14 +174,22 @@ export const BatchInputSchema = z.object({
     .string()
     .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Hora límite no válida (HH:MM).')
     .optional(),
-  /** Videos elegidos (nombres de archivo); vacío = todos los de la carpeta. */
+  /** Videos elegidos (nombres de archivo o de subcarpeta); vacío = todos. */
   archivos: z.array(z.string().max(260)).max(BATCH_LIMITS.maxVideos).optional(),
+  /** videos = cada video suelto es un proyecto; carpetas = cada subcarpeta es un proyecto. Sin indicar: se detecta. */
+  modo: z.enum(['videos', 'carpetas']).optional(),
+  /** Carpetas con etiqueta (uso condicional por tema) que reciben TODOS los proyectos del lote. */
+  carpetasEtiquetadas: z.array(z.object({ carpeta: z.string().trim().min(2).max(1000), etiqueta: z.string().trim().min(1).max(80) })).max(12).optional(),
 });
 export type BatchInput = z.infer<typeof BatchInputSchema>;
 
 export interface BatchPreview {
   carpeta: string;
-  videos: Array<{ nombre: string; duracion: number; instruccionPropia: boolean; problema?: string }>;
+  modo: 'videos' | 'carpetas';
+  /** Lo que hay en la carpeta, para ofrecer el otro modo. */
+  detectado: { videosSueltos: number; subcarpetasConVideo: number };
+  /** En modo carpetas, nombre = subcarpeta y video = el principal (el más largo). */
+  videos: Array<{ nombre: string; video?: string; otros?: number; duracion: number; instruccionPropia: boolean; problema?: string }>;
   segundos: number;
   transcriptor: 'elevenlabs' | 'whisper';
   costoUSD: number;
@@ -183,40 +197,95 @@ export interface BatchPreview {
 
 const round = (n: number) => Math.round(n * 10000) / 10000;
 
-/** Mira la carpeta: videos (solo el primer nivel), duración, si tienen instrucción propia y el costo. */
-export async function previewBatch(carpeta: string, archivos?: string[]): Promise<BatchPreview> {
+const isVideo = (n: string) => VIDEO_EXTENSIONS.includes(path.extname(n).toLowerCase()) && !n.startsWith('.');
+/** Instrucciones del proyecto dentro de su carpeta. */
+const INSTR_FILE = /^(instrucciones?|indicaciones|pedido|brief)\.(txt|md)$/i;
+
+async function probeProblem(file: string): Promise<{ duracion: number; problema?: string }> {
+  try {
+    const info = await probeVideo(file);
+    const problema = !info.tieneVideo
+      ? 'no tiene imagen'
+      : !info.tieneAudio
+        ? 'no tiene audio'
+        : info.duracion < 1
+          ? 'demasiado corto'
+          : info.duracion > 30 * 60
+            ? 'dura más de 30 min'
+            : undefined;
+    return { duracion: Math.round(info.duracion * 10) / 10, ...(problema ? { problema } : {}) };
+  } catch {
+    return { duracion: 0, problema: 'no se pudo leer' };
+  }
+}
+
+/** Videos de una subcarpeta-proyecto: los de su raíz o, si no hay, los de un nivel más abajo. */
+async function projectVideos(dir: string): Promise<string[]> {
+  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const top = entries.filter((e) => e.isFile() && isVideo(e.name)).map((e) => path.join(/*turbopackIgnore: true*/ dir, e.name));
+  if (top.length) return top;
+  const out: string[] = [];
+  for (const e of entries.filter((x) => x.isDirectory() && !x.name.startsWith('.') && !x.name.startsWith('_'))) {
+    const sub = await fs.readdir(path.join(/*turbopackIgnore: true*/ dir, e.name), { withFileTypes: true }).catch(() => []);
+    for (const f of sub) if (f.isFile() && isVideo(f.name)) out.push(path.join(/*turbopackIgnore: true*/ dir, e.name, f.name));
+  }
+  return out;
+}
+
+/**
+ * Mira la carpeta. Modo «videos»: cada video suelto del primer nivel es un proyecto. Modo «carpetas»:
+ * cada subcarpeta es un proyecto (su video principal = el más largo; el resto de la subcarpeta es su
+ * material; instrucciones.txt/pedido.txt/brief.txt = su instrucción propia). Sin modo se detecta:
+ * si hay videos sueltos, «videos»; si no, «carpetas».
+ */
+export async function previewBatch(carpeta: string, archivos?: string[], modo?: 'videos' | 'carpetas'): Promise<BatchPreview> {
   const real = await validateMaterialFolder(carpeta);
   const entries = await fs.readdir(real, { withFileTypes: true });
-  const names = entries
-    .filter((e) => e.isFile() && VIDEO_EXTENSIONS.includes(path.extname(e.name).toLowerCase()) && !e.name.startsWith('.'))
-    .map((e) => e.name)
-    .filter((n) => !archivos?.length || archivos.includes(n))
-    .sort((a, b) => a.localeCompare(b, 'es', { numeric: true }));
-  if (!names.length) throw new EditError('No hay videos en esa carpeta (mp4, mov, m4v, webm, mkv, avi).', 400);
-  if (names.length > BATCH_LIMITS.maxVideos) throw new EditError(`Hay ${names.length} videos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
-  const names2 = new Set(entries.map((e) => e.name));
+  const sueltos = entries.filter((e) => e.isFile() && isVideo(e.name)).map((e) => e.name);
+  const subdirs = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.') && !e.name.startsWith('_')).map((e) => e.name);
+  const conVideo: Array<{ nombre: string; videos: string[] }> = [];
+  for (const d of subdirs) {
+    const vids = await projectVideos(path.join(/*turbopackIgnore: true*/ real, d));
+    if (vids.length) conVideo.push({ nombre: d, videos: vids });
+  }
+  const mode = modo ?? (sueltos.length ? 'videos' : 'carpetas');
+  const detectado = { videosSueltos: sueltos.length, subcarpetasConVideo: conVideo.length };
+  const byName = (a: string, b: string) => a.localeCompare(b, 'es', { numeric: true });
   const videos: BatchPreview['videos'] = [];
-  for (const nombre of names) {
-    const txt = `${path.parse(nombre).name}.txt`;
-    try {
-      const info = await probeVideo(path.join(/*turbopackIgnore: true*/ real, nombre));
-      const problema = !info.tieneVideo
-        ? 'no tiene imagen'
-        : !info.tieneAudio
-          ? 'no tiene audio'
-          : info.duracion < 1
-            ? 'demasiado corto'
-            : info.duracion > 30 * 60
-              ? 'dura más de 30 min'
-              : undefined;
-      videos.push({ nombre, duracion: Math.round(info.duracion * 10) / 10, instruccionPropia: names2.has(txt), ...(problema ? { problema } : {}) });
-    } catch {
-      videos.push({ nombre, duracion: 0, instruccionPropia: names2.has(txt), problema: 'no se pudo leer' });
+
+  if (mode === 'videos') {
+    const names = sueltos.filter((n) => !archivos?.length || archivos.includes(n)).sort(byName);
+    if (!names.length) throw new EditError(conVideo.length ? `No hay videos sueltos, pero sí ${conVideo.length} subcarpeta(s) con video: usa «una subcarpeta = un proyecto».` : 'No hay videos en esa carpeta (mp4, mov, m4v, webm, mkv, avi).', 400);
+    if (names.length > BATCH_LIMITS.maxVideos) throw new EditError(`Hay ${names.length} videos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
+    const all = new Set(entries.map((e) => e.name));
+    for (const nombre of names) {
+      videos.push({ nombre, ...(await probeProblem(path.join(/*turbopackIgnore: true*/ real, nombre))), instruccionPropia: all.has(`${path.parse(nombre).name}.txt`) });
+    }
+  } else {
+    const projects = conVideo.filter((c) => !archivos?.length || archivos.includes(c.nombre)).sort((a, b) => byName(a.nombre, b.nombre));
+    if (!projects.length) throw new EditError('No hay subcarpetas con video en esa carpeta (cada subcarpeta debe tener al menos un video).', 400);
+    if (projects.length > BATCH_LIMITS.maxVideos) throw new EditError(`Hay ${projects.length} proyectos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
+    for (const pr of projects) {
+      // El video principal es el más largo que sirva; los demás quedan como material del proyecto
+      const probed = await Promise.all(pr.videos.map(async (f) => ({ f, ...(await probeProblem(f)) })));
+      const usable = probed.filter((x) => !x.problema).sort((a, b) => b.duracion - a.duracion);
+      const main = usable[0] ?? probed.sort((a, b) => b.duracion - a.duracion)[0];
+      const dir = path.join(/*turbopackIgnore: true*/ real, pr.nombre);
+      const files = await fs.readdir(dir).catch(() => [] as string[]);
+      const instr = files.some((f) => INSTR_FILE.test(f)) || files.includes(`${path.parse(main.f).name}.txt`);
+      videos.push({
+        nombre: pr.nombre,
+        video: path.relative(dir, main.f),
+        otros: pr.videos.length - 1,
+        duracion: main.duracion,
+        instruccionPropia: instr,
+        ...(usable.length ? {} : { problema: main.problema ?? 'ningún video sirve' }),
+      });
     }
   }
   const segundos = videos.filter((v) => !v.problema).reduce((s, v) => s + v.duracion, 0);
   const transcriptor = (await getEnvSettings()).transcriptor === 'whisper' ? 'whisper' : 'elevenlabs';
-  return { carpeta: real, videos, segundos, transcriptor, costoUSD: transcriptor === 'whisper' ? 0 : round(sttCost(segundos)) };
+  return { carpeta: real, modo: mode, detectado, videos, segundos, transcriptor, costoUSD: transcriptor === 'whisper' ? 0 : round(sttCost(segundos)) };
 }
 
 function nextLocalTime(hhmm: string): string {
@@ -234,20 +303,31 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     throw new EditError('Los lotes los edita Claude: elige «Claude · mi suscripción» en el selector IA de la barra superior.', 400);
   }
   await getProfile(input.perfilId);
-  const pv = await previewBatch(input.carpeta, input.archivos);
+  const pv = await previewBatch(input.carpeta, input.archivos, input.modo);
+  const tagged = input.carpetasEtiquetadas?.length ? await validateTaggedMaterialFolders(input.carpetasEtiquetadas) : [];
   const ok = pv.videos.filter((v) => !v.problema);
   if (!ok.length) throw new EditError('Ninguno de los videos sirve (revisa los problemas de la lista).', 400);
   const now = new Date().toISOString();
   const items: BatchItem[] = [];
   for (const v of pv.videos) {
+    const dir = pv.modo === 'carpetas' ? path.join(/*turbopackIgnore: true*/ pv.carpeta, v.nombre) : pv.carpeta;
+    const videoFile = pv.modo === 'carpetas' ? path.join(/*turbopackIgnore: true*/ dir, v.video ?? '') : path.join(/*turbopackIgnore: true*/ pv.carpeta, v.nombre);
     let propia: string | undefined;
     if (v.instruccionPropia) {
-      propia = (await fs.readFile(path.join(/*turbopackIgnore: true*/ pv.carpeta, `${path.parse(v.nombre).name}.txt`), 'utf8').catch(() => '')).trim().slice(0, 8000) || undefined;
+      const files = await fs.readdir(dir).catch(() => [] as string[]);
+      const candidates = [`${path.parse(videoFile).name}.txt`, ...(pv.modo === 'carpetas' ? files.filter((f) => INSTR_FILE.test(f)) : [])];
+      const texts: string[] = [];
+      for (const c of candidates) {
+        const t = (await fs.readFile(path.join(/*turbopackIgnore: true*/ dir, c), 'utf8').catch(() => '')).trim();
+        if (t) texts.push(t);
+      }
+      propia = texts.join('\n\n').slice(0, 8000) || undefined;
     }
     items.push({
       id: randomUUID().slice(0, 8),
-      ruta: path.join(/*turbopackIgnore: true*/ pv.carpeta, v.nombre),
+      ruta: videoFile,
       nombre: v.nombre,
+      ...(pv.modo === 'carpetas' ? { carpetaProyecto: dir } : {}),
       duracion: v.duracion,
       ...(propia ? { instruccionPropia: propia } : {}),
       estado: v.problema ? 'error' : 'pendiente',
@@ -269,13 +349,18 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     pasadasMax: input.pasadasMax,
     notaObjetivo: input.notaObjetivo,
     ...(input.horaLimite ? { horaLimite: nextLocalTime(input.horaLimite) } : {}),
+    modo: pv.modo,
+    ...(tagged.length ? { carpetasEtiquetadas: tagged } : {}),
     presupuestoUSD: pv.costoUSD,
     transcriptor: pv.transcriptor,
     estado: 'activo',
     items,
     registro: [],
   };
-  log(b, `Lote creado: ${ok.length} videos, ${b.espacios} a la vez, hasta ${b.pasadasMax} pasadas (nota objetivo ${b.notaObjetivo}).`);
+  log(
+    b,
+    `Lote creado: ${ok.length} ${pv.modo === 'carpetas' ? 'proyectos (una subcarpeta cada uno)' : 'videos'}, ${b.espacios} a la vez, hasta ${b.pasadasMax} pasadas (nota objetivo ${b.notaObjetivo})${tagged.length ? `, con ${tagged.length} carpeta(s) con etiqueta: ${tagged.map((t) => `«${t.etiqueta}»`).join(', ')}` : ''}.`
+  );
   await withLock(() => saveBatch(b));
   kickBatchRunner();
   return b;
@@ -338,7 +423,9 @@ function firstPassPedido(b: Batch, it: BatchItem): string {
     UNATTENDED,
     `Instrucción general del lote «${b.titulo}»:\n${b.instruccion}`,
     it.instruccionPropia ? `Instrucción propia de este video (${it.nombre}), manda sobre la general si chocan:\n${it.instruccionPropia}` : '',
-    `La carpeta del lote (${b.carpeta}) es tu carpeta de material: puede tener tomas de apoyo, logos o textos útiles.`,
+    it.carpetaProyecto
+      ? `Este proyecto es la carpeta ${it.carpetaProyecto}: el video principal es «${path.basename(it.ruta)}» y TODO lo demás de esa carpeta (otros videos, fotos, logos, guiones, documentos) es tu material para este video. Revísalo con Glob/Read antes de decidir.`
+      : `La carpeta del lote (${b.carpeta}) es tu carpeta de material: puede tener tomas de apoyo, logos o textos útiles.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -388,7 +475,7 @@ async function lastTurnOutcome(
 
 async function prepareItem(b: Batch, it: BatchItem) {
   const meta = NewEditMetaSchema.parse({
-    titulo: path.parse(it.nombre).name.slice(0, 80),
+    titulo: (it.carpetaProyecto ? it.nombre : path.parse(it.nombre).name).slice(0, 80),
     pedido: firstPassPedido(b, it).slice(0, 30000),
     perfilId: b.perfilId,
     revisarAntes: false,
@@ -396,7 +483,8 @@ async function prepareItem(b: Batch, it: BatchItem) {
     ...(b.marcaId ? { marcaId: b.marcaId } : {}),
   });
   const edit = await createEdit(meta, null, { fueraDeProyectos: true, loteId: b.id });
-  await setMaterialFolder(`edit:${edit.id}`, b.carpeta).catch(() => null);
+  await setMaterialFolder(`edit:${edit.id}`, it.carpetaProyecto ?? b.carpeta).catch(() => null);
+  if (b.carpetasEtiquetadas?.length) await setTaggedMaterialFolders(`edit:${edit.id}`, b.carpetasEtiquetadas).catch(() => null);
   return edit.id;
 }
 
