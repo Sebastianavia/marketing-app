@@ -10,7 +10,7 @@ import { errorMessage } from '@/lib/errors';
 import { recordUsage } from '@/lib/usage/usage-store';
 import { resolveFfmpegPath } from '@/lib/video/ffmpeg';
 import { fontsDir } from '@/lib/editor/media';
-import { findPython, modelsDir } from '@/lib/editor/python-env';
+import { findPython, modelsDir, pythonScript } from '@/lib/editor/python-env';
 import { CLAUDE_DEFAULT_EFFORT, CLAUDE_SUBSCRIPTION_MODEL } from '@/config/llm-models';
 import { ensureVideoSkillsPlugin, videoSkillsPrompt } from './video-skills';
 import { materialPrompt, type TaggedMaterialFolder, usableMaterialFolder, usableTaggedMaterialFolders } from '@/lib/material/material';
@@ -116,7 +116,7 @@ export function bashRules(ctx: AgentContext, carpeta: string): string {
   const red = ctx.domains.includes('*')
     ? 'Tienes acceso a toda internet (fuentes, imágenes libres, música sin copyright, paquetes, lo que necesites).'
     : `La red solo deja descargar de: ${ctx.domains.join(', ')}.`;
-  return `- Puedes usar Bash con libertad: FFmpeg completo en \`${ctx.ffmpeg}\`${ctx.python ? `, Python en \`${ctx.python}\`` : ''}. Para instalar programas usa la carpeta de herramientas \`${ctx.tools}\` (SIEMPRE \`${ctx.python ?? 'python3'} -m pip install --target "${path.join(ctx.tools, 'py')}" paquete\` — con ese Python, no con «pip» suelto, que en Windows puede no existir —, sin crear otras carpetas py2/py3; binarios en \`${path.join(ctx.tools, 'bin')}\`${process.platform === 'win32' ? ' (en Windows, la versión .exe)' : ''}, descargas en \`${path.join(ctx.tools, 'descargas')}\`); ya está en PATH y PYTHONPATH.${ctx.instalado ? `\n${ctx.instalado}` : ''}
+  return `- Puedes usar Bash con libertad: FFmpeg completo en \`${ctx.ffmpeg}\`${ctx.python ? `, Python en \`${ctx.python}\`` : ''}. Para instalar programas usa la carpeta de herramientas \`${ctx.tools}\` (paquetes de Python SIEMPRE con \`${ctx.python ?? 'python3'} "${pythonScript('lulo_pip.py')}" paquete\` — nunca «pip install» directo: la carpeta \`${path.join(ctx.tools, 'py')}\` la comparten otros Claude que trabajan a la vez; ese instalador espera su turno y no deja cambiar protobuf, numpy, mediapipe, opencv, scipy ni pillow, que usan la detección de cara y el recorte de persona; si un paquete exige otra versión de esos, usa una versión compatible o \`--aparte NOMBRE\` y nunca los reinstales a mano —, sin crear otras carpetas py2/py3; binarios en \`${path.join(ctx.tools, 'bin')}\`${process.platform === 'win32' ? ' (en Windows, la versión .exe)' : ''}, descargas en \`${path.join(ctx.tools, 'descargas')}\`); ya está en PATH y PYTHONPATH.${ctx.instalado ? `\n${ctx.instalado}` : ''}
 - Tu carpeta de trabajo es ${carpeta} (subcarpeta \`claude/\` para tus archivos). Puedes LEER cualquier carpeta del equipo (salvo credenciales y claves) y ESCRIBIR en: ${ctx.escribir.join(' · ')}. No borres ni sobrescribas originales de la persona: crea archivos nuevos.
 - ${red} Lo único bloqueado es la propia app (localhost) y los secretos.`;
 }

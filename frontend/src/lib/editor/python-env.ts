@@ -296,14 +296,21 @@ async function pip(job: InstallJob, pkgs: string[], extra: string[] = []) {
   if (r.code !== 0) throw new Error(`pip terminó con código ${r.code}. Mira el registro.`);
 }
 
-/** pip install en una carpeta propia (--target): así lo instala la app igual que lo haría Claude. */
+/**
+ * pip install en la carpeta compartida de Claude (`<herramientas>/py`) con el mismo instalador que usa
+ * Claude (`python/lulo_pip.py`): espera a otras instalaciones y no cambia las versiones protegidas.
+ */
 async function pipTarget(job: InstallJob, pkgs: string[], target: string) {
   const py = await findPython(true);
   if (!py) throw new Error('No se encontró Python 3.9 o superior en este PC. Instálalo primero (botón de arriba).');
   await fs.mkdir(target, { recursive: true });
-  const args = [...py.args, '-m', 'pip', 'install', '--upgrade', '--target', target, ...pkgs];
+  const args = [...py.args, pythonScript('lulo_pip.py'), ...pkgs];
   log(job, `> ${py.cmd} ${args.join(' ')}`);
-  const r = await runProcess(py.cmd, args, { timeoutMs: 60 * 60_000, onLine: (l) => log(job, l) });
+  const r = await runProcess(py.cmd, args, {
+    timeoutMs: 60 * 60_000,
+    onLine: (l) => log(job, l),
+    env: { ...process.env, LULO_HERRAMIENTAS: path.dirname(target) },
+  });
   if (r.code !== 0) throw new Error(`pip terminó con código ${r.code}. Mira el registro.`);
 }
 
@@ -312,10 +319,12 @@ async function installClaudeBase(job: InstallJob) {
   const target = path.join(/*turbopackIgnore: true*/ await ensureDataDir(), 'claude-herramientas', 'py');
   log(job, `Carpeta de herramientas de Claude: ${target}`);
   // Pillow NO se instala a propósito (el dueño no la quiere para diseñar); llega solo como dependencia de MediaPipe
-  await pipTarget(job, ['numpy', 'scipy', 'opencv-python-headless', 'fonttools', 'tqdm'], target);
+  // Todo junto para que pip elija versiones compatibles entre sí (luego quedan protegidas); si
+  // MediaPipe no tiene versión para este Python, el resto se instala sin él.
   try {
-    await pipTarget(job, ['mediapipe'], target);
+    await pipTarget(job, ['numpy', 'scipy', 'opencv-python-headless', 'fonttools', 'tqdm', 'mediapipe'], target);
   } catch (err) {
+    await pipTarget(job, ['numpy', 'scipy', 'opencv-python-headless', 'fonttools', 'tqdm'], target);
     log(job, `Aviso: MediaPipe no se pudo instalar (${errorMessage(err)}). Suele pasar con Python 3.13 o más nuevo: Claude usará otras vías para recortar a la persona.`);
   }
   // HyperFrames (Node) y su Chrome: así el primer render de Claude no espera la descarga
