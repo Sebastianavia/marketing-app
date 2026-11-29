@@ -46,8 +46,12 @@ export interface BatchItem {
   duracion: number;
   /** Instrucción propia del video (archivo `<nombre>.txt` junto al video, o instrucciones.txt del proyecto). */
   instruccionPropia?: string;
-  /** Modo «una subcarpeta = un proyecto»: la subcarpeta (material de ese proyecto). */
+  /** Modo por carpetas: la carpeta del proyecto (su material). */
   carpetaProyecto?: string;
+  /** Estilo propio de este proyecto (si no, el del lote). */
+  perfilId?: string;
+  /** Marca propia: id, null = sin marca; sin indicar = la del lote. */
+  marcaId?: string | null;
   editId?: string;
   estado: BatchItemState;
   /** Turnos de Claude terminados bien (1 = primer pase). */
@@ -78,8 +82,10 @@ export interface Batch {
   /** Costo estimado de la transcripción (informativo). */
   presupuestoUSD: number;
   transcriptor: 'elevenlabs' | 'whisper';
-  /** videos = cada video suelto es un proyecto; carpetas = cada subcarpeta (lotes antiguos: videos). */
-  modo?: 'videos' | 'carpetas';
+  /** videos = cada video suelto es un proyecto; carpetas = cada subcarpeta; proyecto = la carpeta entera (lotes antiguos: videos). */
+  modo?: BatchMode;
+  /** Carpetas de origen del lote (varias). */
+  fuentes?: Array<{ carpeta: string; modo: BatchMode }>;
   /** Carpetas con etiqueta (uso condicional por tema) para todos los proyectos. */
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
   estado: BatchState;
@@ -163,7 +169,7 @@ export async function listBatches(): Promise<Batch[]> {
 export const BatchInputSchema = z.object({
   titulo: z.string().trim().max(80).default(''),
   instruccion: z.string().trim().min(5, 'Escribe la instrucción para Claude.').max(30000),
-  carpeta: z.string().trim().min(2).max(1000),
+  carpeta: z.string().trim().min(2).max(1000).optional(),
   perfilId: z.string().min(6, 'Elige un estilo.'),
   marcaId: z.string().max(20).optional(),
   espacios: z.number().int().min(1).max(BATCH_LIMITS.maxEspacios).default(2),
@@ -176,20 +182,44 @@ export const BatchInputSchema = z.object({
     .optional(),
   /** Videos elegidos (nombres de archivo o de subcarpeta); vacío = todos. */
   archivos: z.array(z.string().max(260)).max(BATCH_LIMITS.maxVideos).optional(),
-  /** videos = cada video suelto es un proyecto; carpetas = cada subcarpeta es un proyecto. Sin indicar: se detecta. */
-  modo: z.enum(['videos', 'carpetas']).optional(),
+  /** videos = cada video suelto es un proyecto; carpetas = cada subcarpeta; proyecto = la carpeta entera. Sin indicar: se detecta. */
+  modo: z.enum(['videos', 'carpetas', 'proyecto']).optional(),
+  /** Varias carpetas en el mismo lote (si se envía, manda sobre carpeta/modo/archivos). */
+  fuentes: z
+    .array(z.object({ carpeta: z.string().trim().min(2).max(1000), modo: z.enum(['videos', 'carpetas', 'proyecto']).optional(), archivos: z.array(z.string().max(260)).max(BATCH_LIMITS.maxVideos).optional() }))
+    .min(1)
+    .max(10)
+    .optional(),
+  /** Ajustes por proyecto (fuente = índice en fuentes; nombre = el de la vista previa). */
+  porProyecto: z
+    .array(
+      z.object({
+        fuente: z.number().int().min(0).max(9).default(0),
+        nombre: z.string().max(260),
+        instruccion: z.string().max(8000).optional(),
+        perfilId: z.string().min(6).max(80).optional(),
+        marcaId: z.string().max(20).nullable().optional(),
+      })
+    )
+    .max(BATCH_LIMITS.maxVideos)
+    .optional(),
   /** Carpetas con etiqueta (uso condicional por tema) que reciben TODOS los proyectos del lote. */
   carpetasEtiquetadas: z.array(z.object({ carpeta: z.string().trim().min(2).max(1000), etiqueta: z.string().trim().min(1).max(80) })).max(12).optional(),
 });
 export type BatchInput = z.infer<typeof BatchInputSchema>;
 
+export type BatchMode = 'videos' | 'carpetas' | 'proyecto';
+
 export interface BatchPreview {
   carpeta: string;
-  modo: 'videos' | 'carpetas';
-  /** Lo que hay en la carpeta, para ofrecer el otro modo. */
+  modo: BatchMode;
+  /** Lo que hay en la carpeta, para ofrecer los otros modos. */
   detectado: { videosSueltos: number; subcarpetasConVideo: number };
-  /** En modo carpetas, nombre = subcarpeta y video = el principal (el más largo). */
-  videos: Array<{ nombre: string; video?: string; otros?: number; duracion: number; instruccionPropia: boolean; problema?: string }>;
+  /**
+   * Un proyecto por fila. En modo carpetas/proyecto, nombre = carpeta y video = el principal (el más
+   * largo). `instruccionTexto` = lo que dicen sus .txt (la pantalla lo deja editar).
+   */
+  videos: Array<{ nombre: string; ruta: string; carpetaProyecto?: string; video?: string; otros?: number; duracion: number; instruccionPropia: boolean; instruccionTexto?: string; problema?: string }>;
   segundos: number;
   transcriptor: 'elevenlabs' | 'whisper';
   costoUSD: number;
@@ -232,13 +262,45 @@ async function projectVideos(dir: string): Promise<string[]> {
   return out;
 }
 
+/** Lo que dicen los .txt de un video o proyecto (`<video>.txt` e instrucciones/pedido/brief). */
+async function instructionText(dir: string, videoFile: string, projectFiles: boolean): Promise<string | undefined> {
+  const files = await fs.readdir(dir).catch(() => [] as string[]);
+  const candidates = [`${path.parse(videoFile).name}.txt`, ...(projectFiles ? files.filter((f) => INSTR_FILE.test(f)) : [])].filter((f) => files.includes(f));
+  const texts: string[] = [];
+  for (const c of candidates) {
+    const t = (await fs.readFile(path.join(/*turbopackIgnore: true*/ dir, c), 'utf8').catch(() => '')).trim();
+    if (t) texts.push(t);
+  }
+  return texts.join('\n\n').slice(0, 8000) || undefined;
+}
+
+/** Una carpeta-proyecto: video principal (el más largo que sirva) y cuántos más hay de material. */
+async function projectRow(dir: string, nombre: string, videosOf: string[]): Promise<BatchPreview['videos'][number]> {
+  const probed = await Promise.all(videosOf.map(async (f) => ({ f, ...(await probeProblem(f)) })));
+  const usable = probed.filter((x) => !x.problema).sort((a, b) => b.duracion - a.duracion);
+  const main = usable[0] ?? [...probed].sort((a, b) => b.duracion - a.duracion)[0];
+  const texto = await instructionText(dir, main.f, true);
+  return {
+    nombre,
+    ruta: main.f,
+    carpetaProyecto: dir,
+    video: path.relative(dir, main.f),
+    otros: videosOf.length - 1,
+    duracion: main.duracion,
+    instruccionPropia: !!texto,
+    ...(texto ? { instruccionTexto: texto } : {}),
+    ...(usable.length ? {} : { problema: main.problema ?? 'ningún video sirve' }),
+  };
+}
+
 /**
- * Mira la carpeta. Modo «videos»: cada video suelto del primer nivel es un proyecto. Modo «carpetas»:
- * cada subcarpeta es un proyecto (su video principal = el más largo; el resto de la subcarpeta es su
- * material; instrucciones.txt/pedido.txt/brief.txt = su instrucción propia). Sin modo se detecta:
- * si hay videos sueltos, «videos»; si no, «carpetas».
+ * Mira una carpeta. Modos: «videos» (cada video suelto del primer nivel es un proyecto),
+ * «carpetas» (cada subcarpeta con video es un proyecto: su video principal = el más largo, el resto de
+ * la subcarpeta es su material, instrucciones.txt/pedido.txt/brief.txt = su instrucción propia) o
+ * «proyecto» (la carpeta entera es UN proyecto, igual que una subcarpeta). Sin modo se detecta: con
+ * subcarpetas con video y sin videos sueltos, «carpetas»; si no, «videos».
  */
-export async function previewBatch(carpeta: string, archivos?: string[], modo?: 'videos' | 'carpetas'): Promise<BatchPreview> {
+export async function previewBatch(carpeta: string, archivos?: string[], modo?: BatchMode): Promise<BatchPreview> {
   const real = await validateMaterialFolder(carpeta);
   const entries = await fs.readdir(real, { withFileTypes: true });
   const sueltos = entries.filter((e) => e.isFile() && isVideo(e.name)).map((e) => e.name);
@@ -248,7 +310,7 @@ export async function previewBatch(carpeta: string, archivos?: string[], modo?: 
     const vids = await projectVideos(path.join(/*turbopackIgnore: true*/ real, d));
     if (vids.length) conVideo.push({ nombre: d, videos: vids });
   }
-  const mode = modo ?? (sueltos.length ? 'videos' : 'carpetas');
+  const mode: BatchMode = modo ?? (conVideo.length && !sueltos.length ? 'carpetas' : 'videos');
   const detectado = { videosSueltos: sueltos.length, subcarpetasConVideo: conVideo.length };
   const byName = (a: string, b: string) => a.localeCompare(b, 'es', { numeric: true });
   const videos: BatchPreview['videos'] = [];
@@ -257,31 +319,20 @@ export async function previewBatch(carpeta: string, archivos?: string[], modo?: 
     const names = sueltos.filter((n) => !archivos?.length || archivos.includes(n)).sort(byName);
     if (!names.length) throw new EditError(conVideo.length ? `No hay videos sueltos, pero sí ${conVideo.length} subcarpeta(s) con video: usa «una subcarpeta = un proyecto».` : 'No hay videos en esa carpeta (mp4, mov, m4v, webm, mkv, avi).', 400);
     if (names.length > BATCH_LIMITS.maxVideos) throw new EditError(`Hay ${names.length} videos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
-    const all = new Set(entries.map((e) => e.name));
     for (const nombre of names) {
-      videos.push({ nombre, ...(await probeProblem(path.join(/*turbopackIgnore: true*/ real, nombre))), instruccionPropia: all.has(`${path.parse(nombre).name}.txt`) });
+      const ruta = path.join(/*turbopackIgnore: true*/ real, nombre);
+      const texto = await instructionText(real, ruta, false);
+      videos.push({ nombre, ruta, ...(await probeProblem(ruta)), instruccionPropia: !!texto, ...(texto ? { instruccionTexto: texto } : {}) });
     }
+  } else if (mode === 'proyecto') {
+    const vids = await projectVideos(real);
+    if (!vids.length) throw new EditError('Esa carpeta no tiene ningún video (ni en su raíz ni un nivel más abajo).', 400);
+    videos.push(await projectRow(real, path.basename(real), vids));
   } else {
     const projects = conVideo.filter((c) => !archivos?.length || archivos.includes(c.nombre)).sort((a, b) => byName(a.nombre, b.nombre));
     if (!projects.length) throw new EditError('No hay subcarpetas con video en esa carpeta (cada subcarpeta debe tener al menos un video).', 400);
     if (projects.length > BATCH_LIMITS.maxVideos) throw new EditError(`Hay ${projects.length} proyectos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
-    for (const pr of projects) {
-      // El video principal es el más largo que sirva; los demás quedan como material del proyecto
-      const probed = await Promise.all(pr.videos.map(async (f) => ({ f, ...(await probeProblem(f)) })));
-      const usable = probed.filter((x) => !x.problema).sort((a, b) => b.duracion - a.duracion);
-      const main = usable[0] ?? probed.sort((a, b) => b.duracion - a.duracion)[0];
-      const dir = path.join(/*turbopackIgnore: true*/ real, pr.nombre);
-      const files = await fs.readdir(dir).catch(() => [] as string[]);
-      const instr = files.some((f) => INSTR_FILE.test(f)) || files.includes(`${path.parse(main.f).name}.txt`);
-      videos.push({
-        nombre: pr.nombre,
-        video: path.relative(dir, main.f),
-        otros: pr.videos.length - 1,
-        duracion: main.duracion,
-        instruccionPropia: instr,
-        ...(usable.length ? {} : { problema: main.problema ?? 'ningún video sirve' }),
-      });
-    }
+    for (const pr of projects) videos.push(await projectRow(path.join(/*turbopackIgnore: true*/ real, pr.nombre), pr.nombre, pr.videos));
   }
   const segundos = videos.filter((v) => !v.problema).reduce((s, v) => s + v.duracion, 0);
   const transcriptor = (await getEnvSettings()).transcriptor === 'whisper' ? 'whisper' : 'elevenlabs';
@@ -303,42 +354,44 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     throw new EditError('Los lotes los edita Claude: elige «Claude · mi suscripción» en el selector IA de la barra superior.', 400);
   }
   await getProfile(input.perfilId);
-  const pv = await previewBatch(input.carpeta, input.archivos, input.modo);
+  const sources = input.fuentes ?? (input.carpeta ? [{ carpeta: input.carpeta, modo: input.modo, archivos: input.archivos }] : []);
+  if (!sources.length) throw new EditError('Elige al menos una carpeta.', 400);
+  const previews: BatchPreview[] = [];
+  for (const src of sources) previews.push(await previewBatch(src.carpeta, src.archivos, src.modo));
   const tagged = input.carpetasEtiquetadas?.length ? await validateTaggedMaterialFolders(input.carpetasEtiquetadas) : [];
-  const ok = pv.videos.filter((v) => !v.problema);
-  if (!ok.length) throw new EditError('Ninguno de los videos sirve (revisa los problemas de la lista).', 400);
+  // Ajustes por proyecto (instrucción, estilo, marca); los estilos se comprueban antes de crear nada
+  const overrides = new Map((input.porProyecto ?? []).map((o) => [`${o.fuente}:${o.nombre}`, o]));
+  for (const o of overrides.values()) if (o.perfilId) await getProfile(o.perfilId);
   const now = new Date().toISOString();
   const items: BatchItem[] = [];
-  for (const v of pv.videos) {
-    const dir = pv.modo === 'carpetas' ? path.join(/*turbopackIgnore: true*/ pv.carpeta, v.nombre) : pv.carpeta;
-    const videoFile = pv.modo === 'carpetas' ? path.join(/*turbopackIgnore: true*/ dir, v.video ?? '') : path.join(/*turbopackIgnore: true*/ pv.carpeta, v.nombre);
-    let propia: string | undefined;
-    if (v.instruccionPropia) {
-      const files = await fs.readdir(dir).catch(() => [] as string[]);
-      const candidates = [`${path.parse(videoFile).name}.txt`, ...(pv.modo === 'carpetas' ? files.filter((f) => INSTR_FILE.test(f)) : [])];
-      const texts: string[] = [];
-      for (const c of candidates) {
-        const t = (await fs.readFile(path.join(/*turbopackIgnore: true*/ dir, c), 'utf8').catch(() => '')).trim();
-        if (t) texts.push(t);
-      }
-      propia = texts.join('\n\n').slice(0, 8000) || undefined;
+  previews.forEach((pv, fi) => {
+    for (const v of pv.videos) {
+      const o = overrides.get(`${fi}:${v.nombre}`);
+      const propia = (o?.instruccion !== undefined ? o.instruccion.trim() : v.instruccionTexto) || undefined;
+      items.push({
+        id: randomUUID().slice(0, 8),
+        ruta: v.ruta,
+        nombre: v.nombre,
+        ...(v.carpetaProyecto ? { carpetaProyecto: v.carpetaProyecto } : {}),
+        duracion: v.duracion,
+        ...(propia ? { instruccionPropia: propia.slice(0, 8000) } : {}),
+        ...(o?.perfilId ? { perfilId: o.perfilId } : {}),
+        ...(o && o.marcaId !== undefined ? { marcaId: o.marcaId || null } : {}),
+        estado: v.problema ? 'error' : 'pendiente',
+        pasadas: 0,
+        fallos: 0,
+        ...(v.problema ? { error: `Se omite: ${v.problema}.` } : {}),
+      });
     }
-    items.push({
-      id: randomUUID().slice(0, 8),
-      ruta: videoFile,
-      nombre: v.nombre,
-      ...(pv.modo === 'carpetas' ? { carpetaProyecto: dir } : {}),
-      duracion: v.duracion,
-      ...(propia ? { instruccionPropia: propia } : {}),
-      estado: v.problema ? 'error' : 'pendiente',
-      pasadas: 0,
-      fallos: 0,
-      ...(v.problema ? { error: `Se omite: ${v.problema}.` } : {}),
-    });
-  }
+  });
+  const ok = items.filter((it) => it.estado !== 'error');
+  if (!ok.length) throw new EditError('Ninguno de los videos sirve (revisa los problemas de la lista).', 400);
+  if (items.length > BATCH_LIMITS.maxVideos) throw new EditError(`Son ${items.length} proyectos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
+  const pv = previews[0];
+  const costo = round(previews.reduce((s2, x) => s2 + x.costoUSD, 0));
   const b: Batch = {
     id: `lote-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`,
-    titulo: input.titulo || `Lote ${path.basename(pv.carpeta)}`,
+    titulo: input.titulo || `Lote ${previews.map((x) => path.basename(x.carpeta)).join(' + ').slice(0, 70)}`,
     creado: now,
     actualizado: now,
     instruccion: input.instruccion,
@@ -350,8 +403,9 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     notaObjetivo: input.notaObjetivo,
     ...(input.horaLimite ? { horaLimite: nextLocalTime(input.horaLimite) } : {}),
     modo: pv.modo,
+    fuentes: previews.map((x) => ({ carpeta: x.carpeta, modo: x.modo })),
     ...(tagged.length ? { carpetasEtiquetadas: tagged } : {}),
-    presupuestoUSD: pv.costoUSD,
+    presupuestoUSD: costo,
     transcriptor: pv.transcriptor,
     estado: 'activo',
     items,
@@ -359,7 +413,7 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
   };
   log(
     b,
-    `Lote creado: ${ok.length} ${pv.modo === 'carpetas' ? 'proyectos (una subcarpeta cada uno)' : 'videos'}, ${b.espacios} a la vez, hasta ${b.pasadasMax} pasadas (nota objetivo ${b.notaObjetivo})${tagged.length ? `, con ${tagged.length} carpeta(s) con etiqueta: ${tagged.map((t) => `«${t.etiqueta}»`).join(', ')}` : ''}.`
+    `Lote creado: ${ok.length} proyecto(s) de ${previews.length} carpeta(s), ${items.filter((it) => it.perfilId || it.marcaId !== undefined || it.instruccionPropia).length} con ajustes propios, ${b.espacios} a la vez, hasta ${b.pasadasMax} pasadas (nota objetivo ${b.notaObjetivo})${tagged.length ? `, con ${tagged.length} carpeta(s) con etiqueta: ${tagged.map((t) => `«${t.etiqueta}»`).join(', ')}` : ''}.`
   );
   await withLock(() => saveBatch(b));
   kickBatchRunner();
@@ -477,10 +531,10 @@ async function prepareItem(b: Batch, it: BatchItem) {
   const meta = NewEditMetaSchema.parse({
     titulo: (it.carpetaProyecto ? it.nombre : path.parse(it.nombre).name).slice(0, 80),
     pedido: firstPassPedido(b, it).slice(0, 30000),
-    perfilId: b.perfilId,
+    perfilId: it.perfilId ?? b.perfilId,
     revisarAntes: false,
     rutaLocal: it.ruta,
-    ...(b.marcaId ? { marcaId: b.marcaId } : {}),
+    ...((it.marcaId === undefined ? b.marcaId : it.marcaId) ? { marcaId: (it.marcaId === undefined ? b.marcaId : it.marcaId) as string } : {}),
   });
   const edit = await createEdit(meta, null, { fueraDeProyectos: true, loteId: b.id });
   await setMaterialFolder(`edit:${edit.id}`, it.carpetaProyecto ?? b.carpeta).catch(() => null);

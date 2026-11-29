@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Play, RotateCcw, Square, Cpu } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { Batch, BatchItemState, BatchPreview } from '@/lib/editor/batch';
 import { FolderPickerModal } from '@/components/material/FolderPickerModal';
@@ -257,11 +257,27 @@ function BatchCard({ b, onAction, onOpenEdit }: { b: Batch; onAction: (a: string
   );
 }
 
+type Mode = 'videos' | 'carpetas' | 'proyecto';
+interface Ajuste {
+  abierto: boolean;
+  /** undefined = la del .txt (o ninguna). */
+  instruccion?: string;
+  /** '' = el del lote. */
+  perfilId: string;
+  /** '' = la del lote; '-' = sin marca. */
+  marcaId: string;
+}
+interface Fuente {
+  vista: BatchPreview;
+  elegidos: Set<string>;
+  ajustes: Record<string, Ajuste>;
+}
+
+const MODE_LABEL: Record<Mode, string> = { videos: 'cada video suelto', carpetas: 'cada subcarpeta', proyecto: 'la carpeta entera (1 proyecto)' };
+
 function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; onCancel: () => void; onCreated: () => void }) {
-  const [carpeta, setCarpeta] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
-  const [vista, setVista] = useState<BatchPreview | null>(null);
-  const [elegidos, setElegidos] = useState<Set<string>>(new Set());
+  const [fuentes, setFuentes] = useState<Fuente[]>([]);
   const [titulo, setTitulo] = useState('');
   const [instruccion, setInstruccion] = useState('');
   const [perfilId, setPerfilId] = useState(perfiles[0]?.id ?? '');
@@ -286,50 +302,72 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
     };
   }, []);
 
-  const preview = async (ruta: string, archivos?: string[], modo?: 'videos' | 'carpetas') => {
+  /** Lee una carpeta (o la vuelve a leer en otro modo) y la pone en la posición idx (o al final). */
+  const load = async (ruta: string, modo?: Mode, idx?: number) => {
     setBusy(true);
     setError(null);
     try {
-      const d = await call<{ vista: BatchPreview }>('/api/editor/batches', { accion: 'previsualizar', carpeta: ruta, ...(archivos ? { archivos } : {}), ...(modo ? { modo } : {}) });
-      if (!archivos) {
-        setVista(d.vista);
-        setElegidos(new Set(d.vista.videos.filter((v) => !v.problema).map((v) => v.nombre)));
+      const d = await call<{ vista: BatchPreview }>('/api/editor/batches', { accion: 'previsualizar', carpeta: ruta, ...(modo ? { modo } : {}) });
+      const f: Fuente = { vista: d.vista, elegidos: new Set(d.vista.videos.filter((v) => !v.problema).map((v) => v.nombre)), ajustes: {} };
+      if (idx === undefined && fuentes.some((x) => x.vista.carpeta === d.vista.carpeta)) {
+        setError('Esa carpeta ya está en el lote.');
+        return;
       }
-      return d.vista;
+      setFuentes((prev) => {
+        if (idx === undefined) return prev.some((x) => x.vista.carpeta === d.vista.carpeta) ? prev : [...prev, f];
+        const next = [...prev];
+        next[idx] = f;
+        return next;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo leer la carpeta.');
-      return null;
     } finally {
       setBusy(false);
     }
   };
 
-  const toggle = (n: string) => {
-    const next = new Set(elegidos);
-    if (next.has(n)) next.delete(n);
-    else next.add(n);
-    setElegidos(next);
-  };
+  const update = (fi: number, fn: (f: Fuente) => Fuente) => setFuentes((prev) => prev.map((f, i) => (i === fi ? fn(f) : f)));
+  const toggle = (fi: number, n: string) =>
+    update(fi, (f) => {
+      const e = new Set(f.elegidos);
+      if (e.has(n)) e.delete(n);
+      else e.add(n);
+      return { ...f, elegidos: e };
+    });
+  const ajuste = (f: Fuente, n: string): Ajuste => f.ajustes[n] ?? { abierto: false, perfilId: '', marcaId: '' };
+  const setAjuste = (fi: number, n: string, patch: Partial<Ajuste>) => update(fi, (f) => ({ ...f, ajustes: { ...f.ajustes, [n]: { ...ajuste(f, n), ...patch } } }));
+  const total = fuentes.reduce((s2, f) => s2 + f.elegidos.size, 0);
 
   const create = async () => {
-    if (!vista || !elegidos.size) return;
+    if (!total) return;
     setBusy(true);
     setError(null);
     try {
-      const archivos = [...elegidos];
+      const porProyecto: Array<{ fuente: number; nombre: string; instruccion?: string; perfilId?: string; marcaId?: string | null }> = [];
+      fuentes.forEach((f, fi) => {
+        for (const v of f.vista.videos) {
+          if (!f.elegidos.has(v.nombre)) continue;
+          const a = f.ajustes[v.nombre];
+          if (!a) continue;
+          const o: (typeof porProyecto)[number] = { fuente: fi, nombre: v.nombre };
+          if (a.instruccion !== undefined) o.instruccion = a.instruccion;
+          if (a.perfilId) o.perfilId = a.perfilId;
+          if (a.marcaId) o.marcaId = a.marcaId === '-' ? null : a.marcaId;
+          if (Object.keys(o).length > 2) porProyecto.push(o);
+        }
+      });
       await call('/api/editor/batches', {
         accion: 'crear',
         titulo: titulo.trim(),
         instruccion: instruccion.trim(),
-        carpeta: vista.carpeta,
         perfilId,
         ...(marcaId ? { marcaId } : {}),
         espacios,
         pasadasMax: pasadas,
         notaObjetivo: nota,
         ...(limite ? { horaLimite: limite } : {}),
-        archivos,
-        modo: vista.modo,
+        fuentes: fuentes.map((f) => ({ carpeta: f.vista.carpeta, modo: f.vista.modo, archivos: [...f.elegidos] })),
+        ...(porProyecto.length ? { porProyecto } : {}),
         ...(etiquetadas.length ? { carpetasEtiquetadas: etiquetadas } : {}),
       });
       onCreated();
@@ -341,12 +379,13 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
   };
 
   const field = 'input-clean h-9 px-2.5 text-[13px]';
+  const small = 'input-clean h-8 px-2 text-[12px]';
   return (
     <section className="space-y-4 rounded-xl border border-line bg-surface p-4">
       <div className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-3">
           <label className="block space-y-1">
-            <span className="text-[12px] font-medium text-fg">Instrucción para Claude (vale para todos los videos)</span>
+            <span className="text-[12px] font-medium text-fg">Instrucción para Claude (vale para todos; cada proyecto puede añadir la suya)</span>
             <textarea
               value={instruccion}
               onChange={(e) => setInstruccion(e.target.value)}
@@ -355,25 +394,21 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
               className="input-clean w-full resize-y px-3 py-2 text-[13px]"
             />
             <span className="text-[11px] text-fg-subtle">
-              Si un video necesita algo distinto, pon un .txt con el mismo nombre junto al video (p. ej. «video-3.txt»). Con una subcarpeta por proyecto, también vale un «instrucciones.txt», «pedido.txt» o «brief.txt» dentro de la subcarpeta.
+              La instrucción propia de cada proyecto se escribe abajo, en «Ajustar», o con un .txt: «video-3.txt» junto al video, o «instrucciones.txt» / «pedido.txt» / «brief.txt» dentro de la carpeta del proyecto.
             </span>
           </label>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={() => setPicking(true)} className="btn-secondary h-9 px-3 text-[13px]">
-              <FolderOpen className="h-4 w-4" /> {carpeta ? 'Cambiar carpeta' : 'Elegir carpeta de videos'}
+            <button type="button" onClick={() => setPicking(true)} disabled={busy} className="btn-secondary h-9 px-3 text-[13px]">
+              <FolderOpen className="h-4 w-4" /> {fuentes.length ? 'Añadir otra carpeta' : 'Elegir carpeta'}
             </button>
-            {carpeta && (
-              <span className="truncate text-[12px] text-fg-muted" title={carpeta}>
-                {carpeta}
-              </span>
-            )}
+            {fuentes.length > 0 && <span className="text-[12px] text-fg-muted">{fuentes.length} carpeta(s) · {total} proyecto(s)</span>}
           </div>
           <input value={titulo} onChange={(e) => setTitulo(e.target.value)} maxLength={80} placeholder="Nombre del lote (opcional)" className={`${field} w-full`} />
         </div>
 
         <div className="grid grid-cols-2 gap-3 text-[12px]">
           <label className="col-span-2 space-y-1">
-            <span className="text-fg-muted">Estilo</span>
+            <span className="text-fg-muted">Estilo del lote (por defecto)</span>
             <select value={perfilId} onChange={(e) => setPerfilId(e.target.value)} className={`${field} w-full`}>
               {perfiles.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -384,7 +419,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
           </label>
           {marcas.length > 0 && (
             <label className="col-span-2 space-y-1">
-              <span className="text-fg-muted">Marca</span>
+              <span className="text-fg-muted">Marca del lote (por defecto)</span>
               <select
                 value={marcaId}
                 onChange={(e) => {
@@ -435,53 +470,114 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
         </div>
       </div>
 
-      {vista && (
-        <div className="space-y-2">
-          {vista.detectado.videosSueltos > 0 && vista.detectado.subcarpetasConVideo > 0 && (
-            <div className="flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
-              <span>Un proyecto por:</span>
-              {(['videos', 'carpetas'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => void preview(vista.carpeta, undefined, m)}
-                  className={`rounded-full border px-2.5 py-1 text-[11px] ${vista.modo === m ? 'border-accent bg-surface-2 font-medium text-fg' : 'border-line hover:text-fg'}`}
-                >
-                  {m === 'videos' ? `video suelto (${vista.detectado.videosSueltos})` : `subcarpeta (${vista.detectado.subcarpetasConVideo})`}
-                </button>
-              ))}
+      {fuentes.map((f, fi) => {
+        const v0 = f.vista;
+        const modes: Mode[] = (['videos', 'carpetas', 'proyecto'] as Mode[]).filter((m) => (m === 'videos' ? v0.detectado.videosSueltos > 0 : m === 'carpetas' ? v0.detectado.subcarpetasConVideo > 0 : true));
+        return (
+          <div key={v0.carpeta} className="space-y-2 rounded-lg border border-line p-3">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <FolderOpen className="h-4 w-4 text-accent" />
+              <span className="min-w-0 flex-1 truncate font-medium text-fg" title={v0.carpeta}>
+                {v0.carpeta}
+              </span>
+              <button type="button" onClick={() => setFuentes((prev) => prev.filter((_, i) => i !== fi))} className="text-fg-subtle hover:text-fg" aria-label="Quitar carpeta del lote">
+                <X className="h-4 w-4" />
+              </button>
             </div>
-          )}
-          <div className="text-[12px] text-fg-muted">
-            {vista.modo === 'carpetas'
-              ? `${vista.videos.length} proyecto(s): una subcarpeta cada uno. El video principal es el más largo; el resto de la subcarpeta es su material. Elige cuáles entran.`
-              : `${vista.videos.length} video(s) en la carpeta · elige cuáles entran`}
-          </div>
-          <div className="desktop-scroll max-h-64 divide-y divide-line overflow-y-auto rounded-lg border border-line">
-            {vista.videos.map((v) => (
-              <label key={v.nombre} className={`flex items-center gap-3 px-3 py-1.5 text-[12px] ${v.problema ? 'opacity-60' : 'cursor-pointer'}`}>
-                <input type="checkbox" disabled={!!v.problema} checked={elegidos.has(v.nombre)} onChange={() => toggle(v.nombre)} />
-                <span className="min-w-0 flex-1 truncate text-fg">
-                  {v.nombre}
-                  {v.video && (
-                    <span className="ml-2 text-[11px] text-fg-subtle">
-                      ▸ {v.video}
-                      {v.otros ? ` + ${v.otros} video(s) de material` : ''}
-                    </span>
-                  )}
-                </span>
-                {v.instruccionPropia && <span className="text-[11px] text-accent">+ instrucción propia</span>}
-                <span className="tabular-nums text-fg-subtle">{mmss(v.duracion)}</span>
-                {v.problema && <span className="text-rose-600 dark:text-rose-400">{v.problema}</span>}
-              </label>
-            ))}
-          </div>
-          <div className="space-y-1 text-[11px] text-fg-subtle">
-            <div className="flex flex-wrap items-center gap-2">
-              <MaterialFolderField value={null} onChange={() => undefined} taggedFolders={etiquetadas} onTaggedFoldersChange={setEtiquetadas} soloEtiquetadas />
+            {modes.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
+                <span>Un proyecto por:</span>
+                {modes.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void load(v0.carpeta, m, fi)}
+                    className={`rounded-full border px-2.5 py-1 ${v0.modo === m ? 'border-accent bg-surface-2 font-medium text-fg' : 'border-line hover:text-fg'}`}
+                  >
+                    {MODE_LABEL[m]}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="desktop-scroll max-h-80 divide-y divide-line overflow-y-auto rounded-lg border border-line">
+              {v0.videos.map((v) => {
+                const a = ajuste(f, v.nombre);
+                const custom = a.instruccion !== undefined || a.perfilId || a.marcaId;
+                return (
+                  <div key={v.nombre} className={`px-3 py-1.5 text-[12px] ${v.problema ? 'opacity-60' : ''}`}>
+                    <div className="flex items-center gap-3">
+                      <input type="checkbox" disabled={!!v.problema} checked={f.elegidos.has(v.nombre)} onChange={() => toggle(fi, v.nombre)} aria-label={`Incluir ${v.nombre}`} />
+                      <span className="min-w-0 flex-1 truncate text-fg">
+                        {v.nombre}
+                        {v.video && (
+                          <span className="ml-2 text-[11px] text-fg-subtle">
+                            ▸ {v.video}
+                            {v.otros ? ` + ${v.otros} video(s) de material` : ''}
+                          </span>
+                        )}
+                      </span>
+                      {(v.instruccionPropia || custom) && <span className="text-[11px] text-accent">{custom ? 'ajustes propios' : '+ instrucción propia'}</span>}
+                      <span className="tabular-nums text-fg-subtle">{mmss(v.duracion)}</span>
+                      {v.problema ? (
+                        <span className="text-rose-600 dark:text-rose-400">{v.problema}</span>
+                      ) : (
+                        <button type="button" onClick={() => setAjuste(fi, v.nombre, { abierto: !a.abierto })} className="text-[11px] text-fg-muted underline-offset-2 hover:text-fg hover:underline">
+                          {a.abierto ? 'Cerrar' : 'Ajustar'}
+                        </button>
+                      )}
+                    </div>
+                    {a.abierto && (
+                      <div className="mt-2 grid gap-2 pb-1 pl-7 sm:grid-cols-2">
+                        <textarea
+                          value={a.instruccion ?? v.instruccionTexto ?? ''}
+                          onChange={(e) => setAjuste(fi, v.nombre, { instruccion: e.target.value })}
+                          rows={3}
+                          maxLength={8000}
+                          placeholder="Instrucción propia de este proyecto (se suma a la del lote y manda si chocan)"
+                          className="input-clean resize-y px-2 py-1.5 text-[12px] sm:col-span-2"
+                        />
+                        <select value={a.perfilId} onChange={(e) => setAjuste(fi, v.nombre, { perfilId: e.target.value })} className={small} aria-label="Estilo de este proyecto">
+                          <option value="">Estilo: el del lote</option>
+                          {perfiles.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.nombre}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={a.marcaId}
+                          onChange={(e) => {
+                            const m = marcas.find((x) => x.id === e.target.value);
+                            setAjuste(fi, v.nombre, { marcaId: e.target.value, ...(m?.perfilId && perfiles.some((x) => x.id === m.perfilId) && !a.perfilId ? { perfilId: m.perfilId } : {}) });
+                          }}
+                          className={small}
+                          aria-label="Marca de este proyecto"
+                        >
+                          <option value="">Marca: la del lote</option>
+                          <option value="-">Sin marca</option>
+                          {marcas.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.nombre}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-            <p>Carpetas con etiqueta para TODOS los proyectos del lote (ej. «Testimonios», «Resultados de clientes»): Claude solo las usa en la parte donde el video, las instrucciones o el material hablan de ese tema.</p>
           </div>
+        );
+      })}
+
+      {fuentes.length > 0 && (
+        <div className="space-y-1 text-[11px] text-fg-subtle">
+          <div className="flex flex-wrap items-center gap-2">
+            <MaterialFolderField value={null} onChange={() => undefined} taggedFolders={etiquetadas} onTaggedFoldersChange={setEtiquetadas} soloEtiquetadas />
+          </div>
+          <p>Carpetas con etiqueta para TODOS los proyectos del lote (ej. «Testimonios», «Resultados de clientes»): Claude solo las usa en la parte donde el video, las instrucciones o el material hablan de ese tema.</p>
           <p className="text-[12px] text-fg-muted">Las ediciones quedan como borrador: las apruebas tú.</p>
         </div>
       )}
@@ -496,21 +592,20 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
         <button type="button" onClick={onCancel} className="btn-secondary h-9 px-3 text-[13px]">
           Cancelar
         </button>
-        <button type="button" disabled={busy || !vista || !elegidos.size || instruccion.trim().length < 5 || !perfilId} onClick={() => void create()} className="btn-primary h-9 px-3 text-[13px]">
-          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Moon className="h-4 w-4" />} Empezar lote ({elegidos.size})
+        <button type="button" disabled={busy || !total || instruccion.trim().length < 5 || !perfilId} onClick={() => void create()} className="btn-primary h-9 px-3 text-[13px]">
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Moon className="h-4 w-4" />} Empezar lote ({total})
         </button>
       </div>
 
       <FolderPickerModal
         open={picking}
-        initial={carpeta}
-        title="Carpeta de videos del lote"
-        hint="Elige la carpeta con los videos en bruto (solo se toman los del primer nivel). Los originales no se tocan: cada edición trabaja sobre una copia. Claude también podrá ver el resto de la carpeta como material."
+        initial={fuentes[fuentes.length - 1]?.vista.carpeta ?? null}
+        title="Carpeta para el lote"
+        hint="Elige una carpeta: con videos sueltos (cada video = un proyecto), con una subcarpeta por proyecto, o la carpeta de un solo proyecto. Puedes añadir varias. Los originales no se tocan: cada edición trabaja sobre una copia."
         onClose={() => setPicking(false)}
         onPick={async (ruta) => {
           setPicking(false);
-          setCarpeta(ruta);
-          await preview(ruta);
+          await load(ruta);
         }}
       />
     </section>

@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
 }
 
 const Body = z.discriminatedUnion('accion', [
-  z.object({ accion: z.literal('previsualizar'), carpeta: z.string().trim().min(2).max(1000), archivos: z.array(z.string().max(260)).max(60).optional(), modo: z.enum(['videos', 'carpetas']).optional() }),
+  z.object({ accion: z.literal('previsualizar'), carpeta: z.string().trim().min(2).max(1000), archivos: z.array(z.string().max(260)).max(60).optional(), modo: z.enum(['videos', 'carpetas', 'proyecto']).optional() }),
   BatchInputSchema.extend({ accion: z.literal('crear') }),
 ]);
 
