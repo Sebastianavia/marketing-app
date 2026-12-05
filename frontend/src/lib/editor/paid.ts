@@ -50,21 +50,42 @@ export async function requestApproval(editId: string, concepto: string, montoUSD
   return ap;
 }
 
-/** Descuenta `costo` de una aprobación aprobada (con 10 % de margen). Lanza si no alcanza. */
+/** Comprueba que la aprobación existe, está aprobada y tiene saldo suficiente (con 10 % de margen), sin descontar todavía. */
+export function checkApprovalBalance(p: EditProject, aprobacionId: string, costo: number): EditApproval {
+  const a = (p.aprobaciones ?? []).find((x) => x.id === aprobacionId);
+  if (!a) throw new PaidError('Esa aprobación no existe: pide una con pedir_aprobacion.', 404);
+  if (a.estado !== 'aprobada') throw new PaidError(a.estado === 'pendiente' ? 'La persona aún no ha aprobado el gasto: termina tu turno y espera.' : 'La persona rechazó ese gasto.', 403);
+  const saldo = a.montoUSD * 1.1 - a.usadoUSD;
+  if (costo > saldo + 1e-6) throw new PaidError(`No alcanza: cuesta ~$${costo.toFixed(3)} y quedan $${Math.max(0, saldo).toFixed(3)} aprobados. Pide otra aprobación.`, 402);
+  return a;
+}
+
+/** Descuenta `costo` de una aprobación aprobada (con 10 % de margen) y suma al gasto de la edición. Lanza si no alcanza. */
 export async function spendApproval(editId: string, aprobacionId: string, costo: number) {
   await updateEdit(editId, (p) => {
-    const a = (p.aprobaciones ?? []).find((x) => x.id === aprobacionId);
-    if (!a) throw new PaidError('Esa aprobación no existe: pide una con pedir_aprobacion.', 404);
-    if (a.estado !== 'aprobada') throw new PaidError(a.estado === 'pendiente' ? 'La persona aún no ha aprobado el gasto: termina tu turno y espera.' : 'La persona rechazó ese gasto.', 403);
-    const saldo = a.montoUSD * 1.1 - a.usadoUSD;
-    if (costo > saldo + 1e-6) throw new PaidError(`No alcanza: cuesta ~$${costo.toFixed(3)} y quedan $${Math.max(0, saldo).toFixed(3)} aprobados. Pide otra aprobación.`, 402);
+    const a = checkApprovalBalance(p, aprobacionId, costo);
     a.usadoUSD = Number((a.usadoUSD + costo).toFixed(4));
+    p.costoUSD = Number(((p.costoUSD ?? 0) + costo).toFixed(4));
   });
 }
 
-async function assertDaily(costo: number) {
+/** Devuelve saldo a una aprobación si un proveedor falló sin cobrar (o ajusta la diferencia real). */
+export async function refundApproval(editId: string, aprobacionId: string, costo: number) {
+  if (costo <= 0) return;
+  await updateEdit(editId, (p) => {
+    const a = (p.aprobaciones ?? []).find((x) => x.id === aprobacionId);
+    if (a) a.usadoUSD = Math.max(0, Number((a.usadoUSD - costo).toFixed(4)));
+    p.costoUSD = Math.max(0, Number(((p.costoUSD ?? 0) - costo).toFixed(4)));
+  });
+}
+
+export async function assertDailyLimit(costo: number) {
   const s = await getSettings();
   await assertWithinDailyLimit(costo, s.dailyLimitUSD);
+}
+
+async function assertDaily(costo: number) {
+  await assertDailyLimit(costo);
 }
 
 // ── Corregir una palabra (idea 40) ───────────────────────────────────────────

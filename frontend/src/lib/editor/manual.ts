@@ -373,6 +373,17 @@ export const CAPABILITIES_RADAR: Array<{ titulo: string; items: string[] }> = [
     ],
   },
   {
+    titulo: 'Generación con IA conectada (de pago, con tarjeta de aprobación)',
+    items: [
+      'Avatares y fotos de referencia (avatares_y_voces, avatar_fotos, $0): lista las personas guardadas en Lulo con sus fotos de referencia y voces de ElevenLabs; copia sus fotos a claude/ si hace falta verlas o usarlas.',
+      'Creación de imágenes (imagen_costo → pedir_aprobacion → imagen_crear): GPT-Image-2, Seedream y Nano Banana con avatarId (mantiene la cara real) + fotos extra de referencia. Guarda directo en claude/.',
+      'Avatar Studio (avatar_costo → pedir_aprobacion → avatar_video): HeyGen Avatar IV (foto o avatarId + texto con ElevenLabs o audio propio cortado del crudo) → MP4 en claude/.',
+      'Clips de video IA · De Guion a Video (clip_ia_costo → pedir_aprobacion → clip_ia_generar): Grok Imagine 1.5, Gemini Omni 1.1 Flash, Veo 3.1 Lite, Hailuo 3 Max, Kling 3.0 y Wan 3.0 (texto→video o imagen→video con imagenInicial + avatarId) → MP4 en claude/.',
+      'Clonación y reemplazo (clonacion_costo → pedir_aprobacion → clonacion_video): Seedance 2.0 reemplaza cara, objeto o voz sobre un clip corto (1,8–15 s) → MP4 en claude/.',
+      'Voice Studio (voz_costo → pedir_aprobacion → voz_generar) y UGC Studio (ugc_storyboard → ugc_costo → pedir_aprobacion → ugc_renderizar → ugc_montar) → archivos en claude/.',
+    ],
+  },
+  {
     titulo: 'Material y referencias',
     items: [
       'Carpeta de material y adjuntos de la persona (fotos, videos, logos, guiones); descargas libres de internet (iconos, fotos, música y efectos sin derechos); yt-dlp para videos de referencia.',

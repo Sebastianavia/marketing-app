@@ -1,0 +1,1018 @@
+import fs from 'fs/promises';
+import fsSync from 'fs';
+import path from 'path';
+import { z } from 'zod';
+import { errorMessage } from '@/lib/errors';
+import { isInside } from '@/lib/fs/inside';
+import { getStorageBasePath } from '@/lib/storage/project-storage';
+import { getMaterialFolder, getTaggedMaterialFolders } from '@/lib/material/material';
+import { avatarPhotoFiles, avatarPhotoPath, getAvatar, listAvatars } from '@/lib/avatars/avatar-store';
+import { getStoredVoices } from '@/lib/storage/voice-storage';
+import { getConfiguredVoiceId } from '@/services/elevenlabs/elevenlabs.service';
+import { synthesizeSpeech } from '@/lib/generation/voice';
+import { generateImages, imageUnitPrice } from '@/lib/generation/image';
+import { DEFAULT_IMAGE_MODEL, IMAGE_MODELS, getImageModel, isValidImageModelId } from '@/config/image-models';
+import { DEFAULT_ELEVEN_MODEL, ELEVEN_MODELS, isKnownElevenModel } from '@/config/elevenlabs-models';
+import {
+  BROLL_MODELS,
+  DEFAULT_BROLL_MODEL,
+  brollResolution,
+  clipChoiceProblem,
+  clipCostUSD,
+  getBrollModel,
+  isBrollModel,
+  pickBrollDuration,
+  type ClipAspect,
+} from '@/config/broll-models';
+import { ttsCost, videoRate } from '@/config/cost-rates';
+import { cloudinaryStorageService } from '@/services/storage/cloudinary.service';
+import { createRenderJob } from '@/lib/jobs/create-job';
+import { getJob } from '@/lib/jobs/job-store';
+import { probeMedia } from '@/lib/video/ffmpeg';
+import { SEEDANCE_MODELS, transformVideoSeedance, validateAndBuildSeedancePayload } from '@/services/faceswap.service';
+import type { SeedanceModelId, SeedanceResolution, SeedanceSize, SeedanceTransformInput } from '@/types/faceswap.types';
+import { downloadToLibrary } from '@/lib/storage/generated-library';
+import { recordUsage } from '@/lib/usage/usage-store';
+import { generateStoryboard, reviseScene } from '@/services/ugc-studio/orchestrator.service';
+import { dispatchSceneRender, getSceneRenderStatus, planSceneRender } from '@/services/ugc-studio/scene-render.service';
+import { assembleStoryboard } from '@/services/ugc-studio/assemble.service';
+import { sanitizeSettings, type ReferenceRole, type Storyboard, type UgcReference } from '@/types/ugc-studio.types';
+import { getEdit, logActivity, updateEdit } from './edit-store';
+import { PaidError, assertDailyLimit, checkApprovalBalance, refundApproval, spendApproval } from './paid';
+import type { EditProject } from './types';
+
+/**
+ * Puente entre Claude del Editor de video y las demás herramientas de generación de Lulo Studio:
+ *  - Avatares guardados (fotos de referencia de cada persona) y voces de ElevenLabs
+ *  - Creación de imágenes (GPT-Image-2, Seedream, Nano Banana)
+ *  - Avatar Studio (HeyGen Avatar IV + ElevenLabs)
+ *  - Voice Studio (ElevenLabs TTS)
+ *  - De Guion a Video · Clips IA (Grok Imagine, Gemini Omni, Veo 3.1, Kling 3.0, Hailuo 3, Wan 3.0)
+ *  - Clonación y reemplazo (Seedance 2.0 en Apimart)
+ *  - UGC Studio (storyboard → render → montaje)
+ *
+ * Todo lo que cuesta dinero pasa por el mismo flujo de aprobación del editor:
+ *   herramienta *_costo ($0) → pedir_aprobacion → tarjeta en la app → herramienta generadora con aprobacionId.
+ * Todos los archivos generados se guardan en `<carpeta de la edición>/claude/` listos para usar en
+ * `dirigir_edicion`, FFmpeg o HyperFrames.
+ */
+
+export interface EditorBridgeTool<S extends z.ZodType = z.ZodType> {
+  name: string;
+  description: string;
+  schema: S;
+  run: (editId: string, input: z.infer<S>) => Promise<unknown>;
+}
+
+const tool = <S extends z.ZodType>(t: EditorBridgeTool<S>) => t as unknown as EditorBridgeTool;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const AVATAR_MODEL = 'heygen/avatar-iv';
+const CHARS_PER_SEC = 15;
+const EDITOR_TOOL_ID = 'video-editor';
+
+export class BridgeToolError extends Error {
+  constructor(
+    message: string,
+    readonly status = 400
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Resuelve un archivo de entrada permitido para esta edición:
+ *  - ruta relativa a la carpeta de la edición (p. ej. `claude/foto.png` o `voz.mp3`),
+ *  - ruta absoluta dentro de la carpeta de la edición, la carpeta de material (o sus carpetas etiquetadas)
+ *    o la carpeta de proyectos de Lulo.
+ */
+async function resolveEditFile(p: EditProject, file: string): Promise<string> {
+  const raw = file.trim();
+  if (!raw) throw new BridgeToolError('Indica la ruta de un archivo.');
+  if (!path.isAbsolute(raw)) {
+    const abs = path.resolve(/*turbopackIgnore: true*/ p.carpeta, raw);
+    if (!isInside(p.carpeta, abs)) throw new BridgeToolError(`«${raw}» está fuera de la carpeta de la edición.`);
+    if (!fsSync.existsSync(abs)) throw new BridgeToolError(`No existe «${raw}» en la carpeta de la edición.`, 404);
+    return abs;
+  }
+  const abs = path.resolve(/*turbopackIgnore: true*/ raw);
+  const key = `edit:${p.id}`;
+  const allowed: string[] = [p.carpeta, await getStorageBasePath()];
+  const mat = await getMaterialFolder(key).catch(() => null);
+  if (mat) allowed.push(mat);
+  for (const extra of await getTaggedMaterialFolders(key).catch(() => [])) allowed.push(extra.carpeta);
+  if (!allowed.some((dir) => isInside(dir, abs))) {
+    throw new BridgeToolError('Solo se pueden usar archivos de la carpeta de la edición, de la carpeta de material o de Proyectos.');
+  }
+  if (!fsSync.existsSync(abs)) throw new BridgeToolError(`No existe «${raw}».`, 404);
+  return abs;
+}
+
+/** Reduce fotos grandes (> 8 MB) antes de subir a Cloudinary / enviar como data URL. */
+async function photoForUpload(file: string): Promise<{ buffer: Buffer; name: string }> {
+  const raw = await fs.readFile(file);
+  if (raw.length <= 8 * 1024 * 1024) return { buffer: raw, name: path.basename(file) };
+  try {
+    type SharpFn = (b: Buffer) => { rotate: () => { resize: (o: object) => { jpeg: (o: object) => { toBuffer: () => Promise<Buffer> } } } };
+    const sharp = ((await import('sharp')) as unknown as { default: SharpFn }).default;
+    const out = await sharp(raw).rotate().resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 88 }).toBuffer();
+    return { buffer: out, name: `${path.parse(file).name}.jpg` };
+  } catch {
+    return { buffer: raw, name: path.basename(file) };
+  }
+}
+
+async function fileToDataUrl(file: string): Promise<string> {
+  const ext = path.extname(file).toLowerCase();
+  if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) {
+    throw new BridgeToolError(`${path.basename(file)}: usa JPG, PNG o WEBP como referencia.`);
+  }
+  const pic = await photoForUpload(file);
+  const mime = pic.name.toLowerCase().endsWith('.png') ? 'png' : pic.name.toLowerCase().endsWith('.webp') ? 'webp' : 'jpeg';
+  return `data:image/${mime};base64,${pic.buffer.toString('base64')}`;
+}
+
+async function copyIntoClaude(p: EditProject, src: string, filename: string): Promise<string> {
+  const rel = path.join('claude', filename);
+  const dest = path.join(/*turbopackIgnore: true*/ p.carpeta, rel);
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  await fs.copyFile(src, dest);
+  return rel.replace(/\\/g, '/');
+}
+
+function wrapPaidError(err: unknown): never {
+  if (err instanceof PaidError) throw new BridgeToolError(err.message, err.status);
+  if (err instanceof BridgeToolError) throw err;
+  throw new BridgeToolError(errorMessage(err, 'No se pudo completar la generación.'), 502);
+}
+
+/** Comprueba aprobación + límite diario antes de gastar; devuelve el check para ejecutar y ajustar al final. */
+async function verifyBeforeSpend(editId: string, aprobacionId: string, estimatedUSD: number) {
+  const p = await getEdit(editId);
+  try {
+    checkApprovalBalance(p, aprobacionId, estimatedUSD);
+    await assertDailyLimit(estimatedUSD);
+  } catch (err) {
+    wrapPaidError(err);
+  }
+  return p;
+}
+
+async function chargeApproval(editId: string, aprobacionId: string, costUSD: number) {
+  if (costUSD <= 0) return;
+  try {
+    await spendApproval(editId, aprobacionId, costUSD);
+  } catch (err) {
+    // Si el costo real superó ligeramente el margen de 10 % después de haberse generado, registrar igual en la edición
+    await updateEdit(editId, (p) => {
+      const a = (p.aprobaciones ?? []).find((x) => x.id === aprobacionId);
+      if (a) a.usadoUSD = Number((a.usadoUSD + costUSD).toFixed(4));
+      p.costoUSD = Number(((p.costoUSD ?? 0) + costUSD).toFixed(4));
+    });
+    if (!(err instanceof PaidError)) throw err;
+  }
+}
+
+// ── 1. Avatares (fotos de referencia) y Voces ────────────────────────────────
+
+const avataresYVoces = tool({
+  name: 'avatares_y_voces',
+  description:
+    'Lista todos los avatares guardados en Lulo Studio (personas con sus fotos de referencia) y las voces de ElevenLabs (clonadas y predeterminada). Úsala antes de imagen_crear, avatar_video, clip_ia_generar, clonacion_video o voz_generar. $0.',
+  schema: z.object({}),
+  run: async () => {
+    const avatars = await listAvatars().catch(() => []);
+    const voces = await getStoredVoices().catch(() => []);
+    return {
+      avatares: avatars.map((a) => ({
+        id: a.id,
+        nombre: a.name,
+        descripcion: a.description,
+        fotos: a.photos.length,
+        tienePortada: Boolean(a.cover ?? a.photos[0]),
+      })),
+      voces: voces.map((v) => ({
+        id: v.id,
+        nombre: v.name,
+        tipo: v.category === 'cloned' ? 'clonada' : 'de catálogo',
+        descripcion: v.description,
+      })),
+      vozPredeterminada: getConfiguredVoiceId(),
+    };
+  },
+});
+
+const avatarFotos = tool({
+  name: 'avatar_fotos',
+  description:
+    'Copia las fotos de referencia de un avatar guardado (portada primero) dentro de `claude/avatares/<avatarId>/` en la carpeta de tu edición para que puedas verlas con Read o usarlas en FFmpeg, HyperFrames o en pantalla dividida. $0.',
+  schema: z.object({
+    avatarId: z.string().min(1),
+    max: z.number().int().min(1).max(14).default(6),
+  }),
+  run: async (editId, { avatarId, max }) => {
+    const p = await getEdit(editId);
+    const { avatar, files } = await avatarPhotoFiles(avatarId, max).catch((err) => {
+      throw new BridgeToolError(errorMessage(err, 'No se encontró ese avatar (mira avatares_y_voces).'), 404);
+    });
+    const outDir = path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', 'avatares', avatar.id);
+    await fs.mkdir(outDir, { recursive: true });
+    const fotos: string[] = [];
+    for (const f of files) {
+      const name = path.basename(f);
+      const dest = path.join(outDir, name);
+      if (!fsSync.existsSync(dest)) await fs.copyFile(f, dest);
+      fotos.push(`claude/avatares/${avatar.id}/${name}`);
+    }
+    return { avatar: { id: avatar.id, nombre: avatar.name, descripcion: avatar.description }, fotos };
+  },
+});
+
+// ── 2. Creación de Imágenes (GPT-Image-2, Seedream, Nano Banana) ────────────
+
+const ImagenBase = z.object({
+  modelo: z
+    .string()
+    .optional()
+    .describe(
+      `Vacío = ${DEFAULT_IMAGE_MODEL}. ` +
+        IMAGE_MODELS.map((m) => `${m.id} (${m.name}; hasta ${m.maxRefs} referencias; resoluciones ${m.resolutions.join('/')}; ≈$${Object.values(m.pricePerImage)[0]}/imagen)`).join(' · ')
+    ),
+  resolucion: z.enum(['1K', '1.5K', '2K', '4K']).default('2K'),
+  cantidad: z.number().int().min(1).max(4).default(1),
+});
+
+function imagenModel(m?: string) {
+  if (m && !isValidImageModelId(m)) throw new BridgeToolError(`Modelo de imagen desconocido: "${m}".`);
+  return m || DEFAULT_IMAGE_MODEL;
+}
+
+function imagenEstimate(input: z.infer<typeof ImagenBase>) {
+  const modelo = imagenModel(input.modelo);
+  const { spec, resolution, unit } = imageUnitPrice(modelo, input.resolucion);
+  return { modelo: spec.id, nombre: spec.name, resolucion: resolution, cantidad: input.cantidad, porImagenUSD: unit, totalUSD: Number((unit * input.cantidad).toFixed(4)) };
+}
+
+const imagenCosto = tool({
+  name: 'imagen_costo',
+  description: 'Creación de imágenes: cuánto costarían N imágenes con un modelo y resolución (GPT-Image-2, Seedream, Nano Banana). No gasta. $0.',
+  schema: ImagenBase,
+  run: async (_editId, input) => imagenEstimate(input),
+});
+
+const imagenCrear = tool({
+  name: 'imagen_crear',
+  description:
+    'Creación de imágenes: genera imágenes realistas con un prompt, opcionalmente usando un avatar guardado (`avatarId`: envía automáticamente sus fotos de referencia para mantener su cara) y fotos extra de tu edición o carpeta de material (`referencias`). DE PAGO: necesita aprobacionId aprobado (imagen_costo → pedir_aprobacion). Guarda las imágenes en `claude/` listas para usar en dirigir_edicion, avatar_video o clip_ia_generar.',
+  schema: ImagenBase.extend({
+    prompt: z.string().trim().min(3).max(4000).describe('Qué se ve: persona, ropa, acción, lugar, luz, encuadre. Concreto.'),
+    avatarId: z.string().optional().describe('Avatar guardado (avatares_y_voces): mantiene la cara de esa persona.'),
+    referencias: z.array(z.string()).max(10).default([]).describe('Fotos extra de la edición o carpeta de material (producto, cartel, ropa, lugar).'),
+    formato: z.string().max(12).default('9:16').describe('9:16, 16:9, 1:1, 4:5 o 3:4'),
+    realismo: z.boolean().default(true).describe('Añade el bloque de realismo (piel real, luz natural, sin look de IA).'),
+    aprobacionId: z.string().min(3),
+  }),
+  run: async (editId, input) => {
+    const est = imagenEstimate(input);
+    const p = await verifyBeforeSpend(editId, input.aprobacionId, est.totalUSD);
+    const spec = getImageModel(est.modelo);
+    if (input.referencias.length > spec.maxRefs - (input.avatarId ? 1 : 0)) {
+      throw new BridgeToolError(`${spec.name} acepta hasta ${spec.maxRefs} referencias en total${input.avatarId ? ' (contando al menos 1 foto del avatar)' : ''}.`);
+    }
+    if (input.avatarId) {
+      await getAvatar(input.avatarId).catch(() => {
+        throw new BridgeToolError('Ese avatar no existe (mira avatares_y_voces).', 404);
+      });
+    }
+    const references: string[] = [];
+    for (const r of input.referencias) references.push(await fileToDataUrl(await resolveEditFile(p, r)));
+
+    const res = await generateImages(
+      {
+        model: est.modelo,
+        prompt: input.prompt,
+        references,
+        aspectRatio: input.formato,
+        resolution: est.resolucion,
+        count: input.cantidad,
+        realism: input.realismo,
+        avatarId: input.avatarId,
+      },
+      { tool: EDITOR_TOOL_ID, saveProject: false }
+    );
+    const cost = Number(res.images.reduce((s, i) => s + (i.costUSD ?? 0), 0).toFixed(4));
+    if (cost > 0) await chargeApproval(editId, input.aprobacionId, cost);
+    if (!res.images.length) throw new BridgeToolError(`No salió ninguna imagen: ${res.errors.join(' · ') || 'sin detalle'}`, 502);
+
+    const imagenes: string[] = [];
+    const stamp = Date.now();
+    for (const [i, img] of res.images.entries()) {
+      const rel = await copyIntoClaude(p, img.path, `imagen-${stamp}-${i + 1}${path.extname(img.path) || '.png'}`);
+      imagenes.push(rel);
+    }
+    await updateEdit(editId, (q) => {
+      logActivity(q, `Claude generó ${imagenes.length} imagen(es) con ${spec.name} (~$${cost.toFixed(3)}).`);
+    });
+    return {
+      imagenes,
+      enviado: { modelo: res.sent.model, formato: res.sent.aspectRatio, resolucion: res.sent.resolution, avatar: res.sent.avatar, fotosAvatar: res.sent.avatarPhotos, referenciasExtra: res.sent.extraRefs },
+      errores: res.errors,
+      costoUSD: cost,
+      nota: 'Míralas con Read antes de montarlas en dirigir_edicion o animarlas con clip_ia_generar / avatar_video.',
+    };
+  },
+});
+
+// ── 3. Voice Studio (ElevenLabs TTS) ─────────────────────────────────────────
+
+const VozInput = z.object({
+  texto: z.string().trim().min(1).max(5000).describe('Lo que se dice. Puede llevar etiquetas de emoción en ElevenLabs v3/v4 como [laughs] o [whispers].'),
+  vozId: z.string().optional().describe('Voz de ElevenLabs (avatares_y_voces). Vacío = la configurada por defecto.'),
+  modelo: z
+    .string()
+    .optional()
+    .describe(`Modelo de ElevenLabs. Vacío = ${DEFAULT_ELEVEN_MODEL}. Opciones: ${ELEVEN_MODELS.map((m) => m.id).join(', ')}`),
+});
+
+function vozModel(m?: string) {
+  if (m && !isKnownElevenModel(m)) throw new BridgeToolError(`Modelo de voz desconocido: "${m}". Usa uno de: ${ELEVEN_MODELS.map((x) => x.id).join(', ')}.`);
+  return m || DEFAULT_ELEVEN_MODEL;
+}
+
+function vozEstimate(input: z.infer<typeof VozInput>) {
+  const modelo = vozModel(input.modelo);
+  const chars = input.texto.length;
+  return { modelo, caracteres: chars, segundosAprox: Number(Math.max(1, chars / CHARS_PER_SEC).toFixed(1)), totalUSD: Number(ttsCost(modelo, chars).toFixed(4)) };
+}
+
+const vozCosto = tool({
+  name: 'voz_costo',
+  description: 'Voice Studio: cuánto costaría generar una locución MP3 con ElevenLabs. No gasta. $0.',
+  schema: VozInput,
+  run: async (_editId, input) => vozEstimate(input),
+});
+
+const vozGenerar = tool({
+  name: 'voz_generar',
+  description:
+    'Voice Studio: genera un audio MP3 con ElevenLabs (voz clonada o predeterminada) y lo guarda en `claude/`. DE PAGO: necesita aprobacionId aprobado (voz_costo → pedir_aprobacion). Sirve para avatar_video, clonacion_video o narración.',
+  schema: VozInput.extend({ aprobacionId: z.string().min(3) }),
+  run: async (editId, input) => {
+    const est = vozEstimate(input);
+    const p = await verifyBeforeSpend(editId, input.aprobacionId, est.totalUSD);
+    const voice = await synthesizeSpeech({ text: input.texto, voiceId: input.vozId || undefined, modelId: est.modelo, tool: EDITOR_TOOL_ID });
+    const rel = path.join('claude', `voz-${Date.now()}.mp3`);
+    const dest = path.join(/*turbopackIgnore: true*/ p.carpeta, rel);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    if (voice.filePath && fsSync.existsSync(voice.filePath)) await fs.copyFile(voice.filePath, dest);
+    else await fs.writeFile(dest, Buffer.from(voice.result.buffer));
+    const cost = Number(voice.costUSD.toFixed(4));
+    await chargeApproval(editId, input.aprobacionId, cost);
+    const seconds = (await probeMedia(dest).catch(() => null))?.duration;
+    await updateEdit(editId, (q) => {
+      logActivity(q, `Claude generó locución con ElevenLabs (${seconds ? `${seconds.toFixed(1)} s` : `${est.segundosAprox} s`}, ~$${cost.toFixed(3)}).`);
+    });
+    return {
+      audio: rel.replace(/\\/g, '/'),
+      modelo: voice.effectiveModel ?? est.modelo,
+      segundos: seconds ? Number(seconds.toFixed(1)) : est.segundosAprox,
+      costoUSD: cost,
+    };
+  },
+});
+
+// ── 4. Avatar Studio (HeyGen Avatar IV + ElevenLabs) ─────────────────────────
+
+const AvatarInput = z.object({
+  avatarId: z.string().optional().describe('Avatar guardado (avatares_y_voces). Se usa su foto de portada.'),
+  foto: z.string().optional().describe('O una foto de la edición o carpeta de material (p. ej. claude/retrato.png) con la persona de frente.'),
+  texto: z.string().max(3000).optional().describe('Lo que dice: se genera la voz con ElevenLabs.'),
+  audio: z.string().optional().describe('O un audio de tu edición/material (p. ej. claude/voz-limpia.wav) en vez de texto.'),
+  vozId: z.string().optional().describe('Voz de ElevenLabs (avatares_y_voces). Vacío = la configurada por defecto.'),
+  formato: z.enum(['9:16', '16:9', '1:1']).default('9:16'),
+  movimiento: z.string().max(400).optional().describe('Gestos y expresiones en inglés, p. ej. "smiles, natural hand gestures, winks at the end"'),
+  expresividad: z.enum(['low', 'medium', 'high']).default('medium'),
+});
+
+async function avatarEstimate(p: EditProject, input: z.infer<typeof AvatarInput>) {
+  if (!input.texto?.trim() && !input.audio) throw new BridgeToolError('Indica `texto` (se genera la voz) o `audio`.');
+  let seconds: number;
+  let vozUSD = 0;
+  if (input.audio) {
+    seconds = (await probeMedia(await resolveEditFile(p, input.audio))).duration ?? 0;
+    if (!seconds) throw new BridgeToolError('No pude medir ese audio.');
+  } else {
+    const chars = input.texto!.trim().length;
+    seconds = Math.max(2, chars / CHARS_PER_SEC);
+    vozUSD = ttsCost(DEFAULT_ELEVEN_MODEL, chars);
+  }
+  const videoUSD = seconds * videoRate(AVATAR_MODEL);
+  return {
+    segundos: Number(seconds.toFixed(1)),
+    vozUSD: Number(vozUSD.toFixed(4)),
+    videoUSD: Number(videoUSD.toFixed(4)),
+    totalUSD: Number((vozUSD + videoUSD).toFixed(4)),
+  };
+}
+
+const avatarCosto = tool({
+  name: 'avatar_costo',
+  description: 'Avatar Studio: cuánto costaría un video de un avatar hablando con labios sincronizados (HeyGen Avatar IV ≈ $0,05/s + voz ElevenLabs si das texto). No gasta. $0.',
+  schema: AvatarInput,
+  run: async (editId, input) => avatarEstimate(await getEdit(editId), input),
+});
+
+const avatarVideo = tool({
+  name: 'avatar_video',
+  description:
+    'Avatar Studio: genera un video de una persona (avatar guardado o foto) hablando un texto o un audio propio (p. ej. el audio limpio cortado del crudo), con labios sincronizados (HeyGen Avatar IV). DE PAGO: necesita aprobacionId aprobado (avatar_costo → pedir_aprobacion). Espera a que termine (unos minutos) y deja el MP4 en `claude/`.',
+  schema: AvatarInput.extend({ aprobacionId: z.string().min(3) }),
+  run: async (editId, input) => {
+    const p0 = await getEdit(editId);
+    const est = await avatarEstimate(p0, input);
+    const p = await verifyBeforeSpend(editId, input.aprobacionId, est.totalUSD);
+
+    let photo: string;
+    if (input.avatarId) {
+      const a = await getAvatar(input.avatarId).catch(() => null);
+      const file = a?.cover ?? a?.photos[0]?.file;
+      if (!a || !file) throw new BridgeToolError('Ese avatar no existe o no tiene fotos (mira avatares_y_voces).', 404);
+      photo = await avatarPhotoPath(a.id, file);
+    } else if (input.foto) {
+      photo = await resolveEditFile(p, input.foto);
+    } else {
+      throw new BridgeToolError('Indica `avatarId` o `foto`.');
+    }
+
+    let audioPath: string;
+    let vozUSD = 0;
+    if (input.audio) {
+      audioPath = await resolveEditFile(p, input.audio);
+    } else {
+      const voice = await synthesizeSpeech({ text: input.texto!.trim(), voiceId: input.vozId || undefined, modelId: DEFAULT_ELEVEN_MODEL, tool: EDITOR_TOOL_ID });
+      vozUSD = voice.costUSD;
+      if (voice.filePath && fsSync.existsSync(voice.filePath)) audioPath = voice.filePath;
+      else {
+        audioPath = path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', `voz-avatar-${Date.now()}.mp3`);
+        await fs.mkdir(path.dirname(audioPath), { recursive: true });
+        await fs.writeFile(audioPath, Buffer.from(voice.result.buffer));
+      }
+      if (vozUSD > 0) await chargeApproval(editId, input.aprobacionId, vozUSD);
+    }
+
+    const seconds = (await probeMedia(audioPath)).duration ?? est.segundos;
+    const videoUSD = Number((seconds * videoRate(AVATAR_MODEL)).toFixed(4));
+    await verifyBeforeSpend(editId, input.aprobacionId, videoUSD);
+
+    const pic = await photoForUpload(photo);
+    const [img, aud] = await Promise.all([
+      cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/portraits'),
+      cloudinaryStorageService.uploadAudio(await fs.readFile(audioPath), path.basename(audioPath), 'lulo-studio/audio'),
+    ]);
+    const cleanup = () =>
+      Promise.all([cloudinaryStorageService.deleteAsset(img.publicId, 'image'), cloudinaryStorageService.deleteAsset(aud.publicId, 'video')]).catch(() => undefined);
+
+    const job = await createRenderJob({
+      tool: EDITOR_TOOL_ID,
+      title: `Editor · avatar · ${p.titulo}`,
+      model: AVATAR_MODEL,
+      kind: 'avatar',
+      input: {
+        imageUrl: img.publicUrl,
+        audioUrl: aud.publicUrl,
+        aspectRatio: input.formato,
+        ...(input.movimiento ? { motionPrompt: input.movimiento } : {}),
+        expressiveness: input.expresividad,
+      },
+      estimatedCostUSD: videoUSD,
+    });
+
+    let done = await getJob(job.id);
+    for (let i = 0; i < 240 && done && done.status !== 'completed' && done.status !== 'failed'; i++) {
+      await sleep(5000);
+      done = await getJob(job.id);
+    }
+    if (!done || done.status === 'completed' || done.status === 'failed') void cleanup();
+    if (!done || done.status === 'failed') throw new BridgeToolError(`El render del avatar falló: ${done?.error ?? 'sin detalle'}`, 502);
+    if (done.status !== 'completed' || !done.outputPath) throw new BridgeToolError(`El avatar sigue renderizándose (trabajo ${job.id}); vuelve a mirar más tarde.`, 504);
+
+    const realVideoUSD = Number((done.costUSD ?? videoUSD).toFixed(4));
+    await chargeApproval(editId, input.aprobacionId, realVideoUSD);
+    const rel = await copyIntoClaude(p, done.outputPath, `avatar-${Date.now()}.mp4`);
+    const totalCost = Number((vozUSD + realVideoUSD).toFixed(4));
+    await updateEdit(editId, (q) => {
+      logActivity(q, `Claude generó video de avatar (${seconds.toFixed(1)} s, ~$${totalCost.toFixed(3)}).`);
+    });
+    return { video: rel, segundos: Number(seconds.toFixed(1)), costoUSD: totalCost };
+  },
+});
+
+// ── 5. Clips de Video IA · De Guion a Video (Veo / Kling / Hailuo / Grok / Gemini Omni) ──
+
+const ClipIaBase = z.object({
+  modelo: z
+    .string()
+    .optional()
+    .describe(
+      `Vacío = ${DEFAULT_BROLL_MODEL}. Opciones: ` +
+        BROLL_MODELS.map((m) => `${m.id} (${m.name}; ${m.durations[0]}–${m.durations[m.durations.length - 1]}s; ${m.resolutions.join('/')}; ${m.audio ? 'con/sin audio' : 'sin audio'}; hasta ${m.maxImages} imgs; ${m.note})`).join(' · ')
+    ),
+  duracionSeg: z.number().min(2).max(30).default(6),
+  formato: z.enum(['9:16', '16:9', '1:1']).default('9:16'),
+  resolucion: z.string().max(12).optional().describe('p. ej. 480p, 720p, 1080p según modelo'),
+  conAudio: z.boolean().default(false).describe('true solo en modelos con audio si quieres diálogo/sonido generado por el modelo'),
+});
+
+function planClipIa(input: z.infer<typeof ClipIaBase>) {
+  if (input.modelo && !isBrollModel(input.modelo)) {
+    throw new BridgeToolError(`Modelo de video desconocido: "${input.modelo}". Disponibles: ${BROLL_MODELS.map((m) => m.id).join(', ')}.`);
+  }
+  const model = getBrollModel(input.modelo || DEFAULT_BROLL_MODEL);
+  const resolution = brollResolution(model, input.resolucion);
+  const duration = pickBrollDuration(model, Math.ceil(input.duracionSeg));
+  const problem = clipChoiceProblem(model, { formato: input.formato as ClipAspect, resolucion: resolution, conAudio: input.conAudio, duracionSeg: duration });
+  if (problem) throw new BridgeToolError(problem);
+  const totalUSD = Number(clipCostUSD(model, duration, { withAudio: input.conAudio, resolution }).toFixed(4));
+  return { model, resolution, duration, totalUSD };
+}
+
+const clipIaCosto = tool({
+  name: 'clip_ia_costo',
+  description:
+    'De Guion a Video (clips de video IA): lista los modelos disponibles (Grok Imagine 1.5, Gemini Omni 1.1 Flash, Veo 3.1 Lite, Hailuo 3 Max, Kling 3.0, Wan 3.0) y calcula el costo exacto de un clip según modelo, duración, resolución y audio. No gasta. $0.',
+  schema: ClipIaBase,
+  run: async (_editId, input) => {
+    const plan = planClipIa(input);
+    return {
+      modelo: plan.model.id,
+      nombre: plan.model.name,
+      proveedor: plan.model.provider,
+      duracionSeg: plan.duration,
+      resolucion: plan.resolution,
+      conAudio: input.conAudio,
+      maxImagenes: plan.model.maxImages,
+      totalUSD: plan.totalUSD,
+      modelosDisponibles: BROLL_MODELS.map((m) => ({
+        id: m.id,
+        nombre: m.name,
+        duraciones: m.durations,
+        resoluciones: m.resolutions,
+        audio: m.audio,
+        maxImagenes: m.maxImages,
+        nota: m.note,
+      })),
+    };
+  },
+});
+
+const clipIaGenerar = tool({
+  name: 'clip_ia_generar',
+  description:
+    'De Guion a Video (clips de video IA): genera una toma o escena en video con IA (texto→video o imagen→video con `imagenInicial` y/o fotos de referencia de un `avatarId` + `referencias`). Consejo: para mantener una cara exacta, primero crea el primer fotograma con `imagen_crear` (usando `avatarId`) y pásalo aquí como `imagenInicial`. DE PAGO: necesita aprobacionId aprobado (clip_ia_costo → pedir_aprobacion). Espera el render y guarda el MP4 en `claude/`.',
+  schema: ClipIaBase.extend({
+    prompt: z.string().trim().min(5).max(4000).describe('Descripción cinematográfica de la escena y movimiento (preferiblemente en inglés para mejor resultado).'),
+    imagenInicial: z.string().optional().describe('Foto de tu edición/material para usar como primer fotograma (p. ej. una imagen recién creada con imagen_crear).'),
+    avatarId: z.string().optional().describe('Avatar guardado: si no das imagenInicial usa su portada; en modelos multi-imagen (Apimart) además envía sus fotos como referencia.'),
+    referencias: z.array(z.string()).max(6).default([]).describe('Fotos extra de referencia (solo en modelos Apimart que admiten varias imágenes).'),
+    aprobacionId: z.string().min(3),
+  }),
+  run: async (editId, input) => {
+    const plan = planClipIa(input);
+    const p = await verifyBeforeSpend(editId, input.aprobacionId, plan.totalUSD);
+
+    const uploaded: { publicId: string; type: 'image' }[] = [];
+    const upImg = async (file: string) => {
+      const pic = await photoForUpload(file);
+      const r = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/editor-clips');
+      uploaded.push({ publicId: r.publicId, type: 'image' });
+      return r.publicUrl;
+    };
+    const cleanup = () => Promise.allSettled(uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)));
+
+    try {
+      let framePath: string | undefined;
+      if (input.imagenInicial) framePath = await resolveEditFile(p, input.imagenInicial);
+      else if (input.avatarId) {
+        const a = await getAvatar(input.avatarId).catch(() => null);
+        const file = a?.cover ?? a?.photos[0]?.file;
+        if (!a || !file) throw new BridgeToolError('Ese avatar no existe o no tiene fotos (mira avatares_y_voces).', 404);
+        framePath = await avatarPhotoPath(a.id, file);
+      }
+
+      const imageUrl = framePath ? await upImg(framePath) : '';
+      const referenceImageUrls: string[] = [];
+      const frameOnly = plan.model.id === 'gemini-omni-1.1-flash-ext' && Boolean(imageUrl);
+      const slots = plan.model.provider === 'apimart' && !frameOnly ? Math.max(0, plan.model.maxImages - (imageUrl ? 1 : 0)) : 0;
+
+      for (const r of input.referencias) {
+        if (referenceImageUrls.length >= slots) break;
+        referenceImageUrls.push(await upImg(await resolveEditFile(p, r)));
+      }
+      if (input.avatarId && referenceImageUrls.length < slots) {
+        const { files } = await avatarPhotoFiles(input.avatarId, slots - referenceImageUrls.length).catch(() => ({ files: [] as string[] }));
+        for (const f of files) {
+          if (f === framePath) continue;
+          if (referenceImageUrls.length >= slots) break;
+          referenceImageUrls.push(await upImg(f));
+        }
+      }
+
+      const job = await createRenderJob({
+        tool: EDITOR_TOOL_ID,
+        title: `Editor · clip IA (${plan.model.name}) · ${p.titulo}`,
+        model: plan.model.id,
+        kind: 'broll',
+        input: {
+          imageUrl,
+          aspectRatio: input.formato,
+          prompt: input.prompt,
+          durationSec: plan.duration,
+          resolution: plan.resolution,
+          ...(input.conAudio ? { generateAudio: true } : {}),
+          ...(referenceImageUrls.length ? { referenceImageUrls } : {}),
+        },
+        estimatedCostUSD: plan.totalUSD,
+      });
+
+      let done = await getJob(job.id);
+      for (let i = 0; i < 240 && done && done.status !== 'completed' && done.status !== 'failed'; i++) {
+        await sleep(5000);
+        done = await getJob(job.id);
+      }
+      if (!done || done.status === 'failed') throw new BridgeToolError(`El clip IA falló: ${done?.error ?? 'sin detalle'}`, 502);
+      if (done.status !== 'completed' || !done.outputPath) throw new BridgeToolError(`El clip IA sigue renderizándose (trabajo ${job.id}); vuelve a mirar más tarde.`, 504);
+
+      const cost = Number((done.costUSD ?? plan.totalUSD).toFixed(4));
+      await chargeApproval(editId, input.aprobacionId, cost);
+      const rel = await copyIntoClaude(p, done.outputPath, `clip-ia-${Date.now()}.mp4`);
+      await updateEdit(editId, (q) => {
+        logActivity(q, `Claude generó clip IA con ${plan.model.name} (${plan.duration} s, ~$${cost.toFixed(3)}).`);
+      });
+      return { video: rel, modelo: plan.model.id, duracionSeg: plan.duration, resolucion: plan.resolution, costoUSD: cost };
+    } finally {
+      void cleanup();
+    }
+  },
+});
+
+// ── 6. Clonación y reemplazo (Seedance 2.0 en Apimart) ───────────────────────
+
+const ClonInput = z.object({
+  video: z.string().optional().describe('Video base de la edición o material (1,8–15 s): de él se copian movimiento, cámara y pose.'),
+  avatarId: z.string().optional().describe('Avatar guardado cuya cara reemplaza al personaje (usa su portada).'),
+  cara: z.string().optional().describe('O una foto de la edición/material con la cara nueva.'),
+  objeto: z.string().optional().describe('Foto opcional de un producto/objeto que reemplaza al que sostiene.'),
+  extras: z.array(z.string()).max(6).default([]).describe('Más fotos de referencia (ropa, lugar, estilo).'),
+  audio: z.string().optional().describe('Audio opcional (≤ 15 s) con la voz nueva; sincroniza la boca.'),
+  prompt: z.string().max(3000).optional().describe('Indicaciones extra en inglés (lo que debe cambiar o mantenerse).'),
+  modelo: z.enum(['seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('seedance-2.0-fast'),
+  formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
+  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p'),
+  duracion: z.number().int().min(4).max(15).optional().describe('Segundos del resultado (4–15). Vacío = duración del video base (mín. 4).'),
+  generarAudio: z.boolean().default(true),
+});
+
+async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
+  if (!input.avatarId && !input.cara && !input.video) throw new BridgeToolError('Indica al menos el `video` base y la cara (`avatarId` o `cara`).');
+  let face: string | undefined;
+  if (input.avatarId) {
+    const a = await getAvatar(input.avatarId).catch(() => null);
+    const file = a?.cover ?? a?.photos[0]?.file;
+    if (!a || !file) throw new BridgeToolError('Ese avatar no existe o no tiene fotos (mira avatares_y_voces).', 404);
+    face = await avatarPhotoPath(a.id, file);
+  } else if (input.cara) face = await resolveEditFile(p, input.cara);
+  const video = input.video ? await resolveEditFile(p, input.video) : undefined;
+  const audio = input.audio ? await resolveEditFile(p, input.audio) : undefined;
+  let videoSec: number | undefined;
+  if (video) {
+    videoSec = (await probeMedia(video)).duration ?? undefined;
+    if (!videoSec) throw new BridgeToolError('No pude medir el video base.');
+    if (videoSec < 1.8 || videoSec > 15.2) {
+      throw new BridgeToolError(`El video base dura ${videoSec.toFixed(1)} s y Seedance acepta 1,8–15 s: recórtalo primero con FFmpeg en claude/.`);
+    }
+  }
+  let audioSec: number | undefined;
+  if (audio) {
+    audioSec = (await probeMedia(audio)).duration ?? undefined;
+    if (audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
+  }
+  const duration = input.duracion ?? Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
+  const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
+  if (!spec.resolutions.includes(input.resolucion)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
+  const totalUSD = Number((duration * spec.costPerSecondUSD).toFixed(4));
+  return { face, video, audio, videoSec, audioSec, duration, spec, totalUSD };
+}
+
+const clonacionCosto = tool({
+  name: 'clonacion_costo',
+  description:
+    'Clonación y reemplazo (Seedance 2.0): cuánto costaría reemplazar la persona (y opcionalmente objeto o voz) de un clip corto (1,8–15 s). Fast ≈ $0,04/s, Mini ≈ $0,03/s, Estándar ≈ $0,066/s. No gasta. $0.',
+  schema: ClonInput,
+  run: async (editId, input) => {
+    const plan = await clonPlan(await getEdit(editId), input);
+    return { modelo: plan.spec.id, segundos: plan.duration, videoBaseSegundos: plan.videoSec, totalUSD: plan.totalUSD };
+  },
+});
+
+const clonacionVideo = tool({
+  name: 'clonacion_video',
+  description:
+    'Clonación y reemplazo (Seedance 2.0): copia movimiento, cámara y pose de un clip base (1,8–15 s) y pone la cara de un avatar o foto (y opcionalmente objeto o voz nueva). DE PAGO: necesita aprobacionId aprobado (clonacion_costo → pedir_aprobacion). Guarda el MP4 en `claude/`.',
+  schema: ClonInput.extend({ aprobacionId: z.string().min(3) }),
+  run: async (editId, input) => {
+    const p0 = await getEdit(editId);
+    const plan = await clonPlan(p0, input);
+    const p = await verifyBeforeSpend(editId, input.aprobacionId, plan.totalUSD);
+
+    const uploaded: { publicId: string; type: 'image' | 'video' }[] = [];
+    const upImg = async (file: string) => {
+      const pic = await photoForUpload(file);
+      const r = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/portraits');
+      uploaded.push({ publicId: r.publicId, type: 'image' });
+      return r.publicUrl;
+    };
+    const cleanup = () => Promise.allSettled(uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)));
+
+    try {
+      const faceUrl = plan.face ? await upImg(plan.face) : undefined;
+      const objectUrl = input.objeto ? await upImg(await resolveEditFile(p, input.objeto)) : undefined;
+      const extraUrls: string[] = [];
+      for (const e of input.extras) extraUrls.push(await upImg(await resolveEditFile(p, e)));
+      let videoUrl: string | undefined;
+      if (plan.video) {
+        const r = await cloudinaryStorageService.uploadVideo(await fs.readFile(plan.video), path.basename(plan.video), 'lulo-studio/deepswap');
+        uploaded.push({ publicId: r.publicId, type: 'video' });
+        videoUrl = r.publicUrl;
+      }
+      let audioUrl: string | undefined;
+      if (plan.audio) {
+        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(plan.audio), path.basename(plan.audio), 'lulo-studio/audio');
+        uploaded.push({ publicId: r.publicId, type: 'video' });
+        audioUrl = r.publicUrl;
+      }
+
+      const req: SeedanceTransformInput = {
+        videoUrl,
+        faceRefUrl: faceUrl,
+        objectRefUrl: objectUrl,
+        extraImageUrls: extraUrls,
+        audioUrl,
+        prompt: input.prompt,
+        options: {
+          model: input.modelo as SeedanceModelId,
+          size: input.formato as SeedanceSize,
+          resolution: input.resolucion as SeedanceResolution,
+          duration: plan.duration,
+          generateAudio: input.generarAudio,
+          videoDurationSec: plan.videoSec,
+          audioDurationSec: plan.audioSec,
+          waitForCompletion: true,
+          timeoutMs: 15 * 60_000,
+          pollIntervalMs: 5_000,
+        },
+      };
+      validateAndBuildSeedancePayload(req);
+      const result = await transformVideoSeedance(req);
+      if (result.status !== 'completed' || !result.videoUrl) throw new BridgeToolError(`Seedance no terminó: ${result.error ?? result.status}`, 502);
+
+      const saved = await downloadToLibrary(result.videoUrl, 'video', 'mp4', result.taskId);
+      const cost = Number((result.costUSD && result.costUSD > 0 ? result.costUSD : plan.totalUSD).toFixed(4));
+      await recordUsage({
+        tool: EDITOR_TOOL_ID,
+        kind: 'video',
+        provider: 'apimart',
+        model: input.modelo,
+        description: `Editor · clonación Seedance (${input.resolucion}, ${input.formato}, ${plan.duration}s) · ${p.titulo}`,
+        units: plan.duration,
+        unit: 'segundos',
+        costUSD: cost,
+        estimated: !(result.costUSD && result.costUSD > 0),
+        filePath: saved.path,
+        jobId: result.taskId,
+      });
+      await chargeApproval(editId, input.aprobacionId, cost);
+      const rel = await copyIntoClaude(p, saved.path, `clonacion-${Date.now()}.mp4`);
+      await updateEdit(editId, (q) => {
+        logActivity(q, `Claude generó clonación con ${plan.spec.name} (${plan.duration} s, ~$${cost.toFixed(3)}).`);
+      });
+      return { video: rel, segundos: plan.duration, costoUSD: cost };
+    } finally {
+      void cleanup();
+    }
+  },
+});
+
+// ── 7. UGC Studio (storyboard → render → montaje) ───────────────────────────
+
+interface EditUgcState {
+  storyboard: Storyboard;
+  references: UgcReference[];
+  settings: ReturnType<typeof sanitizeSettings>;
+  finalRel?: string;
+}
+
+const ugcStateFile = (p: EditProject) => path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', 'ugc-state.json');
+
+async function loadUgcState(p: EditProject): Promise<EditUgcState | null> {
+  try {
+    return JSON.parse(await fs.readFile(ugcStateFile(p), 'utf8')) as EditUgcState;
+  } catch {
+    return null;
+  }
+}
+
+async function saveUgcState(p: EditProject, state: EditUgcState) {
+  const file = ugcStateFile(p);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, JSON.stringify(state, null, 2), 'utf8');
+}
+
+function ugcSummary(sb: Storyboard) {
+  return {
+    titulo: sb.title,
+    gancho: sb.hook,
+    cta: sb.cta,
+    revisionClaude: sb.claudeReview?.resumen,
+    escenas: sb.scenes.map((s) => ({
+      escena: s.index,
+      segundos: s.durationSeconds,
+      dialogo: s.dialogue.map((d) => `${d.speaker}: ${d.line}`).join(' / '),
+      transicion: s.transition.type,
+      renderizada: Boolean(s.render?.videoUrl),
+    })),
+  };
+}
+
+async function estimateUgc(ugc: EditUgcState) {
+  const escenas = [];
+  for (const s of ugc.storyboard.scenes) {
+    if (s.render?.videoUrl) continue;
+    const plan = await planSceneRender(ugc.storyboard, s, ugc.references, ugc.settings, { estimateOnly: true });
+    escenas.push({ escena: s.index, segundos: s.durationSeconds, costoUSD: plan.estimatedCostUSD });
+  }
+  return { escenas, totalUSD: Number(escenas.reduce((t, e) => t + e.costoUSD, 0).toFixed(4)), resolucion: ugc.settings.resolution };
+}
+
+const ugcStoryboard = tool({
+  name: 'ugc_storyboard',
+  description:
+    'UGC Studio: arma un storyboard de varias escenas con el equipo de agentes (Gemini + revisión Claude). $0. Tarda 2–4 min. `referencias`: fotos de la edición/material o un `avatarId` como personaje.',
+  schema: z.object({
+    brief: z.string().min(10).max(4000),
+    avatarId: z.string().optional().describe('Avatar guardado: su portada se añade automáticamente como referencia de personaje.'),
+    referencias: z
+      .array(z.object({ archivo: z.string(), rol: z.enum(['personaje', 'producto', 'locacion', 'estilo', 'otro']), etiqueta: z.string().max(120) }))
+      .max(6)
+      .default([]),
+    ajustes: z
+      .object({
+        segundosTotales: z.number().int().min(5).max(60).optional(),
+        escenasMax: z.number().int().min(1).max(6).optional(),
+        resolucion: z.enum(['480p', '768p']).optional(),
+        formato: z.enum(['9:16', '16:9', '1:1']).optional(),
+        idioma: z.enum(['es', 'en', 'pt']).optional(),
+      })
+      .default({}),
+  }),
+  run: async (editId, { brief, avatarId, referencias, ajustes }) => {
+    const p = await getEdit(editId);
+    const references: UgcReference[] = [];
+    if (avatarId) {
+      const a = await getAvatar(avatarId).catch(() => null);
+      const file = a?.cover ?? a?.photos[0]?.file;
+      if (!a || !file) throw new BridgeToolError('Ese avatar no existe o no tiene fotos (mira avatares_y_voces).', 404);
+      const pic = await photoForUpload(await avatarPhotoPath(a.id, file));
+      const up = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/ugc-studio/references');
+      references.push({ id: `ref${references.length + 1}`, url: up.publicUrl, role: 'personaje', label: a.name });
+    }
+    for (const r of referencias) {
+      const pic = await photoForUpload(await resolveEditFile(p, r.archivo));
+      const up = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/ugc-studio/references');
+      references.push({ id: `ref${references.length + 1}`, url: up.publicUrl, role: r.rol as ReferenceRole, label: r.etiqueta });
+    }
+    const settings = sanitizeSettings({
+      ...(ajustes.segundosTotales ? { maxTotalSeconds: ajustes.segundosTotales } : {}),
+      ...(ajustes.escenasMax ? { maxScenes: ajustes.escenasMax } : {}),
+      ...(ajustes.resolucion ? { resolution: ajustes.resolucion } : {}),
+      ...(ajustes.formato ? { aspectRatio: ajustes.formato } : {}),
+      ...(ajustes.idioma ? { language: ajustes.idioma } : {}),
+    });
+    const storyboard = await generateStoryboard({ brief, references, settings }, () => {});
+    storyboard.scenes = storyboard.scenes.map((s) => ({ ...s, status: 'approved' }));
+    await saveUgcState(p, { storyboard, references, settings });
+    return ugcSummary(storyboard);
+  },
+});
+
+const ugcCambiarEscena = tool({
+  name: 'ugc_cambiar_escena',
+  description: 'UGC Studio: rehace una escena del storyboard con tus instrucciones. $0.',
+  schema: z.object({ escena: z.number().int().min(1), instrucciones: z.string().min(5).max(1500) }),
+  run: async (editId, { escena, instrucciones }) => {
+    const p = await getEdit(editId);
+    const ugc = await loadUgcState(p);
+    if (!ugc) throw new BridgeToolError('Primero crea el storyboard con ugc_storyboard.', 409);
+    const scene = ugc.storyboard.scenes.find((s) => s.index === escena);
+    if (!scene) throw new BridgeToolError(`No existe la escena ${escena}.`, 404);
+    const sb = await reviseScene({ storyboard: ugc.storyboard, references: ugc.references, settings: ugc.settings, sceneId: scene.id, feedback: instrucciones }, () => {});
+    const stale = new Set<number>([escena]);
+    for (const s of [...sb.scenes].sort((a, b) => a.index - b.index)) {
+      if (s.index > escena && s.transition.type === 'continua' && stale.has(s.index - 1)) stale.add(s.index);
+    }
+    sb.scenes = sb.scenes.map((s) => (stale.has(s.index) ? { ...s, status: 'approved', render: undefined } : s));
+    await saveUgcState(p, { ...ugc, storyboard: sb, finalRel: undefined });
+    return { ...ugcSummary(sb), aRenderizarDeNuevo: [...stale].sort((x, y) => x - y) };
+  },
+});
+
+const ugcCosto = tool({
+  name: 'ugc_costo',
+  description: 'UGC Studio: costo de renderizar las escenas pendientes del storyboard. No gasta. $0.',
+  schema: z.object({}),
+  run: async (editId) => {
+    const p = await getEdit(editId);
+    const ugc = await loadUgcState(p);
+    if (!ugc) throw new BridgeToolError('Primero crea el storyboard con ugc_storyboard.', 409);
+    return estimateUgc(ugc);
+  },
+});
+
+const ugcRenderizar = tool({
+  name: 'ugc_renderizar',
+  description: 'UGC Studio: renderiza las escenas pendientes del storyboard. DE PAGO: necesita aprobacionId aprobado (ugc_costo → pedir_aprobacion). Tarda unos minutos por escena.',
+  schema: z.object({ aprobacionId: z.string().min(3) }),
+  run: async (editId, { aprobacionId }) => {
+    const p = await getEdit(editId);
+    const ugc = await loadUgcState(p);
+    if (!ugc) throw new BridgeToolError('Primero crea el storyboard con ugc_storyboard.', 409);
+    const est = await estimateUgc(ugc);
+    await verifyBeforeSpend(editId, aprobacionId, est.totalUSD);
+
+    const hechas: Array<{ escena: number; costoUSD: number }> = [];
+    for (const s0 of [...ugc.storyboard.scenes].sort((a, b) => a.index - b.index)) {
+      const s = ugc.storyboard.scenes.find((x) => x.id === s0.id)!;
+      if (s.render?.videoUrl) continue;
+      const plan = await planSceneRender(ugc.storyboard, s, ugc.references, ugc.settings);
+      await verifyBeforeSpend(editId, aprobacionId, plan.estimatedCostUSD);
+      const taskId = await dispatchSceneRender(ugc.storyboard, s, plan, ugc.settings);
+      let done: Awaited<ReturnType<typeof getSceneRenderStatus>> | null = null;
+      for (let i = 0; i < 150 && !done; i++) {
+        await sleep(6000);
+        const st = await getSceneRenderStatus(taskId).catch(() => null);
+        if (st?.status === 'completed') done = st;
+        else if (st?.status === 'failed') throw new BridgeToolError(`La escena ${s.index} falló: ${st.error ?? 'sin detalle'}`, 502);
+      }
+      if (!done) throw new BridgeToolError(`La escena ${s.index} tardó demasiado (taskId ${taskId}).`, 504);
+      const cost = Number((done.costUSD ?? plan.estimatedCostUSD).toFixed(4));
+      s.status = 'rendered';
+      s.render = { taskId, videoUrl: done.videoUrl, lastFrameUrl: done.lastFrameUrl, costUSD: cost, resolution: ugc.settings.resolution, aspectRatio: ugc.settings.aspectRatio };
+      ugc.finalRel = undefined;
+      await saveUgcState(p, ugc);
+      await chargeApproval(editId, aprobacionId, cost);
+      hechas.push({ escena: s.index, costoUSD: cost });
+    }
+    const totalUSD = Number(hechas.reduce((t, h) => t + h.costoUSD, 0).toFixed(4));
+    await updateEdit(editId, (q) => {
+      logActivity(q, `Claude renderizó ${hechas.length} escena(s) UGC (~$${totalUSD.toFixed(3)}).`);
+    });
+    return { renderizadas: hechas, totalUSD };
+  },
+});
+
+const ugcMontar = tool({
+  name: 'ugc_montar',
+  description: 'UGC Studio: une las escenas renderizadas en un MP4 ($0) y guarda copia en `claude/` lista para editar o montar en tu video.',
+  schema: z.object({ nombre: z.string().max(80).optional() }),
+  run: async (editId, { nombre }) => {
+    const p = await getEdit(editId);
+    const ugc = await loadUgcState(p);
+    if (!ugc) throw new BridgeToolError('Primero crea el storyboard con ugc_storyboard.', 409);
+    const r = await assembleStoryboard({ storyboard: ugc.storyboard, references: ugc.references, settings: ugc.settings, projectName: nombre || p.titulo });
+    const rel = await copyIntoClaude(p, r.videoPath, `ugc-${Date.now()}.mp4`);
+    ugc.finalRel = rel;
+    await saveUgcState(p, ugc);
+    return { video: rel, guardadoEnProyectos: r.videoPath };
+  },
+});
+
+export const EDITOR_STUDIO_BRIDGE_TOOLS: EditorBridgeTool[] = [
+  avataresYVoces,
+  avatarFotos,
+  imagenCosto,
+  imagenCrear,
+  vozCosto,
+  vozGenerar,
+  avatarCosto,
+  avatarVideo,
+  clipIaCosto,
+  clipIaGenerar,
+  clonacionCosto,
+  clonacionVideo,
+  ugcStoryboard,
+  ugcCambiarEscena,
+  ugcCosto,
+  ugcRenderizar,
+  ugcMontar,
+];
+
+// Exportamos refundApproval por si hace falta revertir desde pruebas o futuras herramientas
+export { refundApproval };

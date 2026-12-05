@@ -27,6 +27,7 @@ import { NETWORKS, NETWORK_LABEL, OutputError, PostInputSchema, VariantInputSche
 import { scoreEdit } from './score';
 import { MetricInputSchema, analyzeRetention, bestTime, measureReference, metricsDoc, newMetric, referencesDoc, saveReference, shareMetric } from './learning';
 import { DUB_LANGS, PaidError, correctionCost, dubDraft, dubEstimate, generateCorrection, requestApproval, spendApproval } from './paid';
+import { BridgeToolError, EDITOR_STUDIO_BRIDGE_TOOLS } from './studio-bridge';
 import { getStoredVoices } from '@/lib/storage/voice-storage';
 import { applyBackgroundReport, detectBackgroundVoices } from './voices';
 import { ENGINE_LIMITS, brandOf } from './brand-standard';
@@ -46,8 +47,9 @@ import { editIntervals, ensureEnvelope } from './cuts';
  * Herramientas de Claude sobre UNA edición (chat "Claude" de la pantalla de Edición).
  * Las ve por MCP (frontend/mcp/lulo-mcp.mjs con LULO_TOOLSET=editor); la edición la fija
  * el servidor al lanzar la sesión, así que Claude no puede tocar otras ediciones.
- * Ninguna gasta dinero: transcribir de nuevo o generar con proveedores no está aquí.
- * Aprobar sigue siendo solo de la persona, en la app.
+ * Las herramientas de pago (imágenes, avatares, clips IA, clonación, voz, UGC, doblaje y
+ * correcciones) exigen siempre una aprobación previa de la persona (pedir_aprobacion → tarjeta).
+ * Aprobar la edición sigue siendo solo de la persona, en la app.
  */
 
 export class AgentToolError extends Error {
@@ -1021,7 +1023,7 @@ const referenciasTool = tool({
 const pedirAprobacion = tool({
   name: 'pedir_aprobacion',
   description:
-    'Pide a la persona que apruebe un gasto (doblaje, palabras corregidas con su voz). Sale una tarjeta en la app con el concepto y el monto; nada se cobra sin su aprobación. Pide el total de una vez (mira costo_voz_e_idioma). Después TERMINA tu turno: cuando la persona decida te llegará un mensaje con el resultado.',
+    'Pide a la persona que apruebe un gasto (imágenes IA, avatar hablando, clips de video IA, clonación Seedance, locuciones, escenas UGC, doblaje o palabras corregidas). Sale una tarjeta en la app con el concepto y el monto; nada se cobra sin su aprobación. Estima el costo primero con la herramienta `*_costo` correspondiente y pide el total del lote de una vez. Después TERMINA tu turno: cuando la persona decida te llegará un mensaje con el resultado y el aprobacionId.',
   schema: z.object({ concepto: z.string().min(3).max(200), montoUSD: z.number().positive().max(20) }),
   run: async (editId, input) => {
     const ap = await requestApproval(editId, input.concepto, input.montoUSD);
@@ -1335,7 +1337,56 @@ const dirigirEdicion = tool({
   },
 });
 
-export const EDITOR_AGENT_TOOLS: AgentTool[] = [verManual, aprenderDelFeedback, catalogoEdicion, bibliotecaAudio, guardarEnBiblioteca, beatsMusica, kitGrafico, zonasDeCambio, marcasTool, disenarPortada, pistaPersona, analizarImagen, crearVariante, exportarRedes, textoPost, puntuarBorrador, registrarMetricas, mejorHora, analizarReferencia, guardarReferencia, referenciasTool, pedirAprobacion, costoVozIdioma, vocesTool, corregirPalabra, doblarVideo, vocesDeFondo, estandarMarca, usarMarca, cortarPalabras, instalarFuente, verificarAudioFinal, dirigirEdicion, verFeedback, tomarFeedback, responderFeedback, verEdicion, palabrasBorrador, escucharAudio, cambiarPerfil, cambiarGuion, planearGraficos, renderizar, esperarRender, revisarHtmlVideo, renderizarHtmlVideo, publicarBorrador];
+export const EDITOR_AGENT_TOOLS: AgentTool[] = [
+  verManual,
+  aprenderDelFeedback,
+  catalogoEdicion,
+  bibliotecaAudio,
+  guardarEnBiblioteca,
+  beatsMusica,
+  kitGrafico,
+  zonasDeCambio,
+  marcasTool,
+  disenarPortada,
+  pistaPersona,
+  analizarImagen,
+  crearVariante,
+  exportarRedes,
+  textoPost,
+  puntuarBorrador,
+  registrarMetricas,
+  mejorHora,
+  analizarReferencia,
+  guardarReferencia,
+  referenciasTool,
+  pedirAprobacion,
+  costoVozIdioma,
+  vocesTool,
+  corregirPalabra,
+  doblarVideo,
+  vocesDeFondo,
+  estandarMarca,
+  usarMarca,
+  cortarPalabras,
+  instalarFuente,
+  verificarAudioFinal,
+  dirigirEdicion,
+  verFeedback,
+  tomarFeedback,
+  responderFeedback,
+  verEdicion,
+  palabrasBorrador,
+  escucharAudio,
+  cambiarPerfil,
+  cambiarGuion,
+  planearGraficos,
+  renderizar,
+  esperarRender,
+  revisarHtmlVideo,
+  renderizarHtmlVideo,
+  publicarBorrador,
+  ...(EDITOR_STUDIO_BRIDGE_TOOLS as unknown as AgentTool[]),
+];
 
 export function editorAgentToolsManifest() {
   return EDITOR_AGENT_TOOLS.map((t) => ({
@@ -1360,6 +1411,7 @@ export async function runEditorAgentTool(editId: string, name: string, raw: unkn
     return await t.run(editId, parsed.data);
   } catch (err) {
     if (err instanceof AgentToolError) throw err;
+    if (err instanceof BridgeToolError) throw new AgentToolError(err.message, err.status);
     if (err instanceof EditError) throw new AgentToolError(err.message, err.status);
     throw new AgentToolError(errorMessage(err, 'No se pudo completar.'), 500);
   }
