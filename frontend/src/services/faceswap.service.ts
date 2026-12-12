@@ -1,4 +1,5 @@
 import { ApiMartClient, ApiMartError, type ApiMartSeedanceVideoPayload } from '@/lib/ai/apimart';
+import { apimartVideoCostUSD } from '@/config/seedance-pricing';
 import {
   FaceSwapJobRequest,
   FaceSwapJobResponse,
@@ -28,7 +29,7 @@ export const SEEDANCE_MODELS: Array<{
     id: 'seedance-2.0',
     name: 'Seedance 2.0 (Estándar)',
     resolutions: ['480p', '720p', '1080p', '4k'],
-    costPerSecondUSD: 0.066,
+    costPerSecondUSD: 0.37, // lista 720p (ver config/seedance-pricing.ts)
     badge: 'Máxima Calidad · Hasta 4K',
     description: 'Soporte multimodal completo (video + rostro + objeto + voz) y resoluciones hasta 1080p/4K.',
   },
@@ -36,7 +37,7 @@ export const SEEDANCE_MODELS: Array<{
     id: 'seedance-2.0-fast',
     name: 'Seedance 2.0 Fast',
     resolutions: ['480p', '720p'],
-    costPerSecondUSD: 0.04035,
+    costPerSecondUSD: 0.1, // lista 720p
     badge: 'Alta Velocidad',
     description: 'Mismas capacidades multimodales de clonación con menor tiempo de renderizado (480p/720p).',
   },
@@ -44,7 +45,7 @@ export const SEEDANCE_MODELS: Array<{
     id: 'seedance-2.0-mini',
     name: 'Seedance 2.0 Mini',
     resolutions: ['480p', '720p'],
-    costPerSecondUSD: 0.03,
+    costPerSecondUSD: 0.0694, // lista 720p
     badge: 'Ligero · Pruebas Rápidas',
     description: 'Ideal para iteraciones rápidas de transferencia de movimiento y pruebas de prompt (480p/720p).',
   },
@@ -229,7 +230,9 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
     ...(audioUrls.length > 0 ? { audio_urls: audioUrls } : {}),
   };
 
-  const estimatedCostUSD = Math.round(duration * modelSpec.costPerSecondUSD * 10000) / 10000;
+  // Resultado por segundo según resolución + segundos del video subido (Apimart cobra ambos)
+  const inputSec = videoUrls.length > 0 ? (typeof opts.videoDurationSec === 'number' ? opts.videoDurationSec : duration) : 0;
+  const estimatedCostUSD = apimartVideoCostUSD(model, resolution, duration, inputSec);
   return { payload, estimatedCostUSD };
 }
 

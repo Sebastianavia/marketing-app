@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { apimartVideoCostUSD } from '@/config/seedance-pricing';
 import { ApiMartClient, ApiMartError } from '@/lib/ai/apimart';
 import {
   SEEDANCE_MODELS,
@@ -245,7 +246,7 @@ export async function GET(req: NextRequest) {
       resolution: ((searchParams.get('resolution') as SeedanceResolution) || '720p'),
       duration: durationParam,
       prompt: searchParams.get('prompt') || 'Clonación multimodal Seedance 2.0',
-      estimatedCostUSD: Math.round(durationParam * modelSpec.costPerSecondUSD * 10000) / 10000,
+      estimatedCostUSD: apimartVideoCostUSD(modelSpec.id, (searchParams.get('resolution') as SeedanceResolution) || '720p', durationParam, durationParam),
     };
 
     if (status.status === 'failed') {

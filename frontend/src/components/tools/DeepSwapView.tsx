@@ -1,5 +1,6 @@
 'use client';
 
+import { apimartPerSecond, apimartVideoCostUSD } from '@/config/seedance-pricing';
 import React, { useMemo, useState } from 'react';
 import { UploadZone } from '../ui/UploadZone';
 import { ShimmerLoader } from '../ui/ShimmerLoader';
@@ -185,9 +186,10 @@ export function DeepSwapView() {
     return userPrompt.trim() || SEEDANCE_PROMPT_TEMPLATE;
   }, [includeAutoTemplate, userPrompt, hasVideoProvided, hasFaceProvided, hasObjectProvided, hasAudioProvided]);
 
+  // Resultado por segundo según resolución + segundos del video subido (Apimart cobra ambos)
   const estimatedCostUSD = useMemo(
-    () => Math.round(duration * selectedModelSpec.costPerSecondUSD * 10000) / 10000,
-    [duration, selectedModelSpec]
+    () => apimartVideoCostUSD(selectedModelSpec.id, resolution, duration, hasVideoProvided ? (videoMode === 'upload' && videoDurationSec ? videoDurationSec : duration) : 0),
+    [duration, selectedModelSpec, resolution, hasVideoProvided, videoMode, videoDurationSec]
   );
 
   // Sube un archivo local a Cloudinary mediante /api/storage/cloudinary para obtener una URL HTTPS pública
@@ -850,7 +852,7 @@ export function DeepSwapView() {
                     >
                       {SEEDANCE_MODELS.map((m) => (
                         <option key={m.id} value={m.id}>
-                          {m.name} (${m.costPerSecondUSD}/s)
+                          {m.name} (${apimartPerSecond(m.id, '480p')}/s a 480p · ${apimartPerSecond(m.id, '720p')}/s a 720p)
                         </option>
                       ))}
                     </select>

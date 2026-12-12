@@ -30,6 +30,12 @@ import { createRenderJob } from '@/lib/jobs/create-job';
 import { getJob } from '@/lib/jobs/job-store';
 import { probeMedia, runFfmpeg } from '@/lib/video/ffmpeg';
 import { ApiMartClient } from '@/lib/ai/apimart';
+import { apimartVideoCostLive } from '@/lib/ai/apimart-pricing';
+import { apimartVideoCostUSD } from '@/config/seedance-pricing';
+import { heavy } from './heavy-queue';
+import { probeVideo } from './media';
+import { toolsRoot } from './claude-toolbox';
+import { spawn } from 'child_process';
 import { SEEDANCE_MODELS, transformVideoSeedance, validateAndBuildSeedancePayload } from '@/services/faceswap.service';
 import type { SeedanceModelId, SeedanceResolution, SeedanceSize, SeedanceTransformInput } from '@/types/faceswap.types';
 import { downloadToLibrary } from '@/lib/storage/generated-library';
@@ -668,7 +674,7 @@ const ClonInput = z.object({
   prompt: z.string().max(3000).optional().describe('Indicaciones extra en inglés (lo que debe cambiar o mantenerse).'),
   modelo: z.enum(['seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('seedance-2.0-fast'),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
-  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p'),
+  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('480p').describe('480p por defecto (mucho más barato); luego escalar_video lo sube gratis en este PC.'),
   duracion: z.number().int().min(4).max(15).optional().describe('Segundos del resultado (4–15). Vacío = duración del video base (mín. 4).'),
   generarAudio: z.boolean().default(true),
 });
@@ -700,14 +706,15 @@ async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
   const duration = input.duracion ?? Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
   if (!spec.resolutions.includes(input.resolucion)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
-  const totalUSD = Number((duration * spec.costPerSecondUSD).toFixed(4));
+  // Apimart cobra el resultado por segundo según resolución + los segundos del video subido
+  const totalUSD = await apimartVideoCostLive(spec.id, input.resolucion, duration, videoSec ?? 0);
   return { face, video, audio, videoSec, audioSec, duration, spec, totalUSD };
 }
 
 const clonacionCosto = tool({
   name: 'clonacion_costo',
   description:
-    'Clonación y reemplazo (Seedance 2.0): cuánto costaría reemplazar la persona (y opcionalmente objeto o voz) de un clip corto (1,8–15 s). Fast ≈ $0,04/s, Mini ≈ $0,03/s, Estándar ≈ $0,066/s. No gasta. $0.',
+    'Clonación y reemplazo (Seedance 2.0): cuánto costaría reemplazar la persona (y opcionalmente objeto o voz) de un clip corto (1,8–15 s). Precio de Apimart = segundos del resultado × tarifa de la resolución + segundos del video subido. A 480p: Mini ≈ $0,023/s, Fast ≈ $0,056/s, Estándar ≈ $0,17/s (720p cuesta 2–3 veces más). No gasta. $0.',
   schema: ClonInput,
   run: async (editId, input) => {
     const plan = await clonPlan(await getEdit(editId), input);
@@ -806,8 +813,7 @@ const clonacionVideo = tool({
 // ── 6b. Edición / generación sobre un video subido (Gemini Omni Flash preview · Seedance 2.0) ──
 
 const OMNI_MODEL = 'gemini-omni-flash-preview';
-/** Gemini Omni Flash (preview): $0,11/s; el modelo decide entre 3 y 10 s → se presupuesta lo peor. */
-const OMNI_PER_SEC = getBrollModel(OMNI_MODEL).pricePerSecond;
+/** Gemini Omni Flash (preview): $0,10/s solo a 720p; el modelo decide entre 3 y 10 s → se presupuesta lo peor. */
 const OMNI_MAX_VIDEO_SEC = 10;
 const VIDEO_IA_MODELS = [OMNI_MODEL, 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini'] as const;
 
@@ -816,8 +822,8 @@ const VideoIaBase = z.object({
     .enum(VIDEO_IA_MODELS)
     .default('seedance-2.0-fast')
     .describe(
-      'gemini-omni-flash-preview = Gemini Omni Flash (edición conversacional de video: cambia objetos, ropa, fondo, estilo, añade cosas; 720p con audio; dura 3–10 s, lo decide el modelo; $0,11/s; acepta 1 video de 1–10 s, mejor ≤ 3 s, y hasta 16 imágenes; puede continuar un resultado anterior con `continuarTarea`). ' +
-        'seedance-2.0 / -fast / -mini = Seedance 2.0 multimodal (video de referencia para copiar movimiento y cámara o editarlo, hasta 9 imágenes y 1 audio; 4–15 s elegidos con `duracion`; 480p–1080p, 4k solo en seedance-2.0; ≈ $0,066/s estándar, $0,040/s fast, $0,030/s mini).'
+      'gemini-omni-flash-preview = Gemini Omni Flash (edición conversacional de video: cambia objetos, ropa, fondo, estilo, añade cosas; solo 720p con audio; dura 3–10 s, lo decide el modelo; ≈ $0,10/s del resultado + el video subido; acepta 1 video de 1–10 s, mejor ≤ 3 s, y hasta 16 imágenes; puede continuar un resultado anterior con `continuarTarea`). ' +
+        'seedance-2.0 / -fast / -mini = Seedance 2.0 multimodal (video de referencia para copiar movimiento y cámara o editarlo, hasta 9 imágenes y 1 audio; 4–15 s elegidos con `duracion`). Precio = segundos del resultado × tarifa + segundos del video subido × tarifa de entrada. A 480p: mini ≈ $0,023/s (+$0,014/s de entrada), fast ≈ $0,056/s (+$0,033), estándar ≈ $0,17/s (+$0,043); a 720p cuesta 2–3 veces más (estándar $0,37/s). AHORRO: genera a 480p con mini o fast y sube la calidad gratis con `escalar_video`; usa 720p+ o el estándar solo si la persona lo pide o el 480p escalado no alcanza.'
     ),
   prompt: z
     .string()
@@ -833,7 +839,7 @@ const VideoIaBase = z.object({
   audio: z.string().optional().describe('Solo Seedance: audio de referencia ≤ 15 s (voz o música a la que sincronizar).'),
   duracion: z.number().int().min(4).max(15).optional().describe('Solo Seedance: segundos del resultado (4–15). Vacío = lo que dura el tramo (mín. 4).'),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive').describe('Seedance: adaptive = el del video base. Omni: solo 9:16/16:9 y se ignora si hay video.'),
-  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p').describe('Solo Seedance (Omni siempre 720p).'),
+  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('480p').describe('Solo Seedance (Omni siempre 720p). 480p por defecto: luego escalar_video lo sube gratis en este PC.'),
   generarAudio: z.boolean().default(true).describe('Solo Seedance: generar audio. Para conservar la voz original, mézclala después con FFmpeg.'),
   continuarTarea: z.string().optional().describe('Solo Omni: taskId de un resultado anterior para seguir editándolo o alargarlo (no se combina con `video`).'),
 });
@@ -878,13 +884,15 @@ async function videoIaPlan(p: EditProject, input: VideoIaInput) {
 
   if (omni) {
     // El modelo decide la duración (3–10 s): se presupuesta lo peor y se cobra lo real (data.cost)
-    const seconds = Math.max(10, Math.ceil(videoSec ?? 0));
-    return { omni, video, videoSec, tramo, audio, audioSec, duration: seconds, totalUSD: Number((seconds * OMNI_PER_SEC).toFixed(4)), maxImgs, spec: null };
+    const seconds = 10;
+    const totalUSD = await apimartVideoCostLive(OMNI_MODEL, '720p', seconds, videoSec ?? 0);
+    return { omni, video, videoSec, tramo, audio, audioSec, duration: seconds, resolution: '720p', totalUSD, maxImgs, spec: null };
   }
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
   if (!spec.resolutions.includes(input.resolucion)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
   const duration = input.duracion ?? Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
-  return { omni, video, videoSec, tramo, audio, audioSec, duration, totalUSD: Number((duration * spec.costPerSecondUSD).toFixed(4)), maxImgs, spec };
+  const totalUSD = await apimartVideoCostLive(spec.id, input.resolucion, duration, videoSec ?? 0);
+  return { omni, video, videoSec, tramo, audio, audioSec, duration, resolution: input.resolucion as string, totalUSD, maxImgs, spec };
 }
 
 const videoIaCosto = tool({
@@ -900,8 +908,8 @@ const videoIaCosto = tool({
       segundosPresupuestados: plan.duration,
       totalUSD: plan.totalUSD,
       nota: plan.omni
-        ? 'Omni decide la duración (3–10 s): se presupuesta el peor caso y se cobra el costo real que da Apimart.'
-        : 'Seedance cobra por segundo del resultado (`duracion`).',
+        ? 'Omni decide la duración (3–10 s) y solo hace 720p: se presupuesta el peor caso (10 s + el video subido) y se cobra el costo real que da Apimart.'
+        : `Seedance a ${input.resolucion}: resultado (${plan.duration} s) + video subido (${(plan.videoSec ?? 0).toFixed(1)} s). ${input.resolucion === '480p' ? 'Después súbelo con escalar_video (gratis).' : 'A 480p costaría bastante menos y escalar_video lo sube gratis.'}`,
     };
   },
 });
@@ -916,7 +924,7 @@ async function finishVideoIa(
   modelo: string,
   taskId: string,
   st: { videoUrl?: string; costUSD?: number },
-  plannedSec: number,
+  fallback: { resolution: string; outSec?: number; inputSec: number },
   fromVideo: boolean
 ) {
   const rel = `claude/${videoIaFile(taskId)}`;
@@ -927,11 +935,11 @@ async function finishVideoIa(
   const spec = omni ? null : SEEDANCE_MODELS.find((m) => m.id === modelo);
   const modelName = omni ? 'Gemini Omni Flash' : spec?.name ?? modelo;
   const saved = await downloadToLibrary(st.videoUrl!, 'video', 'mp4', taskId);
-  const realSec = (await probeMedia(saved.path).catch(() => null))?.duration ?? plannedSec;
+  const realSec = (await probeMedia(saved.path).catch(() => null))?.duration ?? fallback.outSec ?? 10;
   const hasReal = Boolean(st.costUSD && st.costUSD > 0);
-  const perSec = omni ? OMNI_PER_SEC : spec?.costPerSecondUSD ?? 0;
-  // Sin costo real de Apimart: Omni cobra lo que dura; Seedance, la duración pedida (o la medida si no se sabe)
-  const cost = Number((hasReal ? st.costUSD! : (omni || !plannedSec ? Math.ceil(realSec) : plannedSec) * perSec).toFixed(4));
+  // Sin costo real de Apimart: tarifa de la tabla (Omni = lo que dura; Seedance = la duración pedida o la medida)
+  const outSec = omni || !fallback.outSec ? Math.ceil(realSec) : fallback.outSec;
+  const cost = Number((hasReal ? st.costUSD! : apimartVideoCostUSD(modelo, fallback.resolution, outSec, fallback.inputSec)).toFixed(4));
   await recordUsage({
     tool: EDITOR_TOOL_ID, kind: 'video', provider: 'apimart', model: modelo,
     description: `Editor · video IA ${fromVideo ? 'sobre video subido' : 'con referencias'} (${modelName}, ${realSec.toFixed(1)}s) · ${p.titulo}`,
@@ -949,7 +957,13 @@ const videoIaEstado = tool({
   name: 'video_ia_estado',
   description:
     'Recupera una tarea de video_ia_editar que tardó demasiado (te dio su taskId): mira si ya terminó en Apimart y, si sí, descarga el MP4 a `claude/` y descuenta el costo real de la misma aprobación (una sola vez). $0 por consultar.',
-  schema: z.object({ taskId: z.string().min(3), aprobacionId: z.string().min(3), modelo: z.enum(VIDEO_IA_MODELS) }),
+  schema: z.object({
+    taskId: z.string().min(3),
+    aprobacionId: z.string().min(3),
+    modelo: z.enum(VIDEO_IA_MODELS),
+    resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('480p').describe('La que se pidió en video_ia_editar.'),
+    segundosVideoSubido: z.number().min(0).optional(),
+  }),
   run: async (editId, input) => {
     const p = await getEdit(editId);
     const client = new ApiMartClient();
@@ -960,7 +974,7 @@ const videoIaEstado = tool({
     if (st.status === 'failed') return { estado: 'fallido', error: st.errorMessage ?? 'sin detalle', costoUSD: st.costUSD ?? 0 };
     if (st.status !== 'completed' || !st.videoUrl) return { estado: 'trabajando', progreso: st.progress ?? null };
     try {
-      return { estado: 'listo', ...(await finishVideoIa(editId, p, input.aprobacionId, input.modelo, input.taskId, st, 0, true)) };
+      return { estado: 'listo', ...(await finishVideoIa(editId, p, input.aprobacionId, input.modelo, input.taskId, st, { resolution: input.modelo === OMNI_MODEL ? '720p' : input.resolucion, inputSec: input.segundosVideoSubido ?? 0 }, true)) };
     } catch (err) {
       wrapPaidError(err);
     }
@@ -1084,15 +1098,145 @@ const videoIaEditar = tool({
       if (st.status !== 'completed') {
         keepInputs = true; // Apimart puede seguir leyendo el video subido
         await updateEdit(editId, (q) => logActivity(q, `Video IA (${modelName}) sigue en Apimart: tarea ${taskId}.`));
-        throw new BridgeToolError(`${modelName} sigue trabajando (tarea ${taskId}). Recupéralo más tarde con video_ia_estado {taskId: "${taskId}", aprobacionId, modelo}: así se descarga y se cobra una sola vez.`, 504);
+        throw new BridgeToolError(`${modelName} sigue trabajando (tarea ${taskId}). Recupéralo más tarde con video_ia_estado {taskId: "${taskId}", aprobacionId, modelo, resolucion, segundosVideoSubido}: así se descarga y se cobra una sola vez.`, 504);
       }
 
-      return await finishVideoIa(editId, p, input.aprobacionId, input.modelo, taskId, st, plan.duration, Boolean(plan.video));
+      return await finishVideoIa(editId, p, input.aprobacionId, input.modelo, taskId, st, { resolution: plan.resolution, outSec: plan.omni ? undefined : plan.duration, inputSec: plan.videoSec ?? 0 }, Boolean(plan.video));
     } catch (err) {
       wrapPaidError(err);
     } finally {
       void cleanup();
     }
+  },
+});
+
+// ── 6c. Escalar video en este PC (gratis): FFmpeg o Real-ESRGAN ───────────────
+
+/** Real-ESRGAN (ncnn/Vulkan, macOS y Windows): en PATH o en <herramientas>/bin (también en una subcarpeta). */
+function findRealEsrgan(): string | null {
+  const names = process.platform === 'win32' ? ['realesrgan-ncnn-vulkan.exe'] : ['realesrgan-ncnn-vulkan'];
+  const bin = path.join(/*turbopackIgnore: true*/ toolsRoot(), 'bin');
+  const dirs = [...(process.env.PATH ?? '').split(path.delimiter), bin];
+  try {
+    for (const e of fsSync.readdirSync(bin, { withFileTypes: true })) if (e.isDirectory()) dirs.push(path.join(/*turbopackIgnore: true*/ bin, e.name));
+  } catch {
+    // sin carpeta bin todavía
+  }
+  for (const d of dirs) {
+    if (!d) continue;
+    for (const n of names) {
+      const full = path.join(/*turbopackIgnore: true*/ d, n);
+      if (fsSync.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function runBin(bin: string, args: string[], timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true });
+    let err = '';
+    child.stderr.on('data', (d) => (err = (err + d.toString()).slice(-4000)));
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`${path.basename(bin)} falló (código ${code}): ${err.split('\n').filter(Boolean).slice(-3).join(' ')}`));
+    });
+  });
+}
+
+async function videoFps(file: string): Promise<number> {
+  const stderr = await runFfmpeg(['-hide_banner', '-i', file, '-f', 'null', '-t', '0.01', '-']).catch((e) => String(e));
+  const m = /(\d+(?:\.\d+)?)\s*fps/.exec(stderr);
+  return m ? Number(m[1]) : 30;
+}
+
+const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+
+const escalarVideo = tool({
+  name: 'escalar_video',
+  description:
+    'Sube la resolución de un video EN ESTE PC, gratis (p. ej. un clip de Seedance hecho a 480p para ahorrar → 1080×1920). metodo: rapido = FFmpeg (lanczos + limpieza de ruido + nitidez suave; segundos, sin instalar nada), ia = Real-ESRGAN (realesrgan-ncnn-vulkan, mucho más nítido en caras y texturas; minutos; si no está instalado, instálalo tú en <herramientas>/bin desde la release oficial github.com/xinntao/Real-ESRGAN para este sistema, con su carpeta models), auto = ia si está instalado, si no rapido. Conserva el audio. Guarda `claude/<nombre>-escalado.mp4`. $0.',
+  schema: z.object({
+    video: z.string().describe('Video a escalar (de la edición, normalmente en claude/).'),
+    alto: z.number().int().min(480).max(3840).default(1920).describe('Alto final en px; el ancho sigue la proporción (9:16 → 1080×1920).'),
+    metodo: z.enum(['auto', 'rapido', 'ia']).default('auto'),
+  }),
+  run: async (editId, input) => {
+    const p = await getEdit(editId);
+    const src = await resolveEditFile(p, input.video);
+    const info = await probeVideo(src);
+    if (!info.ancho || !info.alto) throw new BridgeToolError('No pude leer el tamaño del video.');
+    const H = even(input.alto);
+    const W = even((info.ancho / info.alto) * H);
+    const esrgan = findRealEsrgan();
+    const metodo = input.metodo === 'auto' ? (esrgan ? 'ia' : 'rapido') : input.metodo;
+    if (metodo === 'ia' && !esrgan) {
+      throw new BridgeToolError(`Real-ESRGAN no está instalado. Instálalo en ${path.join(toolsRoot(), 'bin')} (release oficial de github.com/xinntao/Real-ESRGAN, realesrgan-ncnn-vulkan con su carpeta models) o usa metodo "rapido".`);
+    }
+    const name = `${path.parse(src).name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 60)}-escalado-${H}p.mp4`;
+    const out = path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', name);
+    await fs.mkdir(path.dirname(out), { recursive: true });
+    const audioArgs = info.tieneAudio ? ['-map', '1:a:0?', '-c:a', 'copy'] : [];
+    const t0 = Date.now();
+
+    await heavy(`escalar video ${p.titulo}`, async () => {
+      if (metodo === 'rapido') {
+        await runFfmpeg(
+          [
+            '-y', '-i', src,
+            '-vf', `hqdn3d=1.5:1.5:6:6,scale=${W}:${H}:flags=lanczos,unsharp=5:5:0.7:3:3:0.0,setsar=1`,
+            '-c:v', 'libx264', '-preset', 'slow', '-crf', '17', '-pix_fmt', 'yuv420p',
+            ...(info.tieneAudio ? ['-c:a', 'copy'] : []), '-movflags', '+faststart', out,
+          ],
+          30 * 60_000
+        );
+        return;
+      }
+      // Real-ESRGAN: fotogramas → escala ×2–4 → de vuelta a video con el audio original
+      const work = await fs.mkdtemp(path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', '_escalar-'));
+      try {
+        const inDir = path.join(/*turbopackIgnore: true*/ work, 'in');
+        const outDir = path.join(/*turbopackIgnore: true*/ work, 'out');
+        await fs.mkdir(inDir);
+        await fs.mkdir(outDir);
+        const fps = await videoFps(src);
+        await runFfmpeg(['-y', '-i', src, '-fps_mode', 'passthrough', path.join(/*turbopackIgnore: true*/ inDir, '%06d.png')], 30 * 60_000);
+        const scale = Math.min(4, Math.max(2, Math.ceil(H / info.alto)));
+        const models = path.join(/*turbopackIgnore: true*/ path.dirname(esrgan!), 'models');
+        await runBin(
+          esrgan!,
+          ['-i', inDir, '-o', outDir, '-n', 'realesr-animevideov3', '-s', String(scale), '-f', 'png', ...(fsSync.existsSync(models) ? ['-m', models] : [])],
+          120 * 60_000
+        );
+        await runFfmpeg(
+          [
+            '-y', '-framerate', String(fps), '-i', path.join(/*turbopackIgnore: true*/ outDir, '%06d.png'), '-i', src,
+            '-map', '0:v:0', ...audioArgs,
+            '-vf', `scale=${W}:${H}:flags=lanczos,setsar=1`,
+            '-c:v', 'libx264', '-preset', 'slow', '-crf', '17', '-pix_fmt', 'yuv420p', '-shortest', '-movflags', '+faststart', out,
+          ],
+          30 * 60_000
+        );
+      } finally {
+        await fs.rm(work, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+
+    await updateEdit(editId, (q) => logActivity(q, `Claude escaló ${path.basename(src)} a ${W}×${H} (${metodo === 'ia' ? 'Real-ESRGAN' : 'FFmpeg'}).`));
+    return {
+      video: `claude/${name}`,
+      metodo: metodo === 'ia' ? 'Real-ESRGAN' : 'FFmpeg (rápido)',
+      de: `${info.ancho}×${info.alto}`,
+      a: `${W}×${H}`,
+      segundos: Number(((Date.now() - t0) / 1000).toFixed(1)),
+      ...(metodo === 'rapido' && !esrgan ? { nota: 'Para más nitidez en caras, instala Real-ESRGAN y usa metodo "ia".' } : {}),
+    };
   },
 });
 
@@ -1305,6 +1449,7 @@ export const EDITOR_STUDIO_BRIDGE_TOOLS: EditorBridgeTool[] = [
   videoIaCosto,
   videoIaEditar,
   videoIaEstado,
+  escalarVideo,
   ugcStoryboard,
   ugcCambiarEscena,
   ugcCosto,

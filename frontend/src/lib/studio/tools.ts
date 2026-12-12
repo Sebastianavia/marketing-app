@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { apimartVideoCostLive } from '@/lib/ai/apimart-pricing';
 import fsSync from 'fs';
 import path from 'path';
 import { z } from 'zod';
@@ -770,7 +771,7 @@ async function clonPlan(p: StudioProject, input: z.infer<typeof ClonInput>) {
   const duration = input.duracion ?? Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
   if (!spec.resolutions.includes(input.resolucion)) throw new StudioError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
-  const totalUSD = Number((duration * spec.costPerSecondUSD).toFixed(4));
+  const totalUSD = await apimartVideoCostLive(spec.id, input.resolucion, duration, videoSec ?? 0);
   return { face, video, audio, videoSec, audioSec, duration, spec, totalUSD };
 }
 
