@@ -150,6 +150,13 @@ export function ToolsPanel({ system }: { system: SystemStatus | null }) {
       install: py ? { que: 'opencv', texto: 'Instalar detector de caras' } : undefined,
     },
     {
+      label: 'Real-ESRGAN',
+      para: 'Escalar con IA clips hechos a 480p para ahorrar: animación, gráficos y productos; en personas Claude usa el escalado rápido (escalar_video, ~50 MB, BSD-3)',
+      ok: !!estado.realesrgan,
+      detalle: estado.realesrgan ? 'Instalado' : 'No instalado (Claude lo instala solo la primera vez que lo necesita)',
+      install: estado.realesrgan ? undefined : { que: 'realesrgan', texto: 'Instalar Real-ESRGAN (~50 MB)' },
+    },
+    {
       label: 'Whisper',
       para: 'Transcripción gratis en tu PC',
       ok: !!py?.whisper && !!py?.torch,

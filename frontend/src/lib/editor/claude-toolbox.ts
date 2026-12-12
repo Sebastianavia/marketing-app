@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { findRealEsrgan } from './realesrgan';
 import fsSync from 'fs';
 import os from 'os';
 import path from 'path';
@@ -148,7 +149,10 @@ export async function claudeToolbox(force = false): Promise<ClaudeToolbox> {
     },
     skills: [...AGENT_VIDEO_SKILLS],
     python: { carpetas: await Promise.all(dirs.map(async (d) => ({ nombre: path.basename(d), mb: await dirMb(d) }))), paquetes },
-    programas: SYSTEM_TOOLS.map((t) => ({ nombre: t.bin, ruta: findInPath(t.bin) ?? '', para: t.para })).filter((t) => t.ruta),
+    programas: [
+      ...SYSTEM_TOOLS.map((t) => ({ nombre: t.bin, ruta: findInPath(t.bin) ?? '', para: t.para })),
+      { nombre: 'realesrgan-ncnn-vulkan', ruta: findRealEsrgan() ?? '', para: 'Real-ESRGAN: escalar video con IA (úsalo con escalar_video)' },
+    ].filter((t) => t.ruta),
   };
   g.__luloToolbox = { at: Date.now(), data };
   return data;

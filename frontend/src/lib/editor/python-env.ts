@@ -6,6 +6,8 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { ensureDataDir, readJson, writeJsonAtomic } from '@/lib/data/data-dir';
 import { errorMessage } from '@/lib/errors';
+import { resolveFfmpegPath } from '@/lib/video/ffmpeg';
+import { findRealEsrgan, installRealEsrgan, testRealEsrgan } from './realesrgan';
 
 /**
  * Herramientas avanzadas de la edición (opcionales):
@@ -49,6 +51,8 @@ export interface EnvStatus {
   recorteListo: boolean;
   whisperListo: boolean;
   carasListo: boolean;
+  /** Ruta de Real-ESRGAN (escalar video con IA) si está instalado. */
+  realesrgan: string | null;
 }
 
 const DEFAULTS: EditorEnvSettings = { transcriptor: 'elevenlabs', whisperModelo: 'turbo', recorteModelo: 'auto' };
@@ -247,12 +251,13 @@ export async function envStatus(force = false): Promise<EnvStatus> {
     recorteListo,
     whisperListo: !!python?.torch && !!python?.whisper,
     carasListo: !!python?.opencv,
+    realesrgan: findRealEsrgan(),
   };
 }
 
 // ── Instalaciones con botón ──────────────────────────────────────────────────
 
-export type InstallTarget = 'python' | 'torch' | 'whisper' | 'opencv' | 'modelo-resnet50' | 'modelo-mobilenetv3' | 'claude-base';
+export type InstallTarget = 'python' | 'torch' | 'whisper' | 'opencv' | 'modelo-resnet50' | 'modelo-mobilenetv3' | 'claude-base' | 'realesrgan';
 
 export interface InstallJob {
   id: string;
@@ -351,7 +356,22 @@ async function installClaudeBase(job: InstallJob) {
   } catch (err) {
     log(job, `Aviso: HyperFrames no se preparó (${errorMessage(err)}).`);
   }
+  // Real-ESRGAN (escalar video con IA): si falla, el resto sigue
+  try {
+    await setupRealEsrgan(job);
+  } catch (err) {
+    log(job, `Aviso: Real-ESRGAN no quedó listo (${errorMessage(err)}). Claude usará FFmpeg para escalar.`);
+  }
   (globalThis as { __luloToolbox?: unknown }).__luloToolbox = undefined;
+}
+
+/** Instala Real-ESRGAN y lo prueba de verdad (necesita Vulkan/Metal en este PC). */
+async function setupRealEsrgan(job: InstallJob) {
+  const bin = await installRealEsrgan((l) => log(job, l));
+  log(job, 'Probando Real-ESRGAN con una imagen…');
+  const fallo = await testRealEsrgan(bin, path.dirname(bin), resolveFfmpegPath());
+  if (fallo) throw new Error(`Real-ESRGAN está instalado pero no funciona en este PC: ${fallo}`);
+  log(job, 'Real-ESRGAN funciona.');
 }
 
 async function runInstall(job: InstallJob) {
@@ -386,6 +406,11 @@ async function runInstall(job: InstallJob) {
         await pip(job, ['torch'], process.platform === 'darwin' ? [] : ['--index-url', 'https://download.pytorch.org/whl/cpu']);
       }
       done('PyTorch instalado.');
+      return;
+    }
+    case 'realesrgan': {
+      await setupRealEsrgan(job);
+      done('Real-ESRGAN listo: Claude lo usa con escalar_video para subir la calidad de clips hechos a 480p.');
       return;
     }
     case 'claude-base': {
