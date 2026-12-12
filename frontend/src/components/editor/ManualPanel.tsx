@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { LearnedSkillsView } from './LearnedSkillsView';
 import { AlertCircle, BookOpen, Check, Download, Loader2, Pencil, Plus, RotateCcw, X } from 'lucide-react';
 
 /** Mismos datos que lib/editor/manual.ts (sin importar el módulo de servidor). */
@@ -51,7 +52,7 @@ async function call(method: 'GET' | 'PUT', body?: unknown) {
  */
 export function ManualPanel() {
   const [data, setData] = useState<{ manual: Manual; compartido: boolean; aviso?: string; skill: string } | null>(null);
-  const [view, setView] = useState<'reglas' | 'skill'>('reglas');
+  const [view, setView] = useState<'reglas' | 'skill' | 'aprendidas'>('reglas');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string | null; area: Area; regla: string; porQue: string } | null>(null);
@@ -185,7 +186,7 @@ export function ManualPanel() {
         </div>
         <div className="flex flex-wrap gap-2">
           <div className="flex rounded-lg border border-line p-0.5 text-[12px]" role="tablist" aria-label="Vista del manual">
-            {(['reglas', 'skill'] as const).map((v) => (
+            {(['reglas', 'skill', 'aprendidas'] as const).map((v) => (
               <button
                 key={v}
                 type="button"
@@ -194,7 +195,7 @@ export function ManualPanel() {
                 onClick={() => setView(v)}
                 className={`rounded-md px-3 py-1.5 ${view === v ? 'bg-surface-2 font-medium text-fg' : 'text-fg-muted hover:text-fg'}`}
               >
-                {v === 'reglas' ? 'Reglas' : 'Ver como skill'}
+                {v === 'reglas' ? 'Reglas' : v === 'skill' ? 'Ver como skill' : 'Skills de Claude'}
               </button>
             ))}
           </div>
@@ -220,7 +221,9 @@ export function ManualPanel() {
         </div>
       )}
 
-      {(error || data?.aviso) && (
+      {view === 'aprendidas' && <LearnedSkillsView />}
+
+      {view !== 'aprendidas' && (error || data?.aviso) && (
         <p className="flex items-center gap-2 rounded-lg border border-rose-500/30 px-3 py-2 text-[12px] text-rose-600 dark:text-rose-400">
           <AlertCircle className="h-4 w-4 shrink-0" /> {error ?? data?.aviso}
         </p>

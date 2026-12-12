@@ -15,6 +15,8 @@ import { PersonUnavailable, ensurePersonTrack, lightStats, matchLightFilter, mea
 import { formatSize } from '@/config/editor-looks';
 import { placeGraphics } from './graphics';
 import { AREA_LABEL, LessonSchema, learnLessons, loadManual } from './manual';
+import { LEARNED_LIST_DESCRIPTION, LEARNED_SAVE_DESCRIPTION, LearnedListSchema, LearnedSkillError, SaveSkillSchema, listLearnedForAgent, saveLearnedSkill } from '@/lib/ai/claude-code/learned-skills';
+import { AGENT_VIDEO_SKILLS } from '@/lib/ai/claude-code/video-skills';
 import { ACTIVE_STATUSES, type EditProject } from './types';
 import { isInside } from '@/lib/fs/inside';
 import { RHYTHM_BUDGET, analyzeRhythm, directedProfile, CAMERA_TYPES, DirectionError, DirectionInputSchema, ELEMENT_ENTRIES, ELEMENT_MODES, ELEMENT_POSITIONS, KEY_EFFECTS, TRANSITION_TYPES, AUDIO_EXT, IMAGE_EXT, VIDEO_EXT, describeDirection, directionInFinal, editAsset, prepareDirection, resolveDirection } from './direction';
@@ -476,6 +478,31 @@ const aprenderDelFeedback = tool({
     const { manual, result } = await learnLessons(lecciones, p.titulo, 'Claude');
     await updateEdit(editId, (x) => logActivity(x, `Claude guardó ${result.length} lección(es) en el manual de edición (v${manual.version}).`));
     return { ok: true, version: manual.version, lecciones: result };
+  },
+});
+
+const skillsAprendidas = tool({
+  name: 'skills_aprendidas',
+  description: LEARNED_LIST_DESCRIPTION,
+  schema: LearnedListSchema,
+  run: async (_editId, { nombre }) =>
+    listLearnedForAgent(nombre, AGENT_VIDEO_SKILLS).catch((err) => {
+      throw err instanceof LearnedSkillError ? new AgentToolError(err.message, err.status) : err;
+    }),
+});
+
+const guardarSkill = tool({
+  name: 'guardar_skill',
+  description: LEARNED_SAVE_DESCRIPTION,
+  schema: SaveSkillSchema,
+  run: async (editId, input) => {
+    try {
+      const { skill, creada } = await saveLearnedSkill(input, 'Claude · editor', { reserved: AGENT_VIDEO_SKILLS });
+      await updateEdit(editId, (x) => logActivity(x, `Claude ${creada ? 'creó' : 'actualizó'} la skill «${skill.nombre}» (v${skill.version}): ${input.motivo}`));
+      return { ok: true, nombre: skill.nombre, version: skill.version, creada, nota: 'Se carga como skill en el siguiente turno de cualquier Claude de Lulo.' };
+    } catch (err) {
+      throw err instanceof LearnedSkillError ? new AgentToolError(err.message, err.status) : err;
+    }
   },
 });
 
@@ -1340,6 +1367,8 @@ const dirigirEdicion = tool({
 export const EDITOR_AGENT_TOOLS: AgentTool[] = [
   verManual,
   aprenderDelFeedback,
+  skillsAprendidas,
+  guardarSkill,
   catalogoEdicion,
   bibliotecaAudio,
   guardarEnBiblioteca,

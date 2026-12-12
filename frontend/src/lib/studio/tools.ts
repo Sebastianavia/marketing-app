@@ -17,6 +17,8 @@ import { isTurnActive, sendToClaude } from '@/lib/editor/claude-agent';
 import { ACTIVE_STATUSES } from '@/lib/editor/types';
 import { defaultAppUrl } from '@/lib/ai/claude-code/agent-runner';
 import { ffmpeg, probeVideo } from '@/lib/editor/media';
+import { LEARNED_LIST_DESCRIPTION, LEARNED_SAVE_DESCRIPTION, LearnedListSchema, LearnedSkillError, SaveSkillSchema, listLearnedForAgent, saveLearnedSkill } from '@/lib/ai/claude-code/learned-skills';
+import { AGENT_VIDEO_SKILLS } from '@/lib/ai/claude-code/video-skills';
 import { StudioError, getStudioProject, insideStudio, newApprovalId, newMediaId, updateStudioProject, type StudioProject } from './store';
 import { STUDIO_SERVICES } from './services';
 import { getAvatar, avatarPhotoPath, listAvatars } from '@/lib/avatars/avatar-store';
@@ -963,7 +965,33 @@ const renderizarHtmlVideo = tool({
   },
 });
 
+const skillsAprendidas = tool({
+  name: 'skills_aprendidas',
+  description: LEARNED_LIST_DESCRIPTION,
+  schema: LearnedListSchema,
+  run: async (_id, { nombre }) =>
+    listLearnedForAgent(nombre, AGENT_VIDEO_SKILLS).catch((err) => {
+      throw err instanceof LearnedSkillError ? new StudioError(err.message, err.status) : err;
+    }),
+});
+
+const guardarSkill = tool({
+  name: 'guardar_skill',
+  description: LEARNED_SAVE_DESCRIPTION,
+  schema: SaveSkillSchema,
+  run: async (_id, input) => {
+    try {
+      const { skill, creada } = await saveLearnedSkill(input, 'Claude · Estudio', { reserved: AGENT_VIDEO_SKILLS });
+      return { ok: true, nombre: skill.nombre, version: skill.version, creada, nota: 'Se carga como skill en el siguiente turno de cualquier Claude de Lulo.' };
+    } catch (err) {
+      throw err instanceof LearnedSkillError ? new StudioError(err.message, err.status) : err;
+    }
+  },
+});
+
 export const STUDIO_TOOLS: StudioTool[] = [
+  skillsAprendidas,
+  guardarSkill,
   subirAFeedback,
   verFeedback,
   feedbackPendiente,

@@ -4,6 +4,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import { getDataDir } from '@/lib/data/data-dir';
 import { HYPERFRAMES_VERSION } from './code-video';
+import { learnedFingerprint, learnedSkillMarkdown, loadLearnedSkills, type LearnedSkill } from './learned-skills';
 
 /**
  * Skills de video para los Claude de la app (editor, director, Estudio Claude).
@@ -81,10 +82,15 @@ async function build(): Promise<string | null> {
   try {
     const src = sourceDir();
     const names = AGENT_VIDEO_SKILLS.filter((n) => fsSync.existsSync(path.join(/*turbopackIgnore: true*/ src, n, 'SKILL.md')));
-    if (!names.length) return null;
+    // Skills que escriben los propios Claude (compartidas por el equipo): van en el mismo plugin
+    const learned = await loadLearnedSkills()
+      .then(({ data }) => data)
+      .catch(() => ({ skills: {} as Record<string, LearnedSkill> }));
+    const own = Object.values(learned.skills).filter((x) => x.estado === 'activa' && !(AGENT_VIDEO_SKILLS as readonly string[]).includes(x.nombre));
+    if (!names.length && !own.length) return null;
     const dest = path.join(/*turbopackIgnore: true*/ videoSkillsRoot(), PLUGIN_NAME);
     const stamp = path.join(/*turbopackIgnore: true*/ dest, '.huella');
-    const fp = await fingerprint(src, names);
+    const fp = `${await fingerprint(src, names)}:${learnedFingerprint({ skills: Object.fromEntries(own.map((x) => [x.nombre, x])) })}`;
     if ((await fs.readFile(stamp, 'utf8').catch(() => '')) === fp) return dest;
 
     // Se arma en una carpeta nueva y se cambia de una vez (un agente puede estar leyéndola)
@@ -97,6 +103,11 @@ async function build(): Promise<string | null> {
     );
     for (const n of names) {
       await fs.cp(path.join(/*turbopackIgnore: true*/ src, n), path.join(/*turbopackIgnore: true*/ tmp, 'skills', n), { recursive: true, dereference: true });
+    }
+    for (const x of own) {
+      const dir = path.join(/*turbopackIgnore: true*/ tmp, 'skills', x.nombre);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(/*turbopackIgnore: true*/ dir, 'SKILL.md'), learnedSkillMarkdown(x));
     }
     await fs.writeFile(path.join(/*turbopackIgnore: true*/ tmp, '.huella'), fp);
     if (!(await swap(tmp, dest))) {
@@ -133,6 +144,7 @@ export function videoSkillsPrompt(o: { renderTool: string | null; entregar: stri
   return `
 ## Skills de video (herramienta Skill)
 Tienes skills de video (plugin lulo-video): hyperframes (léela primero para cualquier video hecho con código), hyperframes-registry (unos 450 bloques listos: subtítulos animados, títulos, transiciones, gráficos, movimientos de cámara), hyperframes-cli, media-use, reverse-any-video y style-sampling (copiar el estilo de un video viral), camera-3d-captions, duo (meme de dos pantallas), p5-paint-animation, vox-explainer, y para guion y estrategia: video, social, ad-creative y marketing-psychology. Cárgalas con la herramienta Skill cuando el pedido lo pida; no hace falta para cortes o subtítulos normales que ya hace la app.
+Además, el mismo plugin trae las SKILLS APRENDIDAS del equipo (recetas que escribieron otros Claude de Lulo con lo que funcionó; lista con lulo: skills_aprendidas). Esas sí se pueden mejorar: con lulo: guardar_skill (si tienes esa herramienta). Los archivos del plugin en disco son de solo lectura (se rehacen solos): nunca intentes editarlos con Write/Edit/Bash.
 Reglas al usarlas dentro de Lulo Studio:
 - No ejecutes \`npx hyperframes events\`, \`feedback\`, \`auth\`, \`publish\`, \`cloud\`, \`lambda\` ni \`cloudrun\`; la telemetría está apagada.
 - No uses HeyGen ni otros servicios de pago que mencionen las skills (voz, avatar, video generado): esos pasos van por las herramientas de Lulo, que piden aprobación. Lo gratis y local (FFmpeg, bloques del registry, fuentes, imágenes de la carpeta) sí.

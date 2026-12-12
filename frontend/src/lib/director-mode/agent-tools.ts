@@ -12,6 +12,8 @@ import { sceneClipChoice } from './durations';
 import type { DirectorScene, DirectorState } from './types';
 import { ProductionError } from '@/lib/director/production-store';
 import { errorMessage } from '@/lib/errors';
+import { LEARNED_LIST_DESCRIPTION, LEARNED_SAVE_DESCRIPTION, LearnedListSchema, LearnedSkillError, SaveSkillSchema, listLearnedForAgent, saveLearnedSkill } from '@/lib/ai/claude-code/learned-skills';
+import { AGENT_VIDEO_SKILLS } from '@/lib/ai/claude-code/video-skills';
 import { addReferences, getDirectorProduction, runDirectorAction } from './engine';
 import { ActionBody } from './schemas';
 import { assembleFinal, generationStatus, prepareGeneration, runGeneration } from './generation';
@@ -302,7 +304,31 @@ const agregarReferencia = tool({
   },
 });
 
-export const DIRECTOR_AGENT_TOOLS: AgentTool[] = [agregarReferencia, verProyecto, accion, prepararProduccion, generar, estadoProduccion, montarVideo, verFeedback, tomarFeedback, responderFeedback];
+const skillsAprendidas = tool({
+  name: 'skills_aprendidas',
+  description: LEARNED_LIST_DESCRIPTION,
+  schema: LearnedListSchema,
+  run: async (_id, { nombre }) =>
+    listLearnedForAgent(nombre, AGENT_VIDEO_SKILLS).catch((err) => {
+      throw err instanceof LearnedSkillError ? new DirectorAgentToolError(err.message, err.status) : err;
+    }),
+});
+
+const guardarSkill = tool({
+  name: 'guardar_skill',
+  description: LEARNED_SAVE_DESCRIPTION,
+  schema: SaveSkillSchema,
+  run: async (_id, input) => {
+    try {
+      const { skill, creada } = await saveLearnedSkill(input, 'Claude · director', { reserved: AGENT_VIDEO_SKILLS });
+      return { ok: true, nombre: skill.nombre, version: skill.version, creada, nota: 'Se carga como skill en el siguiente turno de cualquier Claude de Lulo.' };
+    } catch (err) {
+      throw err instanceof LearnedSkillError ? new DirectorAgentToolError(err.message, err.status) : err;
+    }
+  },
+});
+
+export const DIRECTOR_AGENT_TOOLS: AgentTool[] = [skillsAprendidas, guardarSkill, agregarReferencia, verProyecto, accion, prepararProduccion, generar, estadoProduccion, montarVideo, verFeedback, tomarFeedback, responderFeedback];
 
 export function directorAgentToolsManifest() {
   return DIRECTOR_AGENT_TOOLS.map((t) => ({
