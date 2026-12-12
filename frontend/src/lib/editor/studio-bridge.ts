@@ -28,7 +28,8 @@ import { ttsCost, videoRate } from '@/config/cost-rates';
 import { cloudinaryStorageService } from '@/services/storage/cloudinary.service';
 import { createRenderJob } from '@/lib/jobs/create-job';
 import { getJob } from '@/lib/jobs/job-store';
-import { probeMedia } from '@/lib/video/ffmpeg';
+import { probeMedia, runFfmpeg } from '@/lib/video/ffmpeg';
+import { ApiMartClient } from '@/lib/ai/apimart';
 import { SEEDANCE_MODELS, transformVideoSeedance, validateAndBuildSeedancePayload } from '@/services/faceswap.service';
 import type { SeedanceModelId, SeedanceResolution, SeedanceSize, SeedanceTransformInput } from '@/types/faceswap.types';
 import { downloadToLibrary } from '@/lib/storage/generated-library';
@@ -49,6 +50,7 @@ import type { EditProject } from './types';
  *  - Voice Studio (ElevenLabs TTS)
  *  - De Guion a Video · Clips IA (Grok Imagine, Gemini Omni, Veo 3.1, Kling 3.0, Hailuo 3, Wan 3.0)
  *  - Clonación y reemplazo (Seedance 2.0 en Apimart)
+ *  - Edición y generación sobre un video subido (Gemini Omni Flash preview o Seedance 2.0, Apimart)
  *  - UGC Studio (storyboard → render → montaje)
  *
  * Todo lo que cuesta dinero pasa por el mismo flujo de aprobación del editor:
@@ -801,6 +803,248 @@ const clonacionVideo = tool({
   },
 });
 
+// ── 6b. Edición / generación sobre un video subido (Gemini Omni Flash preview · Seedance 2.0) ──
+
+const OMNI_MODEL = 'gemini-omni-flash-preview';
+/** Gemini Omni Flash (preview): $0,11/s; el modelo decide entre 3 y 10 s → se presupuesta lo peor. */
+const OMNI_PER_SEC = getBrollModel(OMNI_MODEL).pricePerSecond;
+const OMNI_MAX_VIDEO_SEC = 10;
+const VIDEO_IA_MODELS = [OMNI_MODEL, 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini'] as const;
+
+const VideoIaBase = z.object({
+  modelo: z
+    .enum(VIDEO_IA_MODELS)
+    .default('seedance-2.0-fast')
+    .describe(
+      'gemini-omni-flash-preview = Gemini Omni Flash (edición conversacional de video: cambia objetos, ropa, fondo, estilo, añade cosas; 720p con audio; dura 3–10 s, lo decide el modelo; $0,11/s; acepta 1 video de 1–10 s, mejor ≤ 3 s, y hasta 16 imágenes; puede continuar un resultado anterior con `continuarTarea`). ' +
+        'seedance-2.0 / -fast / -mini = Seedance 2.0 multimodal (video de referencia para copiar movimiento y cámara o editarlo, hasta 9 imágenes y 1 audio; 4–15 s elegidos con `duracion`; 480p–1080p, 4k solo en seedance-2.0; ≈ $0,066/s estándar, $0,040/s fast, $0,030/s mini).'
+    ),
+  prompt: z
+    .string()
+    .trim()
+    .min(3)
+    .max(4000)
+    .describe('Qué cambiar o generar, en inglés y concreto (p. ej. "replace the coffee cup in his hand with a red energy drink can, keep everything else identical").'),
+  video: z.string().optional().describe('Video base: archivo de la edición (p. ej. el original, un borrador o un recorte en claude/), del material o de Proyectos.'),
+  desde: z.number().min(0).optional().describe('Segundo de inicio del tramo del video base (se recorta solo antes de subir).'),
+  hasta: z.number().min(0).optional().describe('Segundo final del tramo del video base.'),
+  imagenes: z.array(z.string()).max(16).default([]).describe('Fotos de referencia (producto, persona, lugar, estilo). Omni hasta 16, Seedance hasta 9.'),
+  avatarId: z.string().optional().describe('Avatar guardado: añade sus fotos como referencias (cara exacta).'),
+  audio: z.string().optional().describe('Solo Seedance: audio de referencia ≤ 15 s (voz o música a la que sincronizar).'),
+  duracion: z.number().int().min(4).max(15).optional().describe('Solo Seedance: segundos del resultado (4–15). Vacío = lo que dura el tramo (mín. 4).'),
+  formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive').describe('Seedance: adaptive = el del video base. Omni: solo 9:16/16:9 y se ignora si hay video.'),
+  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p').describe('Solo Seedance (Omni siempre 720p).'),
+  generarAudio: z.boolean().default(true).describe('Solo Seedance: generar audio. Para conservar la voz original, mézclala después con FFmpeg.'),
+  continuarTarea: z.string().optional().describe('Solo Omni: taskId de un resultado anterior para seguir editándolo o alargarlo (no se combina con `video`).'),
+});
+type VideoIaInput = z.infer<typeof VideoIaBase>;
+
+async function videoIaPlan(p: EditProject, input: VideoIaInput) {
+  const omni = input.modelo === OMNI_MODEL;
+  if (!input.video && !input.imagenes.length && !input.avatarId && !input.continuarTarea && !omni) {
+    throw new BridgeToolError('Seedance necesita un `video` o fotos de referencia (`imagenes`/`avatarId`).');
+  }
+  if (input.continuarTarea && !omni) throw new BridgeToolError('`continuarTarea` solo existe en gemini-omni-flash-preview.');
+  if (input.continuarTarea && input.video) throw new BridgeToolError('Omni no acepta `video` y `continuarTarea` a la vez: elige uno.');
+  if (omni && input.audio) throw new BridgeToolError('Omni no acepta audio de referencia: usa Seedance o mezcla el audio después con FFmpeg.');
+
+  const video = input.video ? await resolveEditFile(p, input.video) : undefined;
+  let videoSec: number | undefined;
+  let tramo: { desde: number; hasta: number } | undefined;
+  if (video) {
+    const total = (await probeMedia(video)).duration ?? 0;
+    if (!total) throw new BridgeToolError('No pude medir el video base.');
+    const a = Math.max(0, input.desde ?? 0);
+    const b = Math.min(total, input.hasta ?? total);
+    if (b - a < 1) throw new BridgeToolError(`El tramo ${a.toFixed(2)}–${b.toFixed(2)} s es demasiado corto (mínimo 1 s).`);
+    videoSec = b - a;
+    if (a > 0.01 || b < total - 0.01) tramo = { desde: a, hasta: b };
+    const max = omni ? OMNI_MAX_VIDEO_SEC : 15.2;
+    const min = omni ? 1 : 1.8;
+    if (videoSec > max || videoSec < min) {
+      throw new BridgeToolError(
+        `El tramo dura ${videoSec.toFixed(1)} s y ${omni ? 'Omni Flash' : 'Seedance'} acepta ${min}–${max} s: indica \`desde\`/\`hasta\`${omni ? ' (mejor ≤ 3 s)' : ''}.`
+      );
+    }
+  }
+  const audio = input.audio ? await resolveEditFile(p, input.audio) : undefined;
+  let audioSec: number | undefined;
+  if (audio) {
+    audioSec = (await probeMedia(audio)).duration ?? undefined;
+    if (audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
+  }
+  const maxImgs = omni ? 16 : 9;
+  if (input.imagenes.length > maxImgs) throw new BridgeToolError(`${omni ? 'Omni' : 'Seedance'} acepta hasta ${maxImgs} imágenes.`);
+
+  if (omni) {
+    // El modelo decide la duración (3–10 s): se presupuesta lo peor y se cobra lo real (data.cost)
+    const seconds = Math.max(10, Math.ceil(videoSec ?? 0));
+    return { omni, video, videoSec, tramo, audio, audioSec, duration: seconds, totalUSD: Number((seconds * OMNI_PER_SEC).toFixed(4)), maxImgs, spec: null };
+  }
+  const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
+  if (!spec.resolutions.includes(input.resolucion)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
+  const duration = input.duracion ?? Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
+  return { omni, video, videoSec, tramo, audio, audioSec, duration, totalUSD: Number((duration * spec.costPerSecondUSD).toFixed(4)), maxImgs, spec };
+}
+
+const videoIaCosto = tool({
+  name: 'video_ia_costo',
+  description:
+    'Edición y generación con IA sobre un video subido (Gemini Omni Flash preview o Seedance 2.0): cuánto costaría cambiar cosas dentro de un tramo del video (objetos, ropa, fondo, estilo, añadir elementos) o generar un clip nuevo guiado por él. No gasta. $0. Después: pedir_aprobacion con ese monto → video_ia_editar.',
+  schema: VideoIaBase,
+  run: async (editId, input) => {
+    const plan = await videoIaPlan(await getEdit(editId), input);
+    return {
+      modelo: input.modelo,
+      tramoSegundos: plan.videoSec ? Number(plan.videoSec.toFixed(2)) : null,
+      segundosPresupuestados: plan.duration,
+      totalUSD: plan.totalUSD,
+      nota: plan.omni
+        ? 'Omni decide la duración (3–10 s): se presupuesta el peor caso y se cobra el costo real que da Apimart.'
+        : 'Seedance cobra por segundo del resultado (`duracion`).',
+    };
+  },
+});
+
+async function trimForUpload(p: EditProject, src: string, tramo: { desde: number; hasta: number }): Promise<string> {
+  const out = path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', `tramo-ia-${Date.now()}.mp4`);
+  await fs.mkdir(path.dirname(out), { recursive: true });
+  await runFfmpeg([
+    '-y', '-ss', tramo.desde.toFixed(3), '-i', src, '-t', (tramo.hasta - tramo.desde).toFixed(3),
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', out,
+  ]);
+  return out;
+}
+
+const videoIaEditar = tool({
+  name: 'video_ia_editar',
+  description:
+    'Edición y generación con IA sobre un video subido: Gemini Omni Flash preview (cambia cosas dentro del video manteniendo el resto, añade elementos, cambia estilo; puede seguir editando un resultado con `continuarTarea`) o Seedance 2.0 (genera 4–15 s guiado por el movimiento y la cámara del video, con fotos y audio de referencia). Recorta solo el tramo `desde`/`hasta`, lo sube, espera el resultado y guarda el MP4 en `claude/` (con su `taskId`). El resultado trae audio generado: si necesitas la voz original, mézclala con FFmpeg. DE PAGO: necesita aprobacionId aprobado (video_ia_costo → pedir_aprobacion).',
+  schema: VideoIaBase.extend({ aprobacionId: z.string().min(3) }),
+  run: async (editId, input) => {
+    const p0 = await getEdit(editId);
+    const plan = await videoIaPlan(p0, input);
+    const p = await verifyBeforeSpend(editId, input.aprobacionId, plan.totalUSD);
+    const client = new ApiMartClient();
+    if (!client.isConfigured) throw new BridgeToolError('Falta APIMART_API_KEY en frontend/.env.local.', 400);
+
+    const uploaded: { publicId: string; type: 'image' | 'video' }[] = [];
+    const tmpFiles: string[] = [];
+    const cleanup = () =>
+      Promise.allSettled([
+        ...uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)),
+        ...tmpFiles.map((f) => fs.rm(f, { force: true })),
+      ]);
+    const upImg = async (file: string) => {
+      const pic = await photoForUpload(file);
+      const r = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/editor-video-ia');
+      uploaded.push({ publicId: r.publicId, type: 'image' });
+      return r.publicUrl;
+    };
+
+    try {
+      // Referencias: fotos indicadas + fotos del avatar
+      const imageUrls: string[] = [];
+      for (const f of input.imagenes) {
+        if (imageUrls.length >= plan.maxImgs) break;
+        imageUrls.push(await upImg(await resolveEditFile(p, f)));
+      }
+      if (input.avatarId && imageUrls.length < plan.maxImgs) {
+        const { files } = await avatarPhotoFiles(input.avatarId, Math.min(4, plan.maxImgs - imageUrls.length)).catch(() => {
+          throw new BridgeToolError('Ese avatar no existe o no tiene fotos (mira avatares_y_voces).', 404);
+        });
+        for (const f of files) imageUrls.push(await upImg(f));
+      }
+      let videoUrl: string | undefined;
+      if (plan.video) {
+        let file = plan.video;
+        if (plan.tramo) {
+          file = await trimForUpload(p, plan.video, plan.tramo);
+          tmpFiles.push(file);
+        }
+        const r = await cloudinaryStorageService.uploadVideo(await fs.readFile(file), path.basename(file), 'lulo-studio/editor-video-ia');
+        uploaded.push({ publicId: r.publicId, type: 'video' });
+        videoUrl = r.publicUrl;
+      }
+      let audioUrl: string | undefined;
+      if (plan.audio) {
+        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(plan.audio), path.basename(plan.audio), 'lulo-studio/audio');
+        uploaded.push({ publicId: r.publicId, type: 'video' });
+        audioUrl = r.publicUrl;
+      }
+
+      let taskId: string;
+      if (plan.omni) {
+        const body: Record<string, unknown> = {
+          model: OMNI_MODEL,
+          prompt: input.prompt,
+          resolution: '720p',
+          aspect_ratio: input.formato === '16:9' ? '16:9' : '9:16',
+          ...(imageUrls.length ? { image_urls: imageUrls } : {}),
+          ...(videoUrl ? { video_urls: [videoUrl] } : {}),
+          ...(input.continuarTarea ? { extend_from_task_id: input.continuarTarea } : {}),
+        };
+        ({ taskId } = await client.createVideoTask(body));
+      } else {
+        ({ taskId } = await client.createSeedanceVideoTask({
+          model: input.modelo as SeedanceModelId,
+          prompt: input.prompt,
+          size: input.formato as SeedanceSize,
+          resolution: input.resolucion as SeedanceResolution,
+          duration: plan.duration,
+          generate_audio: input.generarAudio,
+          ...(imageUrls.length ? { image_urls: imageUrls } : {}),
+          ...(videoUrl ? { video_urls: [videoUrl] } : {}),
+          ...(audioUrl ? { audio_urls: [audioUrl] } : {}),
+        }));
+      }
+
+      // Espera el resultado (hasta 20 min)
+      let st = await client.getVideoTaskStatus(taskId);
+      for (let i = 0; i < 240 && st.status !== 'completed' && st.status !== 'failed'; i++) {
+        await sleep(5000);
+        st = await client.getVideoTaskStatus(taskId).catch(() => st);
+      }
+      const modelName = plan.omni ? 'Gemini Omni Flash' : plan.spec!.name;
+      if (st.status === 'failed' || (st.status === 'completed' && !st.videoUrl)) {
+        // Si Apimart cobró aunque falló, se registra igual
+        if (st.costUSD && st.costUSD > 0) {
+          await recordUsage({
+            tool: EDITOR_TOOL_ID, kind: 'video', provider: 'apimart', model: input.modelo,
+            description: `Editor · video IA fallido (${modelName}) · ${p.titulo}`,
+            units: plan.duration, unit: 'segundos', costUSD: st.costUSD, estimated: false, jobId: taskId,
+          });
+          await chargeApproval(editId, input.aprobacionId, st.costUSD);
+        }
+        throw new BridgeToolError(`${modelName} no pudo generar el video: ${st.errorMessage || 'sin detalle'} (tarea ${taskId}).`, 502);
+      }
+      if (st.status !== 'completed') throw new BridgeToolError(`${modelName} sigue trabajando (tarea ${taskId}); no se cobró nada aún en Lulo, vuelve a intentarlo más tarde.`, 504);
+
+      const saved = await downloadToLibrary(st.videoUrl!, 'video', 'mp4', taskId);
+      const realSec = (await probeMedia(saved.path).catch(() => null))?.duration ?? plan.duration;
+      const hasReal = Boolean(st.costUSD && st.costUSD > 0);
+      const perSec = plan.omni ? OMNI_PER_SEC : plan.spec!.costPerSecondUSD;
+      const cost = Number((hasReal ? st.costUSD! : (plan.omni ? Math.ceil(realSec) : plan.duration) * perSec).toFixed(4));
+      await recordUsage({
+        tool: EDITOR_TOOL_ID, kind: 'video', provider: 'apimart', model: input.modelo,
+        description: `Editor · video IA ${plan.video ? 'sobre video subido' : 'con referencias'} (${modelName}, ${realSec.toFixed(1)}s) · ${p.titulo}`,
+        units: Number(realSec.toFixed(2)), unit: 'segundos', costUSD: cost, estimated: !hasReal, filePath: saved.path, jobId: taskId,
+      });
+      await chargeApproval(editId, input.aprobacionId, cost);
+      const rel = await copyIntoClaude(p, saved.path, `video-ia-${plan.omni ? 'omni' : 'seedance'}-${Date.now()}.mp4`);
+      await updateEdit(editId, (q) => {
+        logActivity(q, `Claude editó/generó video con ${modelName} (${realSec.toFixed(1)} s, ~$${cost.toFixed(3)}).`);
+      });
+      return { video: rel, taskId, modelo: input.modelo, segundos: Number(realSec.toFixed(2)), costoUSD: cost, costoEstimado: !hasReal };
+    } catch (err) {
+      wrapPaidError(err);
+    } finally {
+      void cleanup();
+    }
+  },
+});
+
 // ── 7. UGC Studio (storyboard → render → montaje) ───────────────────────────
 
 interface EditUgcState {
@@ -1007,6 +1251,8 @@ export const EDITOR_STUDIO_BRIDGE_TOOLS: EditorBridgeTool[] = [
   clipIaGenerar,
   clonacionCosto,
   clonacionVideo,
+  videoIaCosto,
+  videoIaEditar,
   ugcStoryboard,
   ugcCambiarEscena,
   ugcCosto,

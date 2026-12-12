@@ -380,6 +380,7 @@ export const CAPABILITIES_RADAR: Array<{ titulo: string; items: string[] }> = [
       'Avatar Studio (avatar_costo → pedir_aprobacion → avatar_video): HeyGen Avatar IV (foto o avatarId + texto con ElevenLabs o audio propio cortado del crudo) → MP4 en claude/.',
       'Clips de video IA · De Guion a Video (clip_ia_costo → pedir_aprobacion → clip_ia_generar): Grok Imagine 1.5, Gemini Omni 1.1 Flash, Veo 3.1 Lite, Hailuo 3 Max, Kling 3.0 y Wan 3.0 (texto→video o imagen→video con imagenInicial + avatarId) → MP4 en claude/.',
       'Clonación y reemplazo (clonacion_costo → pedir_aprobacion → clonacion_video): Seedance 2.0 reemplaza cara, objeto o voz sobre un clip corto (1,8–15 s) → MP4 en claude/.',
+      'Edición con IA sobre el video (video_ia_costo → pedir_aprobacion → video_ia_editar): Gemini Omni Flash preview (cambia cosas dentro de un tramo de 1–10 s, mejor ≤ 3 s, y mantiene el resto; 3–10 s con audio, 720p; puede seguir editando su resultado con continuarTarea) o Seedance 2.0 (4–15 s guiado por el movimiento y la cámara del tramo, con fotos y audio de referencia). Recorta solo con desde/hasta. Úsalo para momentos concretos (un objeto que aparece, un cambio de fondo, una transformación), no para todo el video; el resultado trae audio generado: conserva la voz original mezclándola con FFmpeg y pégalo en el plan como elemento o tramo.',
       'Voice Studio (voz_costo → pedir_aprobacion → voz_generar) y UGC Studio (ugc_storyboard → ugc_costo → pedir_aprobacion → ugc_renderizar → ugc_montar) → archivos en claude/.',
     ],
   },
