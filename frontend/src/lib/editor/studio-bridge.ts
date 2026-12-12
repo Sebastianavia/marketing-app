@@ -906,6 +906,67 @@ const videoIaCosto = tool({
   },
 });
 
+const videoIaFile = (taskId: string) => `video-ia-${taskId.replace(/[^A-Za-z0-9_-]/g, '')}.mp4`;
+
+/** Descarga, registra en Costos y descuenta de la aprobación una tarea terminada (una sola vez por taskId). */
+async function finishVideoIa(
+  editId: string,
+  p: EditProject,
+  aprobacionId: string,
+  modelo: string,
+  taskId: string,
+  st: { videoUrl?: string; costUSD?: number },
+  plannedSec: number,
+  fromVideo: boolean
+) {
+  const rel = `claude/${videoIaFile(taskId)}`;
+  if (fsSync.existsSync(path.join(/*turbopackIgnore: true*/ p.carpeta, rel))) {
+    return { video: rel, taskId, modelo, yaDescargado: true };
+  }
+  const omni = modelo === OMNI_MODEL;
+  const spec = omni ? null : SEEDANCE_MODELS.find((m) => m.id === modelo);
+  const modelName = omni ? 'Gemini Omni Flash' : spec?.name ?? modelo;
+  const saved = await downloadToLibrary(st.videoUrl!, 'video', 'mp4', taskId);
+  const realSec = (await probeMedia(saved.path).catch(() => null))?.duration ?? plannedSec;
+  const hasReal = Boolean(st.costUSD && st.costUSD > 0);
+  const perSec = omni ? OMNI_PER_SEC : spec?.costPerSecondUSD ?? 0;
+  // Sin costo real de Apimart: Omni cobra lo que dura; Seedance, la duración pedida (o la medida si no se sabe)
+  const cost = Number((hasReal ? st.costUSD! : (omni || !plannedSec ? Math.ceil(realSec) : plannedSec) * perSec).toFixed(4));
+  await recordUsage({
+    tool: EDITOR_TOOL_ID, kind: 'video', provider: 'apimart', model: modelo,
+    description: `Editor · video IA ${fromVideo ? 'sobre video subido' : 'con referencias'} (${modelName}, ${realSec.toFixed(1)}s) · ${p.titulo}`,
+    units: Number(realSec.toFixed(2)), unit: 'segundos', costUSD: cost, estimated: !hasReal, filePath: saved.path, jobId: taskId,
+  });
+  await chargeApproval(editId, aprobacionId, cost);
+  await copyIntoClaude(p, saved.path, videoIaFile(taskId));
+  await updateEdit(editId, (q) => {
+    logActivity(q, `Claude editó/generó video con ${modelName} (${realSec.toFixed(1)} s, ~$${cost.toFixed(3)}).`);
+  });
+  return { video: rel, taskId, modelo, segundos: Number(realSec.toFixed(2)), costoUSD: cost, costoEstimado: !hasReal };
+}
+
+const videoIaEstado = tool({
+  name: 'video_ia_estado',
+  description:
+    'Recupera una tarea de video_ia_editar que tardó demasiado (te dio su taskId): mira si ya terminó en Apimart y, si sí, descarga el MP4 a `claude/` y descuenta el costo real de la misma aprobación (una sola vez). $0 por consultar.',
+  schema: z.object({ taskId: z.string().min(3), aprobacionId: z.string().min(3), modelo: z.enum(VIDEO_IA_MODELS) }),
+  run: async (editId, input) => {
+    const p = await getEdit(editId);
+    const client = new ApiMartClient();
+    if (!client.isConfigured) throw new BridgeToolError('Falta APIMART_API_KEY en frontend/.env.local.', 400);
+    const st = await client.getVideoTaskStatus(input.taskId).catch((err) => {
+      throw new BridgeToolError(errorMessage(err, 'No pude consultar la tarea en Apimart.'), 502);
+    });
+    if (st.status === 'failed') return { estado: 'fallido', error: st.errorMessage ?? 'sin detalle', costoUSD: st.costUSD ?? 0 };
+    if (st.status !== 'completed' || !st.videoUrl) return { estado: 'trabajando', progreso: st.progress ?? null };
+    try {
+      return { estado: 'listo', ...(await finishVideoIa(editId, p, input.aprobacionId, input.modelo, input.taskId, st, 0, true)) };
+    } catch (err) {
+      wrapPaidError(err);
+    }
+  },
+});
+
 async function trimForUpload(p: EditProject, src: string, tramo: { desde: number; hasta: number }): Promise<string> {
   const out = path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', `tramo-ia-${Date.now()}.mp4`);
   await fs.mkdir(path.dirname(out), { recursive: true });
@@ -931,9 +992,10 @@ const videoIaEditar = tool({
 
     const uploaded: { publicId: string; type: 'image' | 'video' }[] = [];
     const tmpFiles: string[] = [];
+    let keepInputs = false;
     const cleanup = () =>
       Promise.allSettled([
-        ...uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)),
+        ...(keepInputs ? [] : uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type))),
         ...tmpFiles.map((f) => fs.rm(f, { force: true })),
       ]);
     const upImg = async (file: string) => {
@@ -1019,24 +1081,13 @@ const videoIaEditar = tool({
         }
         throw new BridgeToolError(`${modelName} no pudo generar el video: ${st.errorMessage || 'sin detalle'} (tarea ${taskId}).`, 502);
       }
-      if (st.status !== 'completed') throw new BridgeToolError(`${modelName} sigue trabajando (tarea ${taskId}); no se cobró nada aún en Lulo, vuelve a intentarlo más tarde.`, 504);
+      if (st.status !== 'completed') {
+        keepInputs = true; // Apimart puede seguir leyendo el video subido
+        await updateEdit(editId, (q) => logActivity(q, `Video IA (${modelName}) sigue en Apimart: tarea ${taskId}.`));
+        throw new BridgeToolError(`${modelName} sigue trabajando (tarea ${taskId}). Recupéralo más tarde con video_ia_estado {taskId: "${taskId}", aprobacionId, modelo}: así se descarga y se cobra una sola vez.`, 504);
+      }
 
-      const saved = await downloadToLibrary(st.videoUrl!, 'video', 'mp4', taskId);
-      const realSec = (await probeMedia(saved.path).catch(() => null))?.duration ?? plan.duration;
-      const hasReal = Boolean(st.costUSD && st.costUSD > 0);
-      const perSec = plan.omni ? OMNI_PER_SEC : plan.spec!.costPerSecondUSD;
-      const cost = Number((hasReal ? st.costUSD! : (plan.omni ? Math.ceil(realSec) : plan.duration) * perSec).toFixed(4));
-      await recordUsage({
-        tool: EDITOR_TOOL_ID, kind: 'video', provider: 'apimart', model: input.modelo,
-        description: `Editor · video IA ${plan.video ? 'sobre video subido' : 'con referencias'} (${modelName}, ${realSec.toFixed(1)}s) · ${p.titulo}`,
-        units: Number(realSec.toFixed(2)), unit: 'segundos', costUSD: cost, estimated: !hasReal, filePath: saved.path, jobId: taskId,
-      });
-      await chargeApproval(editId, input.aprobacionId, cost);
-      const rel = await copyIntoClaude(p, saved.path, `video-ia-${plan.omni ? 'omni' : 'seedance'}-${Date.now()}.mp4`);
-      await updateEdit(editId, (q) => {
-        logActivity(q, `Claude editó/generó video con ${modelName} (${realSec.toFixed(1)} s, ~$${cost.toFixed(3)}).`);
-      });
-      return { video: rel, taskId, modelo: input.modelo, segundos: Number(realSec.toFixed(2)), costoUSD: cost, costoEstimado: !hasReal };
+      return await finishVideoIa(editId, p, input.aprobacionId, input.modelo, taskId, st, plan.duration, Boolean(plan.video));
     } catch (err) {
       wrapPaidError(err);
     } finally {
@@ -1253,6 +1304,7 @@ export const EDITOR_STUDIO_BRIDGE_TOOLS: EditorBridgeTool[] = [
   clonacionVideo,
   videoIaCosto,
   videoIaEditar,
+  videoIaEstado,
   ugcStoryboard,
   ugcCambiarEscena,
   ugcCosto,
