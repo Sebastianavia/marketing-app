@@ -16,11 +16,6 @@
       "WebFetch(domain:localhost)",
       "WebFetch(domain:127.0.0.1)",
 
-      "mcp__claude-in-chrome",
-      "mcp__Claude_Browser",
-      "mcp__remote-devices",
-      "mcp__computer-use",
-
       "Edit(//D:/LuloStudio_Projects/Producciones/**)",
       "Edit(//d/LuloStudio_Projects/Producciones/**)",
       "Edit(~/AppData/Roaming/LuloStudio/**)",
