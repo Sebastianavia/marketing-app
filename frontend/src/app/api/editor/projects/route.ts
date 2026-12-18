@@ -30,6 +30,7 @@ export async function GET() {
  *    y los datos van AL PRINCIPIO del cuerpo (cabecera X-Edit-Meta-En-Cuerpo: 8 dígitos con el largo
  *    en bytes + JSON; ver splitMetaPrefix). Se admite aún la cabecera X-Edit-Meta antigua.
  *  - Video de Proyectos: JSON con { ...datos, rutaLocal }.
+ *  - Varios videos: JSON con { ...datos, partes: [{ nombre, subida | rutaLocal }] } (subidas de /api/editor/uploads).
  */
 export async function POST(req: NextRequest) {
   try {
@@ -53,8 +54,8 @@ export async function POST(req: NextRequest) {
     const parsed = NewEditMetaSchema.safeParse(raw);
     if (!parsed.success) throw new EditError(metaProblem(parsed.error.issues));
     const meta = parsed.data;
-    if (isJson && !meta.rutaLocal) throw new EditError('Falta el video.');
-    if (!isJson && meta.rutaLocal) throw new EditError('Datos de la edición no válidos.');
+    if (isJson && !meta.rutaLocal && !meta.partes?.length) throw new EditError('Falta el video.');
+    if (!isJson && (meta.rutaLocal || meta.partes?.length)) throw new EditError('Datos de la edición no válidos.');
     // La carpeta de material y las carpetas con etiqueta se validan antes de crear (si no valen, no queda una edición a medias) y
     // se guardan enseguida: el primer pase de Claude empieza después de transcribir
     const material = meta.carpetaMaterial ? await validateMaterialFolder(meta.carpetaMaterial) : null;
@@ -76,6 +77,7 @@ const FIELD_NAMES: Record<string, string> = {
   carpetaMaterial: 'la ruta de la carpeta de material es demasiado larga',
   carpetasEtiquetadas: 'revisa las carpetas adicionales y sus etiquetas',
   marcaId: 'la marca no es válida',
+  partes: 'revisa la lista de videos (de 2 a 20)',
 };
 
 /** Mensaje claro de qué dato falló (antes decía siempre «elige un perfil»). */

@@ -11,12 +11,14 @@ import type { EditPhrase, EditWord } from './types';
 const SENTENCE_END = /[.?!…]["»”)]?$/;
 
 /** Agrupa palabras en frases: corta en pausas largas, final de oración o frases muy largas. */
-export function buildPhrases(words: EditWord[]): EditPhrase[] {
+export function buildPhrases(words: EditWord[], cortesFijos: number[] = []): EditPhrase[] {
   const clean = words
     .filter((w) => w.t.trim() && Number.isFinite(w.s) && Number.isFinite(w.e))
     .map((w) => ({ t: w.t.trim(), s: Math.max(0, w.s), e: Math.max(w.s, w.e), ...(w.h ? { h: w.h } : {}) }))
     .sort((a, b) => a.s - b.s);
 
+  // A qué video pertenece una palabra (por su inicio; 50 ms de tolerancia en la unión)
+  const partIndex = (t: number) => cortesFijos.filter((c) => t >= c - 0.05).length;
   const phrases: EditPhrase[] = [];
   let current: EditWord[] = [];
   const flush = () => {
@@ -39,7 +41,9 @@ export function buildPhrases(words: EditWord[]): EditPhrase[] {
       const endsSentence = SENTENCE_END.test(last.t) && current.length >= 3;
       // Cambio de hablante = frase nueva (así la voz de fondo se puede cortar sola)
       const otherSpeaker = !!w.h && !!last.h && w.h !== last.h;
-      if (gap >= 0.7 || endsSentence || current.length >= 14 || span > 8 || otherSpeaker) flush();
+      // Varios videos unidos: una frase nunca cruza de un video al siguiente
+      const otherPart = partIndex(last.s) !== partIndex(w.s);
+      if (gap >= 0.7 || endsSentence || current.length >= 14 || span > 8 || otherSpeaker || otherPart) flush();
     }
     current.push(w);
   }

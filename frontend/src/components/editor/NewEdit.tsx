@@ -1,18 +1,34 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Clapperboard, FileVideo, FolderOpen, Loader2, Send, UploadCloud, X } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowUp, Clapperboard, FileVideo, FolderOpen, Loader2, Plus, Send, UploadCloud, X } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { EditProject } from '@/lib/editor/types';
-import { editorApi, uploadEdit, type SystemStatus } from './editor-api';
+import { editorApi, uploadEdit, uploadPart, type SystemStatus } from './editor-api';
 import { MaterialFolderField } from '@/components/material/MaterialFolderBar';
 import { materialApi, type TaggedFolderInput } from '@/components/material/material-api';
 import { LookDots, LookPreview } from './LookPreview';
 
 /**
- * 1. Tu pedido (texto + video)  2. Elige tu estilo  → "Editar video".
- * El video se sube a la carpeta de la edición y el análisis arranca solo.
+ * 1. Tu pedido (texto + uno o varios videos)  2. Elige tu estilo  → "Editar video".
+ * El video se sube a la carpeta de la edición y el análisis arranca solo. Con varios videos, cada
+ * uno se sube por separado y el servidor los une en el orden de la lista (lib/editor/parts.ts).
  */
+
+const MAX_VIDEOS = 20;
+
+type LocalVideo = SystemStatus['videos'][number];
+interface VideoItem {
+  key: string;
+  file?: File;
+  local?: LocalVideo;
+  seconds: number;
+}
+
+const itemName = (x: VideoItem) => x.file?.name ?? x.local?.titulo ?? 'video';
+const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
+/** Orden natural por nombre («clip 2» antes que «clip 10»). */
+const byName = (a: File, b: File) => a.name.localeCompare(b.name, 'es', { numeric: true, sensitivity: 'base' });
 
 const VIDEO_ACCEPT = 'video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,.mp4,.mov,.m4v,.webm,.mkv,.avi';
 // Pedido por defecto (texto del dueño, 2026-11-11): Claude dirige la edición viral completa
@@ -46,9 +62,7 @@ function duration(file: File): Promise<number> {
 export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) {
   const [pedido, setPedido] = useState(DEFAULT_PEDIDO);
   const [titulo, setTitulo] = useState('');
-  const [file, setFile] = useState<File | null>(null);
-  const [fileSeconds, setFileSeconds] = useState(0);
-  const [localVideo, setLocalVideo] = useState<SystemStatus['videos'][number] | null>(null);
+  const [items, setItems] = useState<VideoItem[]>([]);
   const [picking, setPicking] = useState(false);
   const [perfilId, setPerfilId] = useState<string>(perfiles[0]?.id ?? '');
   const [revisarAntes, setRevisarAntes] = useState(true);
@@ -82,16 +96,38 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
     return list;
   }, [system]);
 
-  const pickFile = async (f: File | null) => {
+  const addFiles = async (list: File[]) => {
     setError(null);
-    setLocalVideo(null);
-    setFile(f);
-    setFileSeconds(f ? await duration(f) : 0);
-    if (f && !titulo) setTitulo(f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 60));
+    const files = list.filter((f) => f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(f.name)).sort(byName);
+    if (!files.length) return;
+    const room = MAX_VIDEOS - items.length;
+    if (files.length > room) setError(`Máximo ${MAX_VIDEOS} videos por edición: se añadieron los primeros ${Math.max(0, room)}.`);
+    const added = await Promise.all(
+      files.slice(0, Math.max(0, room)).map(async (file) => ({ key: `${file.name}-${file.size}-${Math.random().toString(36).slice(2, 8)}`, file, seconds: await duration(file) }))
+    );
+    setItems((cur) => [...cur, ...added].slice(0, MAX_VIDEOS));
+    if (!titulo && added[0]) setTitulo(added[0].file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 60));
   };
+  const addLocal = (v: LocalVideo) => {
+    setError(null);
+    if (items.length >= MAX_VIDEOS) return setError(`Máximo ${MAX_VIDEOS} videos por edición.`);
+    setItems((cur) => [...cur, { key: `local-${v.ruta}-${Math.random().toString(36).slice(2, 8)}`, local: v, seconds: 0 }]);
+    setPicking(false);
+    if (!titulo) setTitulo(v.titulo.slice(0, 60));
+  };
+  const removeItem = (key: string) => setItems((cur) => cur.filter((x) => x.key !== key));
+  const moveItem = (i: number, dir: -1 | 1) =>
+    setItems((cur) => {
+      const j = i + dir;
+      if (j < 0 || j >= cur.length) return cur;
+      const next = cur.slice();
+      [next[i], next[j]] = [next[j], next[i]];
+      return next;
+    });
 
-  const cost = fileSeconds && system ? (fileSeconds / 60) * system.costoMinuto : null;
-  const hasVideo = !!file || !!localVideo;
+  const totalSeconds = items.reduce((s, x) => s + x.seconds, 0);
+  const cost = totalSeconds && system ? (totalSeconds / 60) * system.costoMinuto : null;
+  const hasVideo = items.length > 0;
   const canSend = hasVideo && !!perfil && !busy && blockers.length === 0;
 
   const send = async () => {
@@ -117,11 +153,36 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
         const b = await materialApi.browse(ex.carpeta);
         if (!b.usable) throw new Error(`Carpeta «${ex.etiqueta}»: ${b.problema ?? 'no se puede usar'}`);
       }
-      const edit = localVideo
-        ? await editorApi.fromProjects({ ...meta, rutaLocal: localVideo.ruta })
-        : await uploadEdit(file!, meta, (pct) => setProgress(pct));
-      setFile(null);
-      setLocalVideo(null);
+      let edit: EditProject;
+      if (items.length === 1) {
+        const only = items[0];
+        edit = only.local ? await editorApi.fromProjects({ ...meta, rutaLocal: only.local.ruta }) : await uploadEdit(only.file!, meta, (pct) => setProgress(pct));
+      } else {
+        // Varios: se sube cada archivo (los de Proyectos no se suben) y luego se crea la edición con la lista en orden
+        const totalBytes = items.reduce((s, x) => s + (x.file?.size ?? 0), 0) || 1;
+        let done = 0;
+        const subidas: string[] = [];
+        try {
+          const partes: Array<{ nombre: string; subida?: string; rutaLocal?: string }> = [];
+          for (const x of items) {
+            if (x.local) {
+              partes.push({ nombre: x.local.titulo, rutaLocal: x.local.ruta });
+              continue;
+            }
+            const up = await uploadPart(x.file!, (loaded) => setProgress(Math.min(99, Math.round(((done + loaded) / totalBytes) * 100))));
+            done += x.file!.size;
+            subidas.push(up.id);
+            partes.push({ nombre: x.file!.name, subida: up.id });
+          }
+          setProgress(100);
+          edit = await editorApi.fromParts({ ...meta, partes });
+        } catch (err) {
+          // Lo ya subido no se queda ocupando espacio
+          await Promise.all(subidas.map((id) => editorApi.removeUpload(id)));
+          throw err;
+        }
+      }
+      setItems([]);
       setTitulo('');
       setMaterial(null);
       setCarpetasEtiquetadas([]);
@@ -186,7 +247,10 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
             </label>
           )}
 
-          {!hasVideo ? (
+          {hasVideo && (
+            <VideoList items={items} busy={busy} onMove={moveItem} onRemove={removeItem} totalSeconds={totalSeconds} />
+          )}
+          {items.length < MAX_VIDEOS && (
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -196,58 +260,49 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
               onDrop={(e) => {
                 e.preventDefault();
                 setDragging(false);
-                const f = e.dataTransfer.files?.[0];
-                if (f) void pickFile(f);
+                void addFiles(Array.from(e.dataTransfer.files ?? []));
               }}
-              className={`flex flex-col items-center gap-2 rounded-xl border border-dashed p-6 text-center transition-colors ${
+              className={`flex flex-col items-center gap-2 rounded-xl border border-dashed text-center transition-colors ${hasVideo ? 'p-3' : 'p-6'} ${
                 dragging ? 'border-accent bg-surface-2' : 'border-line-strong'
               }`}
             >
-              <UploadCloud className="h-6 w-6 text-fg-subtle" />
-              <p className="text-[13px] text-fg">Arrastra tu video en bruto aquí</p>
-              <p className="text-[11px] text-fg-subtle">Hablando a cámara, con errores y todo · MP4, MOV, WEBM · hasta 30 min</p>
+              {!hasVideo && (
+                <>
+                  <UploadCloud className="h-6 w-6 text-fg-subtle" />
+                  <p className="text-[13px] text-fg">Arrastra tu video en bruto aquí (o varios)</p>
+                  <p className="text-[11px] text-fg-subtle">
+                    Hablando a cámara, con errores y todo · MP4, MOV, WEBM · hasta 30 min en total. Con varios videos se unen en el orden de la lista y Claude los edita como uno solo.
+                  </p>
+                </>
+              )}
               <div className="mt-1 flex flex-wrap justify-center gap-2">
-                <button type="button" onClick={() => input.current?.click()} className="btn-secondary h-8 px-3 text-[12px]">
-                  <FileVideo className="h-3.5 w-3.5" /> Elegir archivo
+                <button type="button" onClick={() => input.current?.click()} disabled={busy} className="btn-secondary h-8 px-3 text-[12px]">
+                  {hasVideo ? <Plus className="h-3.5 w-3.5" /> : <FileVideo className="h-3.5 w-3.5" />} {hasVideo ? 'Añadir más videos' : 'Elegir archivos'}
                 </button>
-                <button type="button" onClick={() => setPicking((v) => !v)} className="btn-secondary h-8 px-3 text-[12px]" disabled={!system?.videos.length}>
+                <button type="button" onClick={() => setPicking((v) => !v)} className="btn-secondary h-8 px-3 text-[12px]" disabled={busy || !system?.videos.length}>
                   <FolderOpen className="h-3.5 w-3.5" /> De mis proyectos {system ? `(${system.videos.length})` : ''}
                 </button>
               </div>
-              <input ref={input} type="file" accept={VIDEO_ACCEPT} className="hidden" onChange={(e) => void pickFile(e.target.files?.[0] ?? null)} />
-            </div>
-          ) : (
-            <div className="flex items-center gap-3 rounded-xl border border-line bg-surface-2/50 p-3">
-              <div className="flex h-12 w-9 shrink-0 items-center justify-center rounded-md bg-[#111] text-white/70">
-                <Clapperboard className="h-4 w-4" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px] font-medium text-fg">{file?.name ?? localVideo?.titulo}</p>
-                <p className="text-[11px] text-fg-subtle">
-                  {file
-                    ? `${fileSeconds ? `${Math.floor(fileSeconds / 60)}:${String(Math.round(fileSeconds % 60)).padStart(2, '0')} · ` : ''}${(file.size / 1024 / 1024).toFixed(1)} MB`
-                    : `De Proyectos · ${localVideo?.categoria}`}
-                </p>
-              </div>
-              <button type="button" onClick={() => void pickFile(null)} disabled={busy} className="rounded-md p-1.5 text-fg-subtle hover:bg-surface-2 hover:text-fg" aria-label="Quitar video">
-                <X className="h-4 w-4" />
-              </button>
+              <input
+                ref={input}
+                type="file"
+                multiple
+                accept={VIDEO_ACCEPT}
+                className="hidden"
+                onChange={(e) => {
+                  void addFiles(Array.from(e.target.files ?? []));
+                  e.target.value = '';
+                }}
+              />
             </div>
           )}
-
-          {picking && !hasVideo && system && (
+          {picking && items.length < MAX_VIDEOS && system && (
             <div className="max-h-56 space-y-1 overflow-y-auto rounded-xl border border-line p-1.5 desktop-scroll">
               {system.videos.map((v) => (
                 <button
                   key={v.ruta}
                   type="button"
-                  onClick={() => {
-                    setLocalVideo(v);
-                    setFile(null);
-                    setFileSeconds(0);
-                    setPicking(false);
-                    if (!titulo) setTitulo(v.titulo.slice(0, 60));
-                  }}
+                  onClick={() => addLocal(v)}
                   className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-surface-2 cursor-pointer"
                 >
                   <span className="truncate text-fg">{v.titulo}</span>
@@ -343,6 +398,60 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Lista de videos de la edición, en el orden en que se unirán. */
+function VideoList({
+  items,
+  busy,
+  totalSeconds,
+  onMove,
+  onRemove,
+}: {
+  items: VideoItem[];
+  busy: boolean;
+  totalSeconds: number;
+  onMove: (i: number, dir: -1 | 1) => void;
+  onRemove: (key: string) => void;
+}) {
+  const many = items.length > 1;
+  return (
+    <div className="space-y-1.5">
+      {many && (
+        <p className="text-[11px] text-fg-subtle">
+          {items.length} videos{totalSeconds ? ` · ${clock(totalSeconds)} en total` : ''} · se unen en este orden (usa las flechas para cambiarlo)
+        </p>
+      )}
+      <ol className="space-y-1.5">
+        {items.map((x, i) => (
+          <li key={x.key} className="flex items-center gap-3 rounded-xl border border-line bg-surface-2/50 p-2.5">
+            <div className="flex h-10 w-8 shrink-0 items-center justify-center rounded-md bg-[#111] text-white/70">
+              {many ? <span className="font-mono text-[12px]">{i + 1}</span> : <Clapperboard className="h-4 w-4" />}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[13px] font-medium text-fg">{itemName(x)}</p>
+              <p className="text-[11px] text-fg-subtle">
+                {x.file ? `${x.seconds ? `${clock(x.seconds)} · ` : ''}${(x.file.size / 1024 / 1024).toFixed(1)} MB` : `De Proyectos · ${x.local?.categoria}`}
+              </p>
+            </div>
+            {many && (
+              <>
+                <button type="button" onClick={() => onMove(i, -1)} disabled={busy || i === 0} className="rounded-md p-1.5 text-fg-subtle hover:bg-surface-2 hover:text-fg disabled:opacity-30" aria-label="Subir en el orden">
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </button>
+                <button type="button" onClick={() => onMove(i, 1)} disabled={busy || i === items.length - 1} className="rounded-md p-1.5 text-fg-subtle hover:bg-surface-2 hover:text-fg disabled:opacity-30" aria-label="Bajar en el orden">
+                  <ArrowDown className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+            <button type="button" onClick={() => onRemove(x.key)} disabled={busy} className="rounded-md p-1.5 text-fg-subtle hover:bg-surface-2 hover:text-fg" aria-label={`Quitar ${itemName(x)}`}>
+              <X className="h-4 w-4" />
+            </button>
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }

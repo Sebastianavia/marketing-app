@@ -77,6 +77,9 @@ function snapshot(p: EditProject) {
     carpeta: p.carpeta,
     pedidoOriginal: p.pedido,
     original: p.original,
+    ...(p.partes?.length
+      ? { partes: p.partes.map((x, i) => ({ n: i + 1, nombre: x.nombre, archivo: `partes/${x.archivo}`, desde: x.inicio, hasta: x.fin, tieneAudio: x.tieneAudio, tamano: `${x.ancho}x${x.alto}` })), nota_partes: 'El original son estos videos unidos en orden; desde/hasta = segundos del original.' }
+      : {}),
     perfil: p.perfil,
     gancho: p.gancho,
     resaltar: p.resaltar,
@@ -199,7 +202,7 @@ function insideFolder(p: EditProject, rel: string): string {
 const verEdicion = tool({
   name: 'ver_edicion',
   description:
-    'Estado completo de la edición: perfil de estilo (subtítulos, gancho, ritmo, sonido, gráficos, formato), frases con tiempos del video ORIGINAL y si se cortan, gráficos, borrador actual y carpeta de trabajo. Úsala siempre antes de cambiar algo.',
+    'Estado completo de la edición: perfil de estilo (subtítulos, gancho, ritmo, sonido, gráficos, formato), frases con tiempos del video ORIGINAL y si se cortan, partes (si el original son varios videos unidos), gráficos, borrador actual y carpeta de trabajo. Úsala siempre antes de cambiar algo.',
   schema: z.object({}),
   run: async (editId) => {
     const p = await getEdit(editId);

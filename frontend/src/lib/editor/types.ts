@@ -35,6 +35,20 @@ export interface EditWord {
   cortar?: boolean;
 }
 
+/** Un video de una edición con varios (lib/editor/parts.ts). Tiempos dentro del original unido. */
+export interface EditPart {
+  /** Nombre que dio la persona (archivo subido o título del proyecto). */
+  nombre: string;
+  /** Archivo en `<edición>/partes/`. */
+  archivo: string;
+  duracion: number;
+  ancho: number;
+  alto: number;
+  tieneAudio: boolean;
+  inicio: number;
+  fin: number;
+}
+
 export interface EditPhrase {
   id: string;
   s: number;
@@ -94,6 +108,12 @@ export interface EditProject {
   /** Copia del perfil con la que se edita (se refresca al cambiar de perfil). */
   perfil: EditProfile;
   original: { archivo: string; duracion: number; ancho: number; alto: number; tieneAudio: boolean };
+  /**
+   * Varios videos unidos en orden en el original. Mientras no estén unidas, el original aún no
+   * existe (`partesUnidas`): el runner lo crea antes de transcribir.
+   */
+  partes?: EditPart[];
+  partesUnidas?: boolean;
   estado: EditStatus;
   /** Tarea pendiente o en curso (para retomar si la app se cierra). */
   tarea?: EditTask;

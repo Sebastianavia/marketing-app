@@ -77,6 +77,11 @@ export const editorApi = {
   remove: (id: string) => api<{ ok: boolean }>(`/api/editor/projects/${id}`, { method: 'DELETE' }),
   openFolder: (id: string) => api<{ ok: boolean }>(`/api/editor/projects/${id}/folder`, { method: 'POST' }),
 
+  /** Edición con varios videos (subidas previas o videos de Proyectos), en este orden. */
+  fromParts: (meta: NewEditPayload & { partes: Array<{ nombre: string; subida?: string; rutaLocal?: string }> }) =>
+    api<{ edicion: EditProject }>('/api/editor/projects', { method: 'POST', ...json(meta) }).then((d) => d.edicion),
+  removeUpload: (id: string) => api<{ ok: boolean }>(`/api/editor/uploads?id=${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined),
+
   fromProjects: (meta: NewEditPayload & { rutaLocal: string }) =>
     api<{ edicion: EditProject }>('/api/editor/projects', { method: 'POST', ...json(meta) }).then((d) => d.edicion),
 };
@@ -119,6 +124,29 @@ export function uploadEdit(file: File, meta: NewEditPayload, onProgress: (pct: n
     };
     xhr.onerror = () => reject(new ApiError('Se cortó la conexión con la app mientras subía el video.', 0));
     xhr.send(new Blob([String(json.length).padStart(8, '0'), json, file]));
+  });
+}
+
+/** Sube UNO de los videos de una edición con varios; devuelve el id de la subida. */
+export function uploadPart(file: File, onProgress: (loaded: number) => void): Promise<{ id: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/editor/uploads');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Archivo', encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    xhr.onload = () => {
+      let d: { subida?: { id: string }; error?: string; code?: string } = {};
+      try {
+        d = JSON.parse(xhr.responseText);
+      } catch {
+        // respuesta vacía
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && d.subida) resolve(d.subida);
+      else reject(new ApiError(d.error || `No se pudo subir «${file.name}».`, xhr.status, d.code));
+    };
+    xhr.onerror = () => reject(new ApiError('Se cortó la conexión con la app mientras subía los videos.', 0));
+    xhr.send(file);
   });
 }
 

@@ -24,7 +24,8 @@ import {
   saveNewEdit,
   updateEdit,
 } from './edit-store';
-import { ACTIVE_STATUSES, type EditProject } from './types';
+import { ACTIVE_STATUSES, type EditPart, type EditProject } from './types';
+import { MAX_PARTS, canvasFor, placeParts, uploadedPartPath } from './parts';
 
 /** Acciones de la pantalla de Edición (crear, revisar, renderizar, aprobar…). */
 
@@ -43,6 +44,8 @@ export interface NewEditMeta {
   rutaLocal?: string;
   /** Carpetas adicionales con etiqueta para uso condicional de Claude. */
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
+  /** Varios videos que se unen en este orden (subidas previas o videos de Proyectos). */
+  partes?: Array<{ nombre: string; subida?: string; rutaLocal?: string }>;
 }
 
 export const NewEditMetaSchema = z.object({
@@ -66,11 +69,21 @@ export const NewEditMetaSchema = z.object({
     .optional(),
   /** Marca del video (su estándar de edición manda). */
   marcaId: z.string().max(20).optional(),
+  /** Varios videos en orden: cada uno es una subida previa (`/api/editor/uploads`) o un video de Proyectos. */
+  partes: z
+    .array(
+      z
+        .object({ nombre: z.string().trim().min(1).max(200), subida: z.string().max(40).optional(), rutaLocal: z.string().max(1024).optional() })
+        .refine((x) => !!x.subida !== !!x.rutaLocal, 'cada parte es una subida o un video de Proyectos')
+    )
+    .min(2)
+    .max(MAX_PARTS)
+    .optional(),
 });
 
 function titleFrom(meta: NewEditMeta): string {
   if (meta.titulo.trim()) return meta.titulo.trim();
-  const src = meta.archivo || meta.rutaLocal || 'Mi video';
+  const src = meta.archivo || meta.rutaLocal || meta.partes?.[0]?.nombre || 'Mi video';
   return path.parse(path.basename(src)).name.replace(/[_-]+/g, ' ').trim().slice(0, 60) || 'Mi video';
 }
 
@@ -103,6 +116,7 @@ export async function createEdit(
 ): Promise<EditProject> {
   const perfil = await getProfile(meta.perfilId);
   const titulo = titleFrom(meta);
+  if (meta.partes?.length) return createMultiEdit(meta, perfil, titulo, opts);
   const source = meta.rutaLocal ? path.normalize(meta.rutaLocal) : null;
   const ext = extOf(source ?? meta.archivo ?? '');
 
@@ -160,6 +174,103 @@ export async function createEdit(
     return p;
   } catch (err) {
     // Si el video no sirve, no se deja la carpeta a medias
+    await fs.rm(carpeta, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+/**
+ * Edición con varios videos: se validan todos, se mueven (subidas) o enlazan (Proyectos) a
+ * `<edición>/partes/` y la edición queda en cola; el runner los une antes de transcribir.
+ */
+async function createMultiEdit(
+  meta: NewEditMeta,
+  perfil: Awaited<ReturnType<typeof getProfile>>,
+  titulo: string,
+  opts: { fueraDeProyectos?: boolean; loteId?: string }
+): Promise<EditProject> {
+  const list = meta.partes!;
+  // Primero se comprueba que todo exista, antes de crear la carpeta
+  const sources: Array<{ nombre: string; file: string; subida: boolean }> = [];
+  for (const [i, x] of list.entries()) {
+    if (x.subida) {
+      const file = await uploadedPartPath(x.subida);
+      if (!file) throw new EditError(`El video ${i + 1} («${x.nombre}») ya no está: vuelve a añadirlo.`, 404);
+      sources.push({ nombre: x.nombre, file, subida: true });
+    } else {
+      const file = path.normalize(x.rutaLocal!);
+      extOf(file);
+      if (!fsSync.existsSync(file) || !fsSync.statSync(file).isFile()) throw new EditError(`El video ${i + 1} («${x.nombre}») ya no está en el disco.`, 404);
+      if (!opts.fueraDeProyectos && !(await insideProjects(file))) throw new EditError('Solo se pueden usar videos de tu carpeta de proyectos.', 403);
+      sources.push({ nombre: x.nombre, file, subida: false });
+    }
+  }
+
+  const carpeta = await createWorkFolder(titulo);
+  const partsDir = path.join(/*turbopackIgnore: true*/ carpeta, 'partes');
+  const moved: Array<{ from: string; to: string }> = [];
+  try {
+    await fs.mkdir(partsDir, { recursive: true });
+    const partes: Array<Omit<EditPart, 'inicio' | 'fin'>> = [];
+    for (const [i, src] of sources.entries()) {
+      const base = path.parse(src.nombre).name.replace(/[^\p{L}\p{N} _-]+/gu, '').trim().slice(0, 40) || 'video';
+      const archivo = `${String(i + 1).padStart(2, '0')}-${base}${path.extname(src.file).toLowerCase()}`;
+      const dest = path.join(/*turbopackIgnore: true*/ partsDir, archivo);
+      if (src.subida) {
+        await fs.rename(src.file, dest);
+        moved.push({ from: src.file, to: dest });
+      } else {
+        try {
+          await fs.link(src.file, dest);
+        } catch {
+          await fs.copyFile(src.file, dest);
+        }
+      }
+      const info = await probeVideo(dest);
+      if (!info.tieneVideo) throw new EditError(`«${src.nombre}» no parece un video válido (no tiene imagen).`);
+      if (info.duracion < 0.5) throw new EditError(`«${src.nombre}» es demasiado corto o está dañado.`);
+      partes.push({ nombre: src.nombre, archivo, duracion: info.duracion, ancho: info.ancho, alto: info.alto, tieneAudio: info.tieneAudio });
+    }
+    const total = partes.reduce((s, x) => s + x.duracion, 0);
+    if (total > MAX_SECONDS) throw new EditError(`Entre todos los videos suman ${Math.round(total / 60)} min: el máximo es 30 min.`);
+    if (!partes.some((x) => x.tieneAudio)) throw new EditError('Ninguno de los videos tiene audio: la edición se basa en lo que dices.');
+    const canvas = canvasFor(partes);
+
+    const now = new Date().toISOString();
+    const p: EditProject = {
+      id: newEditId(),
+      titulo,
+      carpeta,
+      creado: now,
+      actualizado: now,
+      pedido: meta.pedido,
+      perfilId: perfil.id,
+      perfil,
+      original: { archivo: 'original.mp4', duracion: total, ancho: canvas.ancho, alto: canvas.alto, tieneAudio: true },
+      partes: placeParts(partes),
+      partesUnidas: false,
+      estado: 'en_cola',
+      tarea: 'analizar',
+      revisarAntes: meta.revisarAntes,
+      ...(meta.marcaId ? { marcaId: meta.marcaId } : {}),
+      ...(opts.loteId ? { loteId: opts.loteId } : {}),
+      frases: [],
+      gancho: '',
+      resaltar: [],
+      actividad: [
+        {
+          t: now,
+          msg: `${partes.length} videos recibidos (${Math.round(total)} s en total). Se unirán en este orden: ${partes.map((x) => `«${x.nombre}»`).join(', ')}. En cola.`,
+        },
+      ],
+      costoUSD: 0,
+    };
+    await saveNewEdit(p);
+    kickEditRunner();
+    return p;
+  } catch (err) {
+    // Las subidas vuelven a su sitio (se pueden reintentar) y no queda la carpeta a medias
+    for (const m of moved) await fs.rename(m.to, m.from).catch(() => undefined);
     await fs.rm(carpeta, { recursive: true, force: true }).catch(() => undefined);
     throw err;
   }

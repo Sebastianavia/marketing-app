@@ -15,6 +15,8 @@ import { planGraphics } from './graphics';
 import { editFile, getEdit, logActivity, updateEdit } from './edit-store';
 import type { EditPhrase, EditProject, EditWord } from './types';
 import { ensureEnvelope } from './cuts';
+import { joinParts, partBoundaries, partsSummary } from './parts';
+import { heavy } from './heavy-queue';
 
 /**
  * Análisis de una edición:
@@ -67,6 +69,9 @@ function userPrompt(p: EditProject, phrases: EditPhrase[]): string {
       ? ''
       : 'IMPORTANTE: esta persona NO quiere que cortes errores ni repeticiones. Corta solo si el pedido lo pide explícitamente.',
     `Duración del video en bruto: ${formatClock(total)} (${total.toFixed(1)} s).`,
+    p.partes?.length
+      ? `ESTE VIDEO SON ${p.partes.length} VIDEOS UNIDOS EN ESTE ORDEN (tiempos dentro del video en bruto):\n${partsSummary(p)}\nSuelen ser tomas distintas del mismo mensaje: si una idea se repite en dos videos, quédate con la toma mejor dicha (normalmente la última) y corta la otra; el resultado debe sonar como un solo discurso continuo.`
+      : '',
     `TRANSCRIPCIÓN (${phrases.length} frases):\n${lines.join('\n')}`,
   ];
   return parts.filter(Boolean).join('\n\n');
@@ -121,6 +126,34 @@ export async function runAnalysis(id: string): Promise<void> {
   try {
     let p = await getEdit(id);
 
+    // 0. Varios videos: se unen en orden en el original (una vez; si la app se cerró a mitad, se rehace)
+    if (p.partes?.length && !p.partesUnidas) {
+      ({ edit: p } = await updateEdit(id, (x) => {
+        x.estado = 'analizando';
+        x.progreso = 0;
+        x.progresoTexto = `Uniendo ${x.partes!.length} videos…`;
+        logActivity(x, `Uniendo ${x.partes!.length} videos en orden…`);
+      }));
+      let last = 0;
+      const joined = await heavy(`Unir videos · ${p.titulo}`, () =>
+        joinParts(p, (pct) => {
+          if (pct - last < 5) return;
+          last = pct;
+          void updateEdit(id, (x) => {
+            x.progreso = pct;
+          }).catch(() => undefined);
+        })
+      );
+      ({ edit: p } = await updateEdit(id, (x) => {
+        x.partes = joined.partes;
+        x.partesUnidas = true;
+        x.original = { ...x.original, archivo: 'original.mp4', duracion: joined.duracion };
+        x.progreso = undefined;
+        x.progresoTexto = undefined;
+        logActivity(x, `Videos unidos: ${joined.duracion.toFixed(1)} s en total.`);
+      }));
+    }
+
     // 1. Transcripción (solo una vez por video; volver a analizar no vuelve a pagar)
     if (!p.transcripcion) {
       if (!p.original.tieneAudio) throw new Error('El video no tiene audio: no hay nada que transcribir.');
@@ -161,7 +194,7 @@ export async function runAnalysis(id: string): Promise<void> {
       ({ edit: p } = await updateEdit(id, (x) => {
         x.transcripcion = { palabras, costoUSD: costo, creada: new Date().toISOString(), modelo };
         x.costoUSD = Math.round(((x.costoUSD ?? 0) + costo) * 10000) / 10000;
-        x.frases = buildPhrases(palabras);
+        x.frases = buildPhrases(palabras, partBoundaries(x));
         logActivity(x, `Audio transcrito con ${modelo}: ${palabras.length} palabras en ${x.frases.length} frases (${costo ? `$${costo.toFixed(4)}` : 'gratis'}).`);
       }));
     }
@@ -169,7 +202,7 @@ export async function runAnalysis(id: string): Promise<void> {
     // Frases: si no existen (p. ej. edición vieja), se reconstruyen desde las palabras
     if (!p.frases?.length && p.transcripcion) {
       ({ edit: p } = await updateEdit(id, (x) => {
-        x.frases = buildPhrases(x.transcripcion!.palabras);
+        x.frases = buildPhrases(x.transcripcion!.palabras, partBoundaries(x));
       }));
     }
 

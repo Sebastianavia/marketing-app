@@ -12,6 +12,7 @@ import {
 import { EDITOR_FIRST_PASS, VIRAL_DIRECTION_PRINCIPLES } from '@/lib/ai/claude-code/creative-direction';
 import { EditError, getEdit, updateEdit } from './edit-store';
 import type { EditProject } from './types';
+import { partsSummary } from './parts';
 
 /**
  * Claude como editor de una edición (chat "Claude · editor" en la pantalla de Edición).
@@ -23,12 +24,18 @@ export { sandboxMode, defaultAppUrl } from '@/lib/ai/claude-code/agent-runner';
 
 const key = (editId: string) => `edit:${editId}`;
 
+/** Edición con varios videos unidos: qué tramo del original es cada uno. */
+function multiPartNote(p: EditProject): string {
+  if (!p.partes?.length) return '';
+  return `\nEl original son ${p.partes.length} VIDEOS UNIDOS en el orden que eligió la persona (los archivos sueltos están en ./partes/, solo lectura; lulo: ver_edicion los lista como «partes»):\n${partsSummary(p)}\nEn cada unión hay un cambio de video: trátala como un corte (no mezcles tomas a medias) y cuida que el salto se vea intencional (cámara, transición o elemento).`;
+}
+
 function systemPrompt(p: EditProject, ctx: Parameters<AgentSpec['systemPrompt']>[0]) {
   return `Eres el editor de video de Lulo Studio y trabajas para una persona de marketing que NO es técnica. Edita su video exactamente como lo pide.
 
 EDICIÓN: "${p.titulo}"
 Carpeta de trabajo (tu cwd): ${p.carpeta}
-Video original: ${p.original.archivo} (${p.original.duracion.toFixed(1)} s, ${p.original.ancho}x${p.original.alto}). NUNCA lo modifiques ni lo borres.
+Video original: ${p.original.archivo} (${p.original.duracion.toFixed(1)} s, ${p.original.ancho}x${p.original.alto}). NUNCA lo modifiques ni lo borres.${multiPartNote(p)}
 Fuentes instaladas para subtítulos: ${ctx.fuentes}
 Modelos descargados (recorte de persona, etc.): ${ctx.modelos}
 
@@ -72,7 +79,7 @@ function specFor(p: EditProject): AgentSpec {
     mcpName: 'lulo-editor',
     mcpEnv: { LULO_TOOLSET: 'editor', LULO_EDIT_ID: p.id },
     systemPrompt: (ctx) => systemPrompt(p, ctx),
-    protectedFiles: [p.original.archivo],
+    protectedFiles: [p.original.archivo, ...(p.partes ?? []).map((x) => `partes/${x.archivo}`)],
     loadChat: async () => (await getEdit(p.id)).claude,
     saveChat: async (fn) => {
       await updateEdit(p.id, (x) => {
@@ -129,7 +136,10 @@ export async function startClaudeFirstPass(editId: string): Promise<void> {
   const final = p.revisarAntes
     ? 'La persona marcó "Enséñame el guion antes de crear el video": haz los pasos 1–4 (cortes, gancho y el plan de dirección completo con dirigir_edicion) pero NO renderices ni publiques. Termina explicándole en pocas líneas qué propones (estilo, música, ideas visuales) para que lo revise.'
     : 'Haz todos los pasos, renderiza y revisa (y corrige) antes de contestar.';
-  const instrucciones = `Esta es una edición nueva: el audio ya está transcrito y nadie ha decidido nada todavía. Haz la edición completa según el pedido de la persona, dirigiendo tú cada detalle (si el audio es una canción en vez de voz, no añadas música).
+  const varios = p.partes?.length
+    ? `\n\nOJO: la persona subió ${p.partes.length} videos y la app los unió EN ESTE ORDEN en el original:\n${partsSummary(p)}\nEntiende primero qué es cada uno (mira fotogramas de cada parte y lee sus frases): pueden ser partes seguidas de un mismo mensaje, tomas repetidas de lo mismo (quédate con la mejor y corta las demás), planos distintos o material de apoyo. Edítalo como UN solo video fluido, y si el orden que dio la persona no tiene sentido, díselo en tu respuesta.`
+    : '';
+  const instrucciones = `Esta es una edición nueva: el audio ya está transcrito y nadie ha decidido nada todavía. Haz la edición completa según el pedido de la persona, dirigiendo tú cada detalle (si el audio es una canción en vez de voz, no añadas música).${varios}
 
 ${EDITOR_FIRST_PASS}
 
