@@ -6,8 +6,10 @@ import { errorMessage, errorStatus } from '@/lib/errors';
 import {
   FeedbackSourceSchema,
   REVIEW_LABEL,
+  createFeedbackFolder,
   entryForSource,
   listFeedback,
+  listFeedbackFolders,
   reviewUrl,
   stateOf,
   sendFeedbackToClaude,
@@ -80,6 +82,12 @@ const WorkflowStatusSchema = z.enum(['en_edicion', 'editado', 'necesita_correcci
 
 const Body = z.discriminatedUnion('accion', [
   z.object({ accion: z.literal('estado'), fuente: FeedbackSourceSchema }),
+  z.object({ accion: z.literal('carpetas') }),
+  z.object({
+    accion: z.literal('crear_carpeta'),
+    name: z.string().trim().min(1).max(80),
+    color: z.string().trim().max(16).optional(),
+  }),
   z.object({
     accion: z.literal('subir'),
     fuente: FeedbackSourceSchema,
@@ -115,6 +123,14 @@ export async function POST(req: NextRequest) {
         sugerido: r.sugerido ?? null,
         error: r.error ?? null,
       });
+    }
+    if (a.accion === 'carpetas') {
+      const carpetas = await listFeedbackFolders();
+      return NextResponse.json({ carpetas });
+    }
+    if (a.accion === 'crear_carpeta') {
+      const carpeta = await createFeedbackFolder(a.name, a.color);
+      return NextResponse.json({ carpeta });
     }
     if (a.accion === 'subir') {
       const e = await uploadToFeedback(a.fuente, {

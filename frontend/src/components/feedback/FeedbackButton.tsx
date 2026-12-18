@@ -1,8 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, Loader2, RefreshCw, Sparkles, UploadCloud, X } from 'lucide-react';
-import { FEEDBACK_EVENT, STATE_STYLE, feedbackApi, notifyFeedback, type FeedbackItem, type FeedbackSourceClient } from './feedback-api';
+import { ExternalLink, FolderPlus, Loader2, RefreshCw, Sparkles, UploadCloud, X } from 'lucide-react';
+import { FEEDBACK_EVENT, STATE_STYLE, feedbackApi, notifyFeedback, type FeedbackFolder, type FeedbackItem, type FeedbackSourceClient } from './feedback-api';
 
 /** Qué significa cada estado para quien está en Lulo. */
 function stateHint(e: FeedbackItem): string {
@@ -62,6 +62,7 @@ export function FeedbackButton({ fuente, className = '' }: { fuente: FeedbackSou
   const [sugerido, setSugerido] = useState<{ proyecto: string; nombre: string } | null>(null);
   const [disponible, setDisponible] = useState(false);
   const [form, setForm] = useState<{
+    folder_id: string;
     proyecto: string;
     nombre: string;
     code: string;
@@ -69,9 +70,41 @@ export function FeedbackButton({ fuente, className = '' }: { fuente: FeedbackSou
     status: 'en_edicion' | 'editado' | 'necesita_correcciones' | 'aprobado' | 'publicado';
     showExtra?: boolean;
   } | null>(null);
+  const [carpetas, setCarpetas] = useState<FeedbackFolder[]>([]);
+  const [loadingCarpetas, setLoadingCarpetas] = useState(false);
+  const [nuevaCarpeta, setNuevaCarpeta] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [aviso, setAviso] = useState<string | null>(null);
+
+  const loadCarpetas = useCallback(async () => {
+    setLoadingCarpetas(true);
+    try {
+      const r = await feedbackApi.carpetas();
+      const list = r.carpetas ?? [];
+      setCarpetas(list);
+      // Si el formulario está abierto sin carpeta elegida y coincide el nombre del proyecto, preseleccionarla
+      setForm((prev) => {
+        if (!prev || prev.folder_id) return prev;
+        const match = list.find((c) => c.name.trim().toLowerCase() === prev.proyecto.trim().toLowerCase());
+        return match ? { ...prev, folder_id: match.id, proyecto: match.name } : prev;
+      });
+    } catch {
+      /* si no responde la app de feedback, el usuario igual puede escribir el proyecto manualmente */
+    } finally {
+      setLoadingCarpetas(false);
+    }
+  }, []);
+
+  // Al abrir el formulario o volver a esta ventana tras crear una carpeta en Lulo Feedback, refresca la lista
+  const formOpen = Boolean(form);
+  useEffect(() => {
+    if (!formOpen) return;
+    void loadCarpetas();
+    const onFocus = () => void loadCarpetas();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [formOpen, loadCarpetas]);
 
   const refresh = useCallback(async () => {
     if (!sig) return;
@@ -105,15 +138,34 @@ export function FeedbackButton({ fuente, className = '' }: { fuente: FeedbackSou
     setError(null);
     try {
       const r = await feedbackApi.subir(fuente, form.proyecto, form.nombre, {
+        ...(form.folder_id ? { folder_id: form.folder_id } : {}),
         ...(form.code.trim() ? { code: form.code.trim() } : {}),
         ...(form.raw_assets_url.trim() ? { raw_assets_url: form.raw_assets_url.trim() } : {}),
         status: form.status,
       });
       setEntrada(r.entrada);
       setForm(null);
+      setNuevaCarpeta(null);
       notifyFeedback();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo subir.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const createFolder = async () => {
+    const name = nuevaCarpeta?.trim();
+    if (!name) return;
+    setBusy('carpeta');
+    setError(null);
+    try {
+      const { carpeta } = await feedbackApi.crearCarpeta(name);
+      setCarpetas((prev) => [...prev.filter((c) => c.id !== carpeta.id), carpeta].sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true })));
+      setForm((prev) => (prev ? { ...prev, folder_id: carpeta.id, proyecto: carpeta.name } : prev));
+      setNuevaCarpeta(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo crear la carpeta.');
     } finally {
       setBusy(null);
     }
@@ -168,6 +220,7 @@ export function FeedbackButton({ fuente, className = '' }: { fuente: FeedbackSou
           type="button"
           onClick={() =>
             setForm({
+              folder_id: '',
               ...(sugerido ?? { proyecto: 'Lulo Studio', nombre: 'video.mp4' }),
               code: '',
               raw_assets_url: '',
@@ -185,24 +238,102 @@ export function FeedbackButton({ fuente, className = '' }: { fuente: FeedbackSou
       {!entrada && form && (
         <div className="space-y-2 rounded-lg border border-line bg-surface-2/60 p-2.5">
           <div className="grid gap-2 sm:grid-cols-2">
-            <label className="block space-y-0.5 text-[11px] text-fg-muted">
-              <span>Proyecto en Feedback</span>
-              <input value={form.proyecto} maxLength={120} onChange={(e) => setForm({ ...form, proyecto: e.target.value })} className="input-clean h-8 w-full px-2 text-[12px]" />
-            </label>
+            <div className="space-y-0.5 text-[11px] text-fg-muted">
+              <div className="flex items-center justify-between gap-1">
+                <span>Carpeta / Marca en Feedback</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void loadCarpetas()}
+                    disabled={loadingCarpetas}
+                    className="rounded p-0.5 text-fg-subtle hover:text-fg"
+                    title="Actualizar carpetas desde Lulo Feedback"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingCarpetas ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNuevaCarpeta((v) => (v === null ? '' : null))}
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-fg-subtle hover:bg-surface-2 hover:text-fg"
+                    title="Crear una carpeta nueva en Lulo Feedback"
+                  >
+                    <FolderPlus className="h-3 w-3" /> Nueva
+                  </button>
+                </div>
+              </div>
+              <select
+                value={form.folder_id}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  const picked = carpetas.find((c) => c.id === id);
+                  setForm({
+                    ...form,
+                    folder_id: id,
+                    proyecto: picked ? picked.name : sugerido?.proyecto ?? 'Lulo Studio',
+                  });
+                }}
+                className="input-clean h-8 w-full px-2 text-[12px]"
+              >
+                <option value="">Sin clasificar (Inbox)</option>
+                {carpetas.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
             <label className="block space-y-0.5 text-[11px] text-fg-muted">
               <span>Nombre de la versión</span>
               <input value={form.nombre} maxLength={120} onChange={(e) => setForm({ ...form, nombre: e.target.value })} className="input-clean h-8 w-full px-2 text-[12px]" />
             </label>
           </div>
+          {nuevaCarpeta !== null && (
+            <div className="flex items-center gap-1.5">
+              <input
+                value={nuevaCarpeta}
+                maxLength={80}
+                placeholder="Nombre de la nueva carpeta (ej. Santiago Ruiz)"
+                onChange={(e) => setNuevaCarpeta(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void createFolder();
+                  }
+                }}
+                className="input-clean h-8 flex-1 px-2 text-[12px]"
+              />
+              <button
+                type="button"
+                disabled={busy === 'carpeta' || !nuevaCarpeta.trim()}
+                onClick={() => void createFolder()}
+                className="btn-primary inline-flex h-8 items-center gap-1 px-2.5 text-[11.5px]"
+              >
+                {busy === 'carpeta' ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                Crear
+              </button>
+              <button
+                type="button"
+                onClick={() => setNuevaCarpeta(null)}
+                className="btn-secondary inline-flex h-8 items-center px-2 text-[11.5px]"
+                title="Cancelar"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => setForm({ ...form, showExtra: !form.showExtra })}
             className="text-[11px] font-medium text-fg-subtle hover:text-fg"
           >
-            {form.showExtra ? '▾ Ocultar ficha (código, Drive, estado)' : '▸ Ficha opcional (código, crudos Drive, estado)'}
+            {form.showExtra ? '▾ Ocultar ficha (proyecto, código, Drive, estado)' : '▸ Ficha opcional (código, crudos Drive, estado)'}
           </button>
           {form.showExtra && (
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="block space-y-0.5 text-[11px] text-fg-muted">
+                <span>Nombre de proyecto en R2</span>
+                <input value={form.proyecto} maxLength={120} onChange={(e) => setForm({ ...form, proyecto: e.target.value })} className="input-clean h-8 w-full px-2 text-[12px]" />
+              </label>
               <label className="block space-y-0.5 text-[11px] text-fg-muted">
                 <span>Código (ej. R1)</span>
                 <input value={form.code} maxLength={32} placeholder="R1" onChange={(e) => setForm({ ...form, code: e.target.value })} className="input-clean h-8 w-full px-2 text-[12px]" />

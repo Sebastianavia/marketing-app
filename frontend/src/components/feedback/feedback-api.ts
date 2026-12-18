@@ -36,6 +36,12 @@ export interface FeedbackItem {
   enlace: string;
 }
 
+export interface FeedbackFolder {
+  id: string;
+  name: string;
+  color?: string;
+}
+
 export interface FeedbackInboxData {
   configurado: boolean;
   app: string;
@@ -72,6 +78,8 @@ export const feedbackApi = {
       sugerido: { proyecto: string; nombre: string } | null;
       error: string | null;
     }>({ accion: 'estado', fuente }),
+  carpetas: () => post<{ carpetas: FeedbackFolder[] }>({ accion: 'carpetas' }),
+  crearCarpeta: (name: string, color?: string) => post<{ carpeta: FeedbackFolder }>({ accion: 'crear_carpeta', name, ...(color ? { color } : {}) }),
   subir: (
     fuente: FeedbackSourceClient,
     proyecto?: string,

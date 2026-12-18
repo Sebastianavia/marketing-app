@@ -6,7 +6,7 @@ import { getSettings } from '@/lib/data/settings';
 import { getStorageBasePath } from '@/lib/storage/project-storage';
 import { isInside } from '@/lib/fs/inside';
 import { errorMessage } from '@/lib/errors';
-import { FEEDBACK_SUFFIX, FeedbackError, LULO_SUFFIX, VIDEO_EXT, feedbackConfigured, getJson, listAll, objectExists, putJson, putVideo, reviewUrl } from './r2';
+import { FEEDBACK_SUFFIX, FeedbackError, LULO_SUFFIX, VIDEO_EXT, feedbackAppUrl, feedbackConfigured, getJson, listAll, objectExists, putJson, putVideo, reviewUrl } from './r2';
 
 /**
  * Lulo Studio ↔ app de feedback (ver docs/feedback.md):
@@ -740,6 +740,68 @@ export async function sendFeedbackToClaude(key: string, appUrl: string): Promise
   if ('error' in out) throw new FeedbackError(out.error, 500);
   await takeFeedback(key, 'Claude · editor (edición nueva)', out.id);
   return { destino: `Edición de video · «${out.titulo}»`, edicionId: out.id };
+}
+
+export interface FeedbackFolder {
+  id: string;
+  name: string;
+  color?: string;
+}
+
+/**
+ * Lee las carpetas (marcas/creadores) creadas en la app de feedback:
+ *  1) Consulta GET <FEEDBACK_APP_URL>/api/folders (funciona tanto con R2 como con D1).
+ *  2) Si la web no responde, lee el fallback directo de `_feedback/store.json` en R2.
+ */
+export async function listFeedbackFolders(): Promise<FeedbackFolder[]> {
+  if (!feedbackConfigured()) return [];
+  const sortFolders = (list: FeedbackFolder[]) =>
+    list
+      .filter((f) => f && typeof f.id === 'string' && typeof f.name === 'string' && f.id && f.name)
+      .map((f) => ({ id: f.id, name: f.name, ...(f.color ? { color: f.color } : {}) }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true }));
+
+  try {
+    const res = await fetch(`${feedbackAppUrl()}/api/folders`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) {
+      const data = (await res.json().catch(() => null)) as { folders?: FeedbackFolder[] } | null;
+      if (Array.isArray(data?.folders)) return sortFolders(data.folders);
+    }
+  } catch {
+    /* Fallback directo a R2 */
+  }
+
+  try {
+    const store = await getJson<{ folders?: FeedbackFolder[] }>('_feedback/store.json');
+    if (Array.isArray(store?.folders)) return sortFolders(store.folders);
+  } catch {
+    /* Sin carpetas aún */
+  }
+  return [];
+}
+
+/** Crea una carpeta (marca/creador) directamente en Lulo Feedback. */
+export async function createFeedbackFolder(name: string, color?: string): Promise<FeedbackFolder> {
+  if (!feedbackConfigured()) {
+    throw new FeedbackError('Falta configurar la app de feedback (FEEDBACK_R2_* en .env.local).', 503);
+  }
+  const clean = name.trim().slice(0, 80);
+  if (!clean) throw new FeedbackError('Escribe un nombre para la carpeta.', 400);
+
+  const res = await fetch(`${feedbackAppUrl()}/api/folders`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: clean, ...(color ? { color } : {}) }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = (await res.json().catch(() => ({}))) as { folder?: FeedbackFolder; error?: string };
+  if (!res.ok || !data.folder) {
+    throw new FeedbackError(data.error || 'No se pudo crear la carpeta en Lulo Feedback.', res.status || 502);
+  }
+  return { id: data.folder.id, name: data.folder.name, ...(data.folder.color ? { color: data.folder.color } : {}) };
 }
 
 export { reviewUrl, feedbackConfigured };
