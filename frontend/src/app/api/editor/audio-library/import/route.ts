@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
 }
 
 const Body = z.discriminatedUnion('accion', [
-  z.object({ accion: z.literal('importar'), carpeta: z.string().trim().min(2).max(1000), pack: z.string().trim().max(60).optional() }),
+  z.object({ accion: z.literal('importar'), carpeta: z.string().min(2).max(1000), pack: z.string().trim().max(60).optional() }),
   z.object({ accion: z.literal('cancelar'), id: z.string().max(20) }),
 ]);
 

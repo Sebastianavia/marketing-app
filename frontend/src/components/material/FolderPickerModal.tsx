@@ -114,7 +114,7 @@ export function FolderPickerModal({
           className="flex gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (typed.trim()) void go(typed.trim());
+            if (typed.trim()) void go(typed);
           }}
         >
           <button type="button" disabled={!data?.padre || loading} onClick={() => data?.padre && void go(data.padre)} className="btn-secondary h-9 w-9 shrink-0 px-0" aria-label="Subir un nivel" title="Subir un nivel">

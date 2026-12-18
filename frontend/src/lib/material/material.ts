@@ -49,12 +49,23 @@ function repoRoot(): string {
 const hidden = (name: string) => name.startsWith('.') || name === 'node_modules' || name === '$RECYCLE.BIN' || name === 'System Volume Information';
 
 /**
+ * Ruta tal como existe en el disco. Hay carpetas cuyo nombre termina (o empieza) con un espacio
+ * («Novatos V.S Pro en »): se prueba primero la ruta exacta y, solo si no existe, la recortada
+ * (rutas pegadas con espacios o comillas de más).
+ */
+export function exactPath(input: string): string {
+  const unquoted = input.replace(/^\s*["']|["']\s*$/g, '');
+  if (unquoted && fsSync.existsSync(/*turbopackIgnore: true*/ unquoted)) return unquoted;
+  return unquoted.trim();
+}
+
+/**
  * Comprueba que la carpeta se puede ofrecer a Claude y devuelve su ruta real. No vale: la raíz de
  * un disco, la carpeta personal entera, el código de la app, la carpeta de datos (claves, tokens) ni
  * carpetas ocultas o de configuración (.ssh, .claude, AppData…).
  */
 export async function validateMaterialFolder(input: string): Promise<string> {
-  const raw = input.trim().replace(/^["']|["']$/g, '');
+  const raw = exactPath(input);
   if (!raw) throw new MaterialError('Escribe o elige una carpeta.');
   if (!path.isAbsolute(raw)) throw new MaterialError('La carpeta tiene que ser una ruta completa (p. ej. D:\\Material\\Campaña).');
   const real = await fs.realpath(raw).catch(() => null);

@@ -172,7 +172,7 @@ export async function listBatches(): Promise<Batch[]> {
 export const BatchInputSchema = z.object({
   titulo: z.string().trim().max(80).default(''),
   instruccion: z.string().trim().min(5, 'Escribe la instrucción para Claude.').max(30000),
-  carpeta: z.string().trim().min(2).max(1000).optional(),
+  carpeta: z.string().min(2).max(1000).optional(),
   perfilId: z.string().min(6, 'Elige un estilo.'),
   marcaId: z.string().max(20).optional(),
   espacios: z.number().int().min(1).max(BATCH_LIMITS.maxEspacios).default(2),
@@ -191,7 +191,7 @@ export const BatchInputSchema = z.object({
   fuentes: z
     .array(
       z.object({
-        carpeta: z.string().trim().min(2).max(1000),
+        carpeta: z.string().min(2).max(1000),
         modo: z.enum(['videos', 'carpetas', 'proyecto']).optional(),
         archivos: z.array(z.string().max(260)).max(BATCH_LIMITS.maxVideos).optional(),
         /** Carpetas/proyecto: unir TODOS los videos de cada proyecto (por nombre) en vez de usar solo el más largo. */
@@ -219,7 +219,7 @@ export const BatchInputSchema = z.object({
     .max(BATCH_LIMITS.maxVideos)
     .optional(),
   /** Carpetas con etiqueta (uso condicional por tema) que reciben TODOS los proyectos del lote. */
-  carpetasEtiquetadas: z.array(z.object({ carpeta: z.string().trim().min(2).max(1000), etiqueta: z.string().trim().min(1).max(80) })).max(12).optional(),
+  carpetasEtiquetadas: z.array(z.object({ carpeta: z.string().min(2).max(1000), etiqueta: z.string().trim().min(1).max(80) })).max(12).optional(),
 });
 export type BatchInput = z.infer<typeof BatchInputSchema>;
 

@@ -4,7 +4,7 @@ import fsSync from 'fs';
 import os from 'os';
 import path from 'path';
 import { assertAppUiRead } from '@/lib/material/guard';
-import { kindOf, MaterialError, validateMaterialFolder, type MaterialKind } from '@/lib/material/material';
+import { exactPath, kindOf, MaterialError, validateMaterialFolder, type MaterialKind } from '@/lib/material/material';
 import { materialError } from '@/lib/material/http';
 
 export const runtime = 'nodejs';
@@ -36,7 +36,7 @@ function roots(): { nombre: string; ruta: string }[] {
 export async function GET(req: NextRequest) {
   try {
     assertAppUiRead(req);
-    const pedida = req.nextUrl.searchParams.get('ruta')?.trim() || os.homedir();
+    const pedida = exactPath(req.nextUrl.searchParams.get('ruta') ?? '') || os.homedir();
     if (!path.isAbsolute(pedida)) throw new MaterialError('Ruta no válida.');
     const ruta = path.resolve(/*turbopackIgnore: true*/ pedida);
     let entries: fsSync.Dirent[];
