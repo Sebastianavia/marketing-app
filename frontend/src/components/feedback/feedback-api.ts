@@ -72,6 +72,11 @@ export const feedbackApi = {
       sugerido: { proyecto: string; nombre: string } | null;
       error: string | null;
     }>({ accion: 'estado', fuente }),
-  subir: (fuente: FeedbackSourceClient, proyecto?: string, nombre?: string) => post<{ entrada: FeedbackItem }>({ accion: 'subir', fuente, proyecto, nombre }),
+  subir: (
+    fuente: FeedbackSourceClient,
+    proyecto?: string,
+    nombre?: string,
+    extra?: { folder_id?: string; code?: string; raw_assets_url?: string; file_size_bytes?: number; status?: 'en_edicion' | 'editado' | 'necesita_correcciones' | 'aprobado' | 'publicado' }
+  ) => post<{ entrada: FeedbackItem }>({ accion: 'subir', fuente, proyecto, nombre, ...extra }),
   claude: (key: string) => post<{ ok: true; destino: string; edicionId?: string }>({ accion: 'claude', key }),
 };

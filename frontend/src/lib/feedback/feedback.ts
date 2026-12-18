@@ -330,7 +330,19 @@ async function freeKey(proyecto: string, nombre: string, fuente: string): Promis
   throw new FeedbackError('Hay demasiados videos con ese nombre en el proyecto: cambia el nombre.', 409);
 }
 
-export async function uploadToFeedback(source: FeedbackSource, opts: { proyecto?: string; nombre?: string } = {}): Promise<FeedbackEntry> {
+export type FeedbackWorkflowStatus = 'en_edicion' | 'editado' | 'necesita_correcciones' | 'aprobado' | 'publicado';
+
+export interface UploadToFeedbackOptions {
+  proyecto?: string;
+  nombre?: string;
+  folder_id?: string;
+  code?: string;
+  raw_assets_url?: string;
+  file_size_bytes?: number;
+  status?: FeedbackWorkflowStatus;
+}
+
+export async function uploadToFeedback(source: FeedbackSource, opts: UploadToFeedbackOptions = {}): Promise<FeedbackEntry> {
   if (!feedbackConfigured()) {
     throw new FeedbackError('Falta configurar la app de feedback (FEEDBACK_R2_* en .env.local).', 503);
   }
@@ -341,13 +353,20 @@ export async function uploadToFeedback(source: FeedbackSource, opts: { proyecto?
   const proyecto = segment(opts.proyecto ?? r.proyecto, 'Lulo Studio');
   const { key, nombre } = await freeKey(proyecto, videoName(opts.nombre ?? r.nombre, ext), r.fuente);
   const persona = (await getSettings()).personName?.trim() || '';
+  const size = opts.file_size_bytes ?? fs.statSync(r.ruta).size;
+  const status: FeedbackWorkflowStatus = opts.status ?? 'editado';
 
   const bytes = await putVideo(key, r.ruta, {
     lulo: '1',
     origen: SERVICE_LABEL[r.origen.servicio],
     titulo: r.origen.titulo,
+    status,
+    file_size_bytes: String(size),
     ...(r.origen.version ? { version: String(r.origen.version) } : {}),
     ...(persona ? { persona } : {}),
+    ...(opts.folder_id?.trim() ? { folder_id: opts.folder_id.trim() } : {}),
+    ...(opts.code?.trim() ? { code: opts.code.trim().toUpperCase() } : {}),
+    ...(opts.raw_assets_url?.trim() ? { raw_assets_url: opts.raw_assets_url.trim() } : {}),
   });
 
   const { entry, previous } = await withRegistry((reg) => {
@@ -404,7 +423,7 @@ export function syncFeedback(force = false): Promise<void> {
       const fbMod = new Map<string, string>();
       const luloMod = new Map<string, string>();
       for (const o of objects) {
-        if (!o.Key) continue;
+        if (!o.Key || o.Key.startsWith('_lulo/') || o.Key.startsWith('_feedback/')) continue;
         const mod = o.LastModified?.toISOString() ?? '';
         if (o.Key.endsWith(FEEDBACK_SUFFIX)) fbMod.set(o.Key.slice(0, -FEEDBACK_SUFFIX.length), mod);
         else if (o.Key.endsWith(LULO_SUFFIX)) luloMod.set(o.Key.slice(0, -LULO_SUFFIX.length), mod);

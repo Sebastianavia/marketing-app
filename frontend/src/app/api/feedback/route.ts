@@ -76,6 +76,8 @@ export async function GET(req: NextRequest) {
   }
 }
 
+const WorkflowStatusSchema = z.enum(['en_edicion', 'editado', 'necesita_correcciones', 'aprobado', 'publicado']);
+
 const Body = z.discriminatedUnion('accion', [
   z.object({ accion: z.literal('estado'), fuente: FeedbackSourceSchema }),
   z.object({
@@ -83,6 +85,11 @@ const Body = z.discriminatedUnion('accion', [
     fuente: FeedbackSourceSchema,
     proyecto: z.string().trim().max(120).optional(),
     nombre: z.string().trim().max(120).optional(),
+    folder_id: z.string().trim().max(80).optional(),
+    code: z.string().trim().max(32).optional(),
+    raw_assets_url: z.string().trim().max(2000).optional(),
+    file_size_bytes: z.number().int().nonnegative().optional(),
+    status: WorkflowStatusSchema.optional(),
   }),
   z.object({ accion: z.literal('claude'), key: z.string().min(1).max(400) }),
 ]);
@@ -110,7 +117,15 @@ export async function POST(req: NextRequest) {
       });
     }
     if (a.accion === 'subir') {
-      const e = await uploadToFeedback(a.fuente, { proyecto: a.proyecto, nombre: a.nombre });
+      const e = await uploadToFeedback(a.fuente, {
+        proyecto: a.proyecto,
+        nombre: a.nombre,
+        folder_id: a.folder_id,
+        code: a.code,
+        raw_assets_url: a.raw_assets_url,
+        file_size_bytes: a.file_size_bytes,
+        status: a.status,
+      });
       return NextResponse.json({ entrada: view(e) });
     }
     const out = await sendFeedbackToClaude(a.key, `http://localhost:${req.nextUrl.port || '3000'}`);
