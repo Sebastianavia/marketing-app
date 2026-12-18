@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Pencil, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowUp, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Pencil, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { Batch, BatchItemState, BatchPreview } from '@/lib/editor/batch';
 import { FolderPickerModal } from '@/components/material/FolderPickerModal';
@@ -266,11 +266,29 @@ interface Ajuste {
   perfilId: string;
   /** '' = la del lote; '-' = sin marca. */
   marcaId: string;
+  /** undefined = como diga la carpeta. */
+  unir?: boolean;
+  /** Videos a unir, en orden (rutas relativas de `todos`); undefined = todos los que sirven. */
+  partes?: string[];
 }
 interface Fuente {
   vista: BatchPreview;
   elegidos: Set<string>;
   ajustes: Record<string, Ajuste>;
+  /** Unir todos los videos de cada proyecto en vez de usar solo el más largo. */
+  unir: boolean;
+}
+
+type Row = BatchPreview['videos'][number];
+/** Videos de un proyecto que se pueden unir (los «sin audio» también: llevan silencio). */
+const joinable = (v: Row) => (v.todos ?? []).filter((t) => !t.problema);
+/** Lo que se unirá en este proyecto (null = solo el video principal). */
+function joinList(f: Fuente, v: Row, a: Ajuste): NonNullable<Row['todos']> | null {
+  const unir = a.unir ?? f.unir;
+  const ok = joinable(v);
+  if (!unir || ok.length < 2) return null;
+  const list = a.partes ? a.partes.map((p) => ok.find((t) => t.archivo === p)).filter((t): t is (typeof ok)[number] => !!t) : ok;
+  return list.length >= 2 ? list : null;
 }
 
 const MODE_LABEL: Record<Mode, string> = { videos: 'cada video suelto', carpetas: 'cada subcarpeta', proyecto: 'la carpeta entera (1 proyecto)' };
@@ -303,12 +321,12 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
   }, []);
 
   /** Lee una carpeta (o la vuelve a leer en otro modo) y la pone en la posición idx (o al final). */
-  const load = async (ruta: string, modo?: Mode, idx?: number) => {
+  const load = async (ruta: string, modo?: Mode, idx?: number, unir = false) => {
     setBusy(true);
     setError(null);
     try {
       const d = await call<{ vista: BatchPreview }>('/api/editor/batches', { accion: 'previsualizar', carpeta: ruta, ...(modo ? { modo } : {}) });
-      const f: Fuente = { vista: d.vista, elegidos: new Set(d.vista.videos.filter((v) => !v.problema).map((v) => v.nombre)), ajustes: {} };
+      const f: Fuente = { vista: d.vista, elegidos: new Set(d.vista.videos.filter((v) => !v.problema).map((v) => v.nombre)), ajustes: {}, unir };
       if (idx === undefined && fuentes.some((x) => x.vista.carpeta === d.vista.carpeta)) {
         setError('Esa carpeta ya está en el lote.');
         return;
@@ -343,7 +361,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
     setBusy(true);
     setError(null);
     try {
-      const porProyecto: Array<{ fuente: number; nombre: string; instruccion?: string; perfilId?: string; marcaId?: string | null }> = [];
+      const porProyecto: Array<{ fuente: number; nombre: string; instruccion?: string; perfilId?: string; marcaId?: string | null; unir?: boolean; partes?: string[] }> = [];
       fuentes.forEach((f, fi) => {
         for (const v of f.vista.videos) {
           if (!f.elegidos.has(v.nombre)) continue;
@@ -353,6 +371,8 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
           if (a.instruccion !== undefined) o.instruccion = a.instruccion;
           if (a.perfilId) o.perfilId = a.perfilId;
           if (a.marcaId) o.marcaId = a.marcaId === '-' ? null : a.marcaId;
+          if (a.unir !== undefined) o.unir = a.unir;
+          if (a.partes) o.partes = a.partes;
           if (Object.keys(o).length > 2) porProyecto.push(o);
         }
       });
@@ -366,7 +386,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
         pasadasMax: pasadas,
         notaObjetivo: nota,
         ...(limite ? { horaLimite: limite } : {}),
-        fuentes: fuentes.map((f) => ({ carpeta: f.vista.carpeta, modo: f.vista.modo, archivos: [...f.elegidos] })),
+        fuentes: fuentes.map((f) => ({ carpeta: f.vista.carpeta, modo: f.vista.modo, archivos: [...f.elegidos], ...(f.unir ? { unir: true } : {}) })),
         ...(porProyecto.length ? { porProyecto } : {}),
         ...(etiquetadas.length ? { carpetasEtiquetadas: etiquetadas } : {}),
       });
@@ -500,26 +520,60 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
                 ))}
               </div>
             )}
+            {v0.modo === 'videos' && v0.videos.filter((v) => !v.problema).length > 1 && (
+              <p className="text-[11px] text-fg-muted">
+                ¿Son partes o tomas de un mismo video?{' '}
+                <button type="button" disabled={busy} onClick={() => void load(v0.carpeta, 'proyecto', fi, true)} className="text-accent underline-offset-2 hover:underline">
+                  Unirlos todos en un solo proyecto
+                </button>
+              </p>
+            )}
+            {v0.modo !== 'videos' && v0.videos.some((v) => joinable(v).length > 1) && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
+                <span>Si un proyecto tiene varios videos:</span>
+                {[
+                  { unir: false, label: 'usar el más largo (el resto es material)' },
+                  { unir: true, label: 'unirlos todos y editarlos como uno' },
+                ].map((o) => (
+                  <button
+                    key={String(o.unir)}
+                    type="button"
+                    onClick={() => update(fi, (x) => ({ ...x, unir: o.unir }))}
+                    className={`rounded-full border px-2.5 py-1 ${f.unir === o.unir ? 'border-accent bg-surface-2 font-medium text-fg' : 'border-line hover:text-fg'}`}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+                {f.unir && <span className="text-fg-subtle">Se unen por orden de nombre (ponles 01, 02…); en «Prompt, estilo y marca» eliges cuáles y el orden.</span>}
+              </div>
+            )}
             <p className="text-[11px] text-fg-subtle">Para darle a un proyecto su propio prompt, estilo o marca, pulsa «Prompt, estilo y marca» en su fila.</p>
             <div className="desktop-scroll max-h-80 divide-y divide-line overflow-y-auto rounded-lg border border-line">
               {v0.videos.map((v) => {
                 const a = ajuste(f, v.nombre);
-                const custom = a.instruccion !== undefined || a.perfilId || a.marcaId;
+                const custom = a.instruccion !== undefined || a.perfilId || a.marcaId || a.unir !== undefined || a.partes;
+                const uni = joinList(f, v, a);
                 return (
                   <div key={v.nombre} className={`px-3 py-1.5 text-[12px] ${v.problema ? 'opacity-60' : ''}`}>
                     <div className="flex items-center gap-3">
                       <input type="checkbox" disabled={!!v.problema} checked={f.elegidos.has(v.nombre)} onChange={() => toggle(fi, v.nombre)} aria-label={`Incluir ${v.nombre}`} />
                       <span className="min-w-0 flex-1 truncate text-fg">
                         {v.nombre}
-                        {v.video && (
-                          <span className="ml-2 text-[11px] text-fg-subtle">
-                            ▸ {v.video}
-                            {v.otros ? ` + ${v.otros} video(s) de material` : ''}
+                        {uni ? (
+                          <span className="ml-2 text-[11px] text-fg-subtle" title={uni.map((t) => t.archivo).join(' → ')}>
+                            ▸ {uni.length} videos unidos ({uni.map((t) => t.archivo).join(', ')})
                           </span>
+                        ) : (
+                          v.video && (
+                            <span className="ml-2 text-[11px] text-fg-subtle">
+                              ▸ {v.video}
+                              {v.otros ? ` + ${v.otros} video(s) de material` : ''}
+                            </span>
+                          )
                         )}
                       </span>
                       {(v.instruccionPropia || custom) && <span className="text-[11px] text-accent">{custom ? 'ajustes propios' : '+ instrucción propia'}</span>}
-                      <span className="tabular-nums text-fg-subtle">{mmss(v.duracion)}</span>
+                      <span className="tabular-nums text-fg-subtle">{mmss(uni ? uni.reduce((s2, t) => s2 + t.duracion, 0) : v.duracion)}</span>
                       {v.problema ? (
                         <span className="text-rose-600 dark:text-rose-400">{v.problema}</span>
                       ) : (
@@ -535,6 +589,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
                     </div>
                     {a.abierto && (
                       <div className="mt-2 grid gap-2 pb-1 pl-7 sm:grid-cols-2">
+                        {joinable(v).length > 1 && <JoinPicker f={f} v={v} a={a} onChange={(patch) => setAjuste(fi, v.nombre, patch)} />}
                         <span className="text-[11px] font-medium text-fg sm:col-span-2">Prompt de este proyecto (se suma al del lote y manda si chocan)</span>
                         <textarea
                           value={a.instruccion ?? v.instruccionTexto ?? ''}
@@ -616,5 +671,61 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
         }}
       />
     </section>
+  );
+}
+
+/** Ajuste por proyecto: unir sus videos o no, cuáles y en qué orden. */
+function JoinPicker({ f, v, a, onChange }: { f: Fuente; v: Row; a: Ajuste; onChange: (patch: Partial<Ajuste>) => void }) {
+  const ok = joinable(v);
+  const unir = a.unir ?? f.unir;
+  // Orden actual: los elegidos en su orden y luego el resto (sin marcar)
+  const chosen = a.partes ?? ok.map((t) => t.archivo);
+  const order = [...chosen, ...ok.map((t) => t.archivo).filter((x) => !chosen.includes(x))];
+  const setChosen = (next: string[]) => onChange({ partes: next });
+  const move = (name: string, dir: -1 | 1) => {
+    const i = chosen.indexOf(name);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= chosen.length) return;
+    const next = chosen.slice();
+    [next[i], next[j]] = [next[j], next[i]];
+    setChosen(next);
+  };
+  return (
+    <div className="space-y-1.5 rounded-lg border border-line p-2 sm:col-span-2">
+      <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-medium text-fg">
+        <input type="checkbox" checked={unir} onChange={(e) => onChange({ unir: e.target.checked })} />
+        Unir los {ok.length} videos de esta carpeta y editarlos como uno solo
+      </label>
+      {unir && (
+        <ol className="space-y-0.5">
+          {order.map((name) => {
+            const t = ok.find((x) => x.archivo === name)!;
+            const i = chosen.indexOf(name);
+            const on = i >= 0;
+            return (
+              <li key={name} className={`flex items-center gap-2 text-[11px] ${on ? 'text-fg' : 'text-fg-subtle'}`}>
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={() => setChosen(on ? chosen.filter((x) => x !== name) : [...chosen, name])}
+                  aria-label={`Unir ${name}`}
+                />
+                <span className="w-4 text-right tabular-nums">{on ? i + 1 : ''}</span>
+                <span className="min-w-0 flex-1 truncate">{name}</span>
+                {t.sinAudio && <span className="text-fg-subtle">sin audio</span>}
+                <span className="tabular-nums text-fg-subtle">{mmss(t.duracion)}</span>
+                <button type="button" disabled={!on || i === 0} onClick={() => move(name, -1)} className="rounded p-0.5 hover:text-fg disabled:opacity-30" aria-label={`Subir ${name}`}>
+                  <ArrowUp className="h-3 w-3" />
+                </button>
+                <button type="button" disabled={!on || i === chosen.length - 1} onClick={() => move(name, 1)} className="rounded p-0.5 hover:text-fg disabled:opacity-30" aria-label={`Bajar ${name}`}>
+                  <ArrowDown className="h-3 w-3" />
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {unir && chosen.length < 2 && <p className="text-[11px] text-rose-600 dark:text-rose-400">Elige al menos 2 videos para unir (con uno solo se usa como video principal).</p>}
+    </div>
   );
 }

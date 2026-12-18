@@ -13,6 +13,7 @@ import { createEdit, NewEditMetaSchema, VIDEO_EXTENSIONS } from '@/lib/editor/ac
 import { EditError, getEdit, logActivity, updateEdit } from '@/lib/editor/edit-store';
 import { getProfile } from './profile-store';
 import { probeVideo } from './media';
+import { MAX_PARTS } from './parts';
 import { getEnvSettings } from './python-env';
 import { isTurnActive, sendToClaude, startClaudeFirstPass } from '@/lib/editor/claude-agent';
 import { defaultAppUrl } from '@/lib/ai/claude-code/agent-runner';
@@ -48,6 +49,8 @@ export interface BatchItem {
   instruccionPropia?: string;
   /** Modo por carpetas: la carpeta del proyecto (su material). */
   carpetaProyecto?: string;
+  /** Unir varios videos de la carpeta en uno (rutas completas, en este orden; lib/editor/parts.ts). */
+  partes?: string[];
   /** Estilo propio de este proyecto (si no, el del lote). */
   perfilId?: string;
   /** Marca propia: id, null = sin marca; sin indicar = la del lote. */
@@ -186,7 +189,15 @@ export const BatchInputSchema = z.object({
   modo: z.enum(['videos', 'carpetas', 'proyecto']).optional(),
   /** Varias carpetas en el mismo lote (si se envía, manda sobre carpeta/modo/archivos). */
   fuentes: z
-    .array(z.object({ carpeta: z.string().trim().min(2).max(1000), modo: z.enum(['videos', 'carpetas', 'proyecto']).optional(), archivos: z.array(z.string().max(260)).max(BATCH_LIMITS.maxVideos).optional() }))
+    .array(
+      z.object({
+        carpeta: z.string().trim().min(2).max(1000),
+        modo: z.enum(['videos', 'carpetas', 'proyecto']).optional(),
+        archivos: z.array(z.string().max(260)).max(BATCH_LIMITS.maxVideos).optional(),
+        /** Carpetas/proyecto: unir TODOS los videos de cada proyecto (por nombre) en vez de usar solo el más largo. */
+        unir: z.boolean().optional(),
+      })
+    )
     .min(1)
     .max(10)
     .optional(),
@@ -199,6 +210,10 @@ export const BatchInputSchema = z.object({
         instruccion: z.string().max(8000).optional(),
         perfilId: z.string().min(6).max(80).optional(),
         marcaId: z.string().max(20).nullable().optional(),
+        /** Unir los videos de este proyecto (manda sobre el de la carpeta). */
+        unir: z.boolean().optional(),
+        /** Qué videos unir y en qué orden (rutas relativas a la carpeta del proyecto, como en `todos`). */
+        partes: z.array(z.string().max(500)).max(MAX_PARTS).optional(),
       })
     )
     .max(BATCH_LIMITS.maxVideos)
@@ -219,7 +234,19 @@ export interface BatchPreview {
    * Un proyecto por fila. En modo carpetas/proyecto, nombre = carpeta y video = el principal (el más
    * largo). `instruccionTexto` = lo que dicen sus .txt (la pantalla lo deja editar).
    */
-  videos: Array<{ nombre: string; ruta: string; carpetaProyecto?: string; video?: string; otros?: number; duracion: number; instruccionPropia: boolean; instruccionTexto?: string; problema?: string }>;
+  videos: Array<{
+    nombre: string;
+    ruta: string;
+    carpetaProyecto?: string;
+    video?: string;
+    otros?: number;
+    duracion: number;
+    instruccionPropia: boolean;
+    instruccionTexto?: string;
+    problema?: string;
+    /** Carpetas/proyecto: TODOS sus videos en orden de nombre (para unirlos). `sinAudio` no impide unirlo. */
+    todos?: Array<{ archivo: string; duracion: number; sinAudio?: boolean; problema?: string }>;
+  }>;
   segundos: number;
   transcriptor: 'elevenlabs' | 'whisper';
   costoUSD: number;
@@ -280,8 +307,16 @@ async function projectRow(dir: string, nombre: string, videosOf: string[]): Prom
   const usable = probed.filter((x) => !x.problema).sort((a, b) => b.duracion - a.duracion);
   const main = usable[0] ?? [...probed].sort((a, b) => b.duracion - a.duracion)[0];
   const texto = await instructionText(dir, main.f, true);
+  const todos = probed
+    .map((x) => ({
+      archivo: path.relative(dir, x.f),
+      duracion: x.duracion,
+      ...(x.problema === 'no tiene audio' ? { sinAudio: true } : x.problema ? { problema: x.problema } : {}),
+    }))
+    .sort((a, b) => a.archivo.localeCompare(b.archivo, 'es', { numeric: true }));
   return {
     nombre,
+    todos,
     ruta: main.f,
     carpetaProyecto: dir,
     video: path.relative(dir, main.f),
@@ -339,6 +374,25 @@ export async function previewBatch(carpeta: string, archivos?: string[], modo?: 
   return { carpeta: real, modo: mode, detectado, videos, segundos, transcriptor, costoUSD: transcriptor === 'whisper' ? 0 : round(sttCost(segundos)) };
 }
 
+/**
+ * Qué videos de una carpeta-proyecto se unen: los elegidos (en su orden) o todos los que sirven, por
+ * nombre. Con uno solo no hay nada que unir (se usa como video principal).
+ */
+export function joinPlan(
+  dir: string,
+  todos: NonNullable<BatchPreview['videos'][number]['todos']>,
+  elegidos?: string[]
+): { partes?: string[]; duracion: number; problema?: string } {
+  const byFile = new Map(todos.map((t) => [t.archivo, t]));
+  const list = (elegidos?.length ? elegidos.map((a) => byFile.get(a)).filter((t): t is NonNullable<typeof t> => !!t) : todos).filter((t) => !t.problema);
+  if (list.length < 2) return { duracion: list[0]?.duracion ?? 0 };
+  if (list.length > MAX_PARTS) return { duracion: 0, problema: `tiene ${list.length} videos para unir (máx. ${MAX_PARTS}): elige cuáles en «Prompt, estilo y marca»` };
+  if (list.every((t) => t.sinAudio)) return { duracion: 0, problema: 'ninguno de sus videos tiene audio' };
+  const duracion = list.reduce((s2, t) => s2 + t.duracion, 0);
+  if (duracion > 30 * 60) return { duracion, problema: `sus videos suman ${Math.round(duracion / 60)} min (máx. 30)` };
+  return { partes: list.map((t) => path.join(/*turbopackIgnore: true*/ dir, t.archivo)), duracion: Math.round(duracion * 10) / 10 };
+}
+
 function nextLocalTime(hhmm: string): string {
   const [h, m] = hhmm.split(':').map(Number);
   const d = new Date();
@@ -368,12 +422,15 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     for (const v of pv.videos) {
       const o = overrides.get(`${fi}:${v.nombre}`);
       const propia = (o?.instruccion !== undefined ? o.instruccion.trim() : v.instruccionTexto) || undefined;
+      const join = (o?.unir ?? sources[fi]?.unir) && v.carpetaProyecto && v.todos ? joinPlan(v.carpetaProyecto, v.todos, o?.partes) : null;
+      if (join?.problema) v.problema = join.problema;
       items.push({
         id: randomUUID().slice(0, 8),
         ruta: v.ruta,
         nombre: v.nombre,
         ...(v.carpetaProyecto ? { carpetaProyecto: v.carpetaProyecto } : {}),
-        duracion: v.duracion,
+        ...(join?.partes ? { partes: join.partes } : {}),
+        duracion: join?.partes ? join.duracion : v.duracion,
         ...(propia ? { instruccionPropia: propia.slice(0, 8000) } : {}),
         ...(o?.perfilId ? { perfilId: o.perfilId } : {}),
         ...(o && o.marcaId !== undefined ? { marcaId: o.marcaId || null } : {}),
@@ -388,7 +445,8 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
   if (!ok.length) throw new EditError('Ninguno de los videos sirve (revisa los problemas de la lista).', 400);
   if (items.length > BATCH_LIMITS.maxVideos) throw new EditError(`Son ${items.length} proyectos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
   const pv = previews[0];
-  const costo = round(previews.reduce((s2, x) => s2 + x.costoUSD, 0));
+  // Con videos unidos la transcripción es de todos ellos (no solo del principal)
+  const costo = pv.transcriptor === 'whisper' ? 0 : round(sttCost(ok.reduce((s2, it) => s2 + it.duracion, 0)));
   const b: Batch = {
     id: `lote-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`,
     titulo: input.titulo || `Lote ${previews.map((x) => path.basename(x.carpeta)).join(' + ').slice(0, 70)}`,
@@ -478,7 +536,9 @@ function firstPassPedido(b: Batch, it: BatchItem, estilo: string): string {
     `ESTILO ELEGIDO para este proyecto: «${estilo}». En este lote la persona lo eligió a propósito: úsalo como BASE OBLIGATORIA del video — fuentes, colores y diseño de subtítulos del perfil (no inventes otra paleta ni otra tipografía), además de su formato, red y firma. Tu creatividad va en el ritmo, la cámara, los gráficos, el sonido y la estructura. Solo cámbialo si la instrucción lo pide.${it.marcaId !== null && (it.marcaId ?? b.marcaId) ? ' Si el estándar de la marca dice otra cosa, manda la marca.' : ''}`,
     `Instrucción general del lote «${b.titulo}»:\n${b.instruccion}`,
     it.instruccionPropia ? `Instrucción propia de este video (${it.nombre}), manda sobre la general si chocan:\n${it.instruccionPropia}` : '',
-    it.carpetaProyecto
+    it.partes?.length && it.carpetaProyecto
+      ? `Este proyecto es la carpeta ${it.carpetaProyecto}: la app UNIÓ ${it.partes.length} de sus videos en este orden (${it.partes.map((r) => `«${path.relative(it.carpetaProyecto!, r)}»`).join(', ')}) y son el video a editar (mira la lista de partes con ver_edicion). Lo demás de la carpeta (otros videos, fotos, logos, guiones, documentos) es tu material. Revísalo con Glob/Read antes de decidir.`
+      : it.carpetaProyecto
       ? `Este proyecto es la carpeta ${it.carpetaProyecto}: el video principal es «${path.basename(it.ruta)}» y TODO lo demás de esa carpeta (otros videos, fotos, logos, guiones, documentos) es tu material para este video. Revísalo con Glob/Read antes de decidir.`
       : `La carpeta del lote (${b.carpeta}) es tu carpeta de material: puede tener tomas de apoyo, logos o textos útiles.`,
   ]
@@ -534,7 +594,9 @@ async function prepareItem(b: Batch, it: BatchItem) {
     pedido: firstPassPedido(b, it, (await getProfile(it.perfilId ?? b.perfilId).catch(() => null))?.nombre ?? 'el del lote').slice(0, 30000),
     perfilId: it.perfilId ?? b.perfilId,
     revisarAntes: false,
-    rutaLocal: it.ruta,
+    ...(it.partes && it.partes.length >= 2
+      ? { partes: it.partes.map((r) => ({ nombre: it.carpetaProyecto ? path.relative(it.carpetaProyecto, r) : path.basename(r), rutaLocal: r })) }
+      : { rutaLocal: it.ruta }),
     ...((it.marcaId === undefined ? b.marcaId : it.marcaId) ? { marcaId: (it.marcaId === undefined ? b.marcaId : it.marcaId) as string } : {}),
   });
   const edit = await createEdit(meta, null, { fueraDeProyectos: true, loteId: b.id });
