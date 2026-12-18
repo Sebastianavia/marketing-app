@@ -14,6 +14,7 @@ import { EditError, getEdit, logActivity, updateEdit } from '@/lib/editor/edit-s
 import { getProfile } from './profile-store';
 import { probeVideo } from './media';
 import { MAX_PARTS } from './parts';
+import { approvalDecisionMessage } from './paid';
 import { getEnvSettings } from './python-env';
 import { isTurnActive, sendToClaude, startClaudeFirstPass } from '@/lib/editor/claude-agent';
 import { defaultAppUrl } from '@/lib/ai/claude-code/agent-runner';
@@ -37,7 +38,7 @@ import { defaultAppUrl } from '@/lib/ai/claude-code/agent-runner';
  */
 
 export type BatchState = 'activo' | 'pausado' | 'sin_cupo' | 'terminado' | 'cancelado';
-export type BatchItemState = 'pendiente' | 'preparando' | 'esperando' | 'trabajando' | 'listo' | 'sin_terminar' | 'error';
+export type BatchItemState = 'pendiente' | 'preparando' | 'esperando' | 'trabajando' | 'aprobacion' | 'listo' | 'sin_terminar' | 'error';
 
 export interface BatchItem {
   id: string;
@@ -66,6 +67,10 @@ export interface BatchItem {
   error?: string;
   ultimoTurno?: string;
   turnoDesde?: string;
+  /** Con estado 'aprobacion': el gasto que Claude pidió y que la persona decide en la lista de lotes. */
+  aprobacion?: { id: string; concepto: string; montoUSD: number; pedida: string };
+  /** Decisión ya tomada que se le dirá a Claude en su próximo turno. */
+  decision?: { texto: string; mostrar: string };
 }
 
 export interface Batch {
@@ -91,6 +96,8 @@ export interface Batch {
   fuentes?: Array<{ carpeta: string; modo: BatchMode }>;
   /** Carpetas con etiqueta (uso condicional por tema) para todos los proyectos. */
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
+  /** Claude puede pedir gastos de IA; cada uno espera la aprobación de la persona en la lista de lotes. */
+  gastosIA?: boolean;
   estado: BatchState;
   /** Con estado 'sin_cupo': cuándo se sigue. */
   pausaHasta?: string;
@@ -218,6 +225,8 @@ export const BatchInputSchema = z.object({
     )
     .max(BATCH_LIMITS.maxVideos)
     .optional(),
+  /** Permitir que Claude pida gastos de IA (clips, imágenes, voces…): cada uno se aprueba en la lista de lotes. */
+  gastosIA: z.boolean().default(false),
   /** Carpetas con etiqueta (uso condicional por tema) que reciben TODOS los proyectos del lote. */
   carpetasEtiquetadas: z.array(z.object({ carpeta: z.string().min(2).max(1000), etiqueta: z.string().trim().min(1).max(80) })).max(12).optional(),
 });
@@ -463,6 +472,7 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     modo: pv.modo,
     fuentes: previews.map((x) => ({ carpeta: x.carpeta, modo: x.modo })),
     ...(tagged.length ? { carpetasEtiquetadas: tagged } : {}),
+    ...(input.gastosIA ? { gastosIA: true } : {}),
     presupuestoUSD: costo,
     transcriptor: pv.transcriptor,
     estado: 'activo',
@@ -498,7 +508,7 @@ export async function batchAction(id: string, accion: 'pausar' | 'seguir' | 'can
       if (b.estado === 'cancelado') return;
       b.estado = 'cancelado';
       b.terminado = new Date().toISOString();
-      for (const it of b.items) if (['pendiente', 'esperando'].includes(it.estado)) it.estado = 'sin_terminar';
+      for (const it of b.items) if (['pendiente', 'esperando', 'aprobacion'].includes(it.estado)) it.estado = 'sin_terminar';
       log(b, 'Cancelado: los turnos en curso terminan solos; no empiezan otros.');
     } else {
       let n = 0;
@@ -524,15 +534,24 @@ export async function batchAction(id: string, accion: 'pausar' | 'seguir' | 'can
 
 // ── Mensajes para Claude ────────────────────────────────────────────────────
 
-const UNATTENDED = `MODO LOTE (sin nadie mirando, probablemente de noche):
+const UNATTENDED_FREE = `MODO LOTE (sin nadie mirando, probablemente de noche):
 - No hagas preguntas ni esperes respuesta: decide tú con criterio y anota en tu respuesta final lo que habrías preguntado.
-- No pidas aprobaciones de gasto (pedir_aprobacion): nadie puede aprobarlas. Usa solo lo que es gratis.
+- No pidas aprobaciones de gasto (pedir_aprobacion): este lote no admite gastos. Usa solo lo que es gratis.
 - Termina el pedido completo en este turno: render, revisión y correcciones.
 - Sé eficiente: el cupo de Claude se comparte con otros videos del lote.`;
 
+const UNATTENDED_PAID = `MODO LOTE (la persona revisa la lista de lotes de vez en cuando):
+- No hagas preguntas ni esperes respuesta: decide tú con criterio y anota en tu respuesta final lo que habrías preguntado.
+- Este lote SÍ admite gastos de IA (clips, imágenes, avatar, voces, edición con IA…), siempre con aprobación: si el pedido o el video lo necesitan, calcula el costo TOTAL de todo lo que vas a generar con las herramientas *_costo, pídelo UNA vez con pedir_aprobacion (concepto claro y monto total) y TERMINA tu turno explicando en pocas líneas qué vas a generar y para qué. La persona lo aprueba o rechaza en la lista de lotes y entonces recibirás el aprobacionId (o la negativa) y seguirás con la edición completa.
+- Si no hace falta gastar, no pidas nada: haz la edición con lo gratis.
+- Cuando tengas lo aprobado, termina el pedido completo en ese turno: genera, integra, renderiza, revisa y corrige.
+- Sé eficiente: el cupo de Claude se comparte con otros videos del lote.`;
+
+const unattended = (b: Batch) => (b.gastosIA ? UNATTENDED_PAID : UNATTENDED_FREE);
+
 function firstPassPedido(b: Batch, it: BatchItem, estilo: string): string {
   return [
-    UNATTENDED,
+    unattended(b),
     `ESTILO ELEGIDO para este proyecto: «${estilo}». En este lote la persona lo eligió a propósito: úsalo como BASE OBLIGATORIA del video — fuentes, colores y diseño de subtítulos del perfil (no inventes otra paleta ni otra tipografía), además de su formato, red y firma. Tu creatividad va en el ritmo, la cámara, los gráficos, el sonido y la estructura. Solo cámbialo si la instrucción lo pide.${it.marcaId !== null && (it.marcaId ?? b.marcaId) ? ' Si el estándar de la marca dice otra cosa, manda la marca.' : ''}`,
     `Instrucción general del lote «${b.titulo}»:\n${b.instruccion}`,
     it.instruccionPropia ? `Instrucción propia de este video (${it.nombre}), manda sobre la general si chocan:\n${it.instruccionPropia}` : '',
@@ -549,7 +568,7 @@ function firstPassPedido(b: Batch, it: BatchItem, estilo: string): string {
 async function improveMessage(b: Batch, it: BatchItem): Promise<string> {
   const p = await getEdit(it.editId!);
   const nota = p.borrador?.nota;
-  return `${UNATTENDED}
+  return `${unattended(b)}
 
 Pasada ${it.pasadas + 1} de ${b.pasadasMax} del lote. El borrador actual tiene nota ${nota?.total ?? '—'}/100 y el objetivo es ${b.notaObjetivo}.
 ${nota?.mejoras?.length ? `Lo que más sube la nota:\n${nota.mejoras.map((m) => `- ${m}`).join('\n')}` : 'Revisa el borrador con ojo crítico (mira y escucha) y mejora lo que más afecte a la retención.'}
@@ -557,18 +576,25 @@ Aplica las mejoras, vuelve a renderizar, publica el borrador nuevo y comprueba l
 ${b.instruccion.slice(0, 2000)}`;
 }
 
-const CONTINUE_MESSAGE = `${UNATTENDED}
+const continueMessage = (b: Batch) => `${unattended(b)}
 
-Tu turno anterior se cortó porque se agotó el cupo de Claude; ya volvió. Continúa exactamente donde ibas: revisa qué quedó hecho (ver_edicion) y termina sin repetir lo que ya está.`;
+Tu turno anterior se cortó porque se agotó el cupo de Claude; ya volvió. Continúa exactamente donde ibas: revisa qué quedó hecho (ver_edicion; si hay un gasto «aprobada» en aprobaciones, úsalo con su aprobacionId) y termina sin repetir lo que ya está.`;
 
 // ── Planificador ───────────────────────────────────────────────────────────
 
 const FINAL: BatchItemState[] = ['listo', 'sin_terminar', 'error'];
 
 /** Resultado del último turno de Claude de una edición. */
-async function lastTurnOutcome(
-  editId: string
-): Promise<{ ok: boolean; cupo: boolean; interrumpido: boolean; error?: string; nota?: number; tieneBorrador: boolean; resumeEn?: string }> {
+async function lastTurnOutcome(editId: string): Promise<{
+  ok: boolean;
+  cupo: boolean;
+  interrumpido: boolean;
+  error?: string;
+  nota?: number;
+  tieneBorrador: boolean;
+  resumeEn?: string;
+  aprobacion?: BatchItem['aprobacion'];
+}> {
   const p = await getEdit(editId);
   const msgs = p.claude?.mensajes ?? [];
   const last = [...msgs].reverse().find((m) => m.rol === 'claude');
@@ -585,7 +611,23 @@ async function lastTurnOutcome(
     error: last?.error ? last.texto.split('⚠️').pop()?.trim().slice(0, 300) : undefined,
     nota: p.borrador?.nota?.total,
     tieneBorrador: Boolean(p.borrador),
+    aprobacion: pendingApproval(p),
   };
+}
+
+/** El gasto que Claude dejó pidiendo (el más reciente sin decidir). */
+function pendingApproval(p: Awaited<ReturnType<typeof getEdit>>): BatchItem['aprobacion'] {
+  const a = [...(p.aprobaciones ?? [])].reverse().find((x) => x.estado === 'pendiente');
+  return a ? { id: a.id, concepto: a.concepto, montoUSD: a.montoUSD, pedida: a.pedida } : undefined;
+}
+
+/**
+ * ¿El lote se encarga de seguir tras una decisión de gasto? (si está terminado o cancelado, no: la
+ * pantalla de la edición le avisa a Claude directamente).
+ */
+export async function batchHandlesApproval(loteId: string): Promise<boolean> {
+  const b = await readBatch(loteId).catch(() => null);
+  return Boolean(b && ['activo', 'pausado', 'sin_cupo'].includes(b.estado));
 }
 
 async function prepareItem(b: Batch, it: BatchItem) {
@@ -608,7 +650,7 @@ async function prepareItem(b: Batch, it: BatchItem) {
 async function stepBatch(id: string) {
   // Lo que toca hacer se decide con el candado; los turnos y las ediciones se lanzan fuera
   const todo = await updateBatch(id, async (b) => {
-    const actions: Array<{ kind: 'prepare' | 'first' | 'improve' | 'continue'; item: BatchItem }> = [];
+    const actions: Array<{ kind: 'prepare' | 'first' | 'improve' | 'continue' | 'decision'; item: BatchItem }> = [];
     if (b.estado === 'sin_cupo' && b.pausaHasta && Date.parse(b.pausaHasta) <= Date.now()) {
       b.estado = 'activo';
       b.pausaHasta = undefined;
@@ -636,11 +678,34 @@ async function stepBatch(id: string) {
         } else if (p.transcripcion && !p.tarea) {
           it.estado = 'esperando';
         }
+      } else if (it.estado === 'aprobacion') {
+        // ¿Ya decidió la persona? (en la lista de lotes o en la pantalla de la edición)
+        const ap = (p.aprobaciones ?? []).find((x) => x.id === it.aprobacion?.id);
+        if (ap && ap.estado !== 'pendiente') {
+          it.decision = approvalDecisionMessage(ap);
+          it.aprobacion = undefined;
+          it.estado = 'esperando';
+          log(b, `${it.nombre}: gasto de $${ap.montoUSD.toFixed(2)} ${ap.estado === 'aprobada' ? 'aprobado' : 'rechazado'}; sigue en su próximo turno.`);
+        } else if (!ap) {
+          const pend = pendingApproval(p);
+          if (pend) it.aprobacion = pend;
+          else {
+            it.aprobacion = undefined;
+            it.estado = 'esperando';
+          }
+        }
       } else if (it.estado === 'trabajando' && !isTurnActive(it.editId)) {
         const r = await lastTurnOutcome(it.editId);
         it.ultimoTurno = new Date().toISOString();
         it.turnoDesde = undefined;
-        if (r.interrumpido && !r.cupo) {
+        if (b.gastosIA && r.aprobacion && r.ok && !r.cupo) {
+          // Claude pidió un gasto y terminó su turno: el video espera a la persona (no cuenta como pasada)
+          it.estado = 'aprobacion';
+          it.aprobacion = r.aprobacion;
+          it.fallos = 0;
+          it.continuar = false;
+          log(b, `${it.nombre}: Claude pide aprobar $${r.aprobacion.montoUSD.toFixed(2)} (${r.aprobacion.concepto}). Apruébalo o recházalo en la lista de lotes.`);
+        } else if (r.interrumpido && !r.cupo) {
           it.continuar = true;
           it.estado = 'esperando';
           log(b, `${it.nombre}: el turno quedó a medias (¿se cerró la app?); sigue donde iba.`);
@@ -703,11 +768,13 @@ async function stepBatch(id: string) {
     const free = b.espacios - working;
     const ready = b.items
       .filter((it) => it.estado === 'esperando')
-      .sort((a, c) => a.pasadas - c.pasadas || (a.ultimoTurno ?? '').localeCompare(c.ultimoTurno ?? ''));
+      // Los que tienen un gasto ya decidido van primero: la persona está esperando ese resultado
+      .sort((a, c) => Number(!!c.decision) - Number(!!a.decision) || a.pasadas - c.pasadas || (a.ultimoTurno ?? '').localeCompare(c.ultimoTurno ?? ''));
     for (const it of ready.slice(0, Math.max(0, free))) {
       it.estado = 'trabajando';
       it.turnoDesde = new Date().toISOString();
-      actions.push({ kind: it.continuar ? 'continue' : it.pasadas === 0 ? 'first' : 'improve', item: { ...it } });
+      actions.push({ kind: it.decision ? 'decision' : it.continuar ? 'continue' : it.pasadas === 0 ? 'first' : 'improve', item: { ...it } });
+      it.decision = undefined;
     }
 
     // 4. Preparar videos por delante (copiar + transcribir, de uno en uno en el runner del editor)
@@ -741,8 +808,10 @@ async function stepBatch(id: string) {
         });
       } else if (a.kind === 'first') {
         await startClaudeFirstPass(a.item.editId!);
+      } else if (a.kind === 'decision') {
+        await sendToClaude(a.item.editId!, `${a.item.decision!.texto}\n\n${unattended(b)}`, defaultAppUrl(), { mostrar: a.item.decision!.mostrar });
       } else {
-        const msg = a.kind === 'continue' ? CONTINUE_MESSAGE : await improveMessage(b, a.item);
+        const msg = a.kind === 'continue' ? continueMessage(b) : await improveMessage(b, a.item);
         await sendToClaude(a.item.editId!, msg, defaultAppUrl(), {
           mostrar: a.kind === 'continue' ? '↻ Lote: continúa donde iba.' : `↻ Lote: pasada ${a.item.pasadas + 1} — mejorar la nota.`,
         });

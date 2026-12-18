@@ -97,6 +97,12 @@ function snapshot(p: EditProject) {
       ...(f.huecos?.length ? { vozAjenaCerca: f.huecos } : {}),
     })),
     graficos: p.graficos ?? [],
+    ...(p.aprobaciones?.length
+      ? {
+          aprobaciones: p.aprobaciones.map((a) => ({ aprobacionId: a.id, concepto: a.concepto, montoUSD: a.montoUSD, usadoUSD: a.usadoUSD, estado: a.estado })),
+          nota_aprobaciones: 'Gastos pedidos con pedir_aprobacion: con estado «aprobada» y saldo, usa su aprobacionId en las herramientas de pago; «pendiente» = la persona aún no decide.',
+        }
+      : {}),
     direccion: p.direccion ? planInFinal(p) : null,
     borrador: p.borrador,
     error: p.error?.mensaje,

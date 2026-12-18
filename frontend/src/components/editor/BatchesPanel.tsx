@@ -7,6 +7,7 @@ import type { Batch, BatchItemState, BatchPreview } from '@/lib/editor/batch';
 import { FolderPickerModal } from '@/components/material/FolderPickerModal';
 import { MaterialFolderField } from '@/components/material/MaterialFolderBar';
 import type { TaggedFolderInput } from '@/components/material/material-api';
+import { DEFAULT_EDIT_PEDIDO } from './default-pedido';
 
 /**
  * Lotes nocturnos: una instrucción + una carpeta de videos → Claude edita varios a la vez y por
@@ -34,6 +35,7 @@ const ITEM_LABEL: Record<BatchItemState, string> = {
   preparando: 'Preparando (copia y transcripción)',
   esperando: 'Esperando turno',
   trabajando: 'Claude trabajando',
+  aprobacion: 'Espera tu aprobación',
   listo: 'Listo',
   sin_terminar: 'Sin terminar',
   error: 'Error',
@@ -152,14 +154,16 @@ export function BatchesPanel({ perfiles, onOpenEdit }: { perfiles: EditProfile[]
       {lotes.length === 0 && !creating && <p className="text-[13px] text-fg-subtle">Todavía no hay lotes.</p>}
 
       {lotes.map((b) => (
-        <BatchCard key={b.id} b={b} onAction={(a) => void act(b.id, a)} onOpenEdit={onOpenEdit} />
+        <BatchCard key={b.id} b={b} onAction={(a) => void act(b.id, a)} onOpenEdit={onOpenEdit} onDecided={() => void refresh()} />
       ))}
     </div>
   );
 }
 
-function BatchCard({ b, onAction, onOpenEdit }: { b: Batch; onAction: (a: string) => void; onOpenEdit: (id: string) => void }) {
+function BatchCard({ b, onAction, onOpenEdit, onDecided }: { b: Batch; onAction: (a: string) => void; onOpenEdit: (id: string) => void; onDecided: () => void }) {
   const [verRegistro, setVerRegistro] = useState(false);
+  const porAprobar = b.items.filter((it) => it.estado === 'aprobacion' && it.aprobacion);
+  const totalPorAprobar = porAprobar.reduce((s, it) => s + (it.aprobacion?.montoUSD ?? 0), 0);
   const listos = b.items.filter((it) => it.estado === 'listo').length;
   const validos = b.items.filter((it) => !it.error?.startsWith('Se omite')).length;
   const notas = b.items.map((it) => it.nota).filter((n): n is number => n != null);
@@ -179,6 +183,12 @@ function BatchCard({ b, onAction, onOpenEdit }: { b: Batch; onAction: (a: string
           {STATE_LABEL[b.estado]}
           {b.estado === 'sin_cupo' && b.pausaHasta ? ` · sigue hacia las ${hhmm(b.pausaHasta)}` : ''}
         </span>
+        {porAprobar.length > 0 && (
+          <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+            {porAprobar.length} gasto{porAprobar.length > 1 ? 's' : ''} por aprobar · ${totalPorAprobar.toFixed(2)}
+          </span>
+        )}
+        {b.gastosIA && !porAprobar.length && <span className="text-[11px] text-fg-subtle">· con gastos de IA aprobados por ti</span>}
         <span className="text-[12px] text-fg-subtle">
           {listos}/{validos} listos{media != null ? ` · nota media ${media}` : ''} · {b.espacios} a la vez · hasta {b.pasadasMax} pasadas · objetivo {b.notaObjetivo}
           {b.horaLimite ? ` · hasta las ${hhmm(b.horaLimite)}` : ''}
@@ -237,6 +247,7 @@ function BatchCard({ b, onAction, onOpenEdit }: { b: Batch; onAction: (a: string
                 Abrir edición
               </button>
             )}
+            {it.estado === 'aprobacion' && it.aprobacion && it.editId && <ApprovalRow editId={it.editId} ap={it.aprobacion} onDecided={onDecided} />}
           </div>
         ))}
       </div>
@@ -297,7 +308,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
   const [picking, setPicking] = useState(false);
   const [fuentes, setFuentes] = useState<Fuente[]>([]);
   const [titulo, setTitulo] = useState('');
-  const [instruccion, setInstruccion] = useState('');
+  const [instruccion, setInstruccion] = useState(DEFAULT_EDIT_PEDIDO);
   const [perfilId, setPerfilId] = useState(perfiles[0]?.id ?? '');
   const [marcas, setMarcas] = useState<Array<{ id: string; nombre: string; perfilId?: string; estado: string }>>([]);
   const [marcaId, setMarcaId] = useState('');
@@ -306,6 +317,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
   const [nota, setNota] = useState(75);
   const [limite, setLimite] = useState('');
   const [etiquetadas, setEtiquetadas] = useState<TaggedFolderInput[]>([]);
+  const [gastosIA, setGastosIA] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -389,6 +401,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
         fuentes: fuentes.map((f) => ({ carpeta: f.vista.carpeta, modo: f.vista.modo, archivos: [...f.elegidos], ...(f.unir ? { unir: true } : {}) })),
         ...(porProyecto.length ? { porProyecto } : {}),
         ...(etiquetadas.length ? { carpetasEtiquetadas: etiquetadas } : {}),
+        gastosIA,
       });
       onCreated();
     } catch (err) {
@@ -486,6 +499,15 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
           <label className="space-y-1" title="A partir de esta hora no empieza turnos nuevos (los que están en curso terminan).">
             <span className="text-fg-muted">Terminar antes de (opcional)</span>
             <input type="time" value={limite} onChange={(e) => setLimite(e.target.value)} className={`${field} w-full`} />
+          </label>
+          <label className="col-span-2 flex cursor-pointer items-start gap-2 rounded-lg border border-line p-2.5">
+            <input type="checkbox" checked={gastosIA} onChange={(e) => setGastosIA(e.target.checked)} className="mt-0.5 h-4 w-4 accent-[var(--accent)]" />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-fg">Permitir generación con IA (con tu aprobación)</span>
+              <span className="block text-[11px] text-fg-subtle">
+                Si un video necesita clips, imágenes, avatar o voces de pago, Claude calcula el costo y te lo pide: el video queda «esperando tu aprobación» en la lista de lotes mientras siguen los demás. Sin marcar, Claude usa solo lo gratis.
+              </span>
+            </span>
           </label>
         </div>
       </div>
@@ -726,6 +748,40 @@ function JoinPicker({ f, v, a, onChange }: { f: Fuente; v: Row; a: Ajuste; onCha
         </ol>
       )}
       {unir && chosen.length < 2 && <p className="text-[11px] text-rose-600 dark:text-rose-400">Elige al menos 2 videos para unir (con uno solo se usa como video principal).</p>}
+    </div>
+  );
+}
+
+/** Gasto pedido por Claude en un video del lote: se aprueba o rechaza aquí, con el monto que se ve. */
+function ApprovalRow({ editId, ap, onDecided }: { editId: string; ap: NonNullable<Batch['items'][number]['aprobacion']>; onDecided: () => void }) {
+  const [busy, setBusy] = useState<'aprobar' | 'rechazar' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const decide = async (decision: 'aprobar' | 'rechazar') => {
+    setBusy(decision);
+    setError(null);
+    try {
+      await call(`/api/editor/projects/${editId}`, { accion: 'decidir_gasto', aprobacion: ap.id, decision, montoUSD: ap.montoUSD });
+      onDecided();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo guardar la decisión.');
+      onDecided();
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="flex w-full flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+      <span className="min-w-0 flex-1 text-[12px] text-fg">
+        Claude pide <b className="font-semibold">${ap.montoUSD.toFixed(2)}</b> para: {ap.concepto}
+        <span className="ml-1 text-[11px] text-fg-subtle">· pedido a las {hhmm(ap.pedida)}</span>
+      </span>
+      <button type="button" disabled={!!busy} onClick={() => void decide('rechazar')} className="btn-secondary h-7 px-2.5 text-[11px]">
+        {busy === 'rechazar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <X className="h-3 w-3" />} Rechazar
+      </button>
+      <button type="button" disabled={!!busy} onClick={() => void decide('aprobar')} className="btn-primary h-7 px-2.5 text-[11px]">
+        {busy === 'aprobar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />} Aprobar ${ap.montoUSD.toFixed(2)}
+      </button>
+      {error && <span className="w-full text-[11px] text-rose-600 dark:text-rose-400">{error}</span>}
     </div>
   );
 }

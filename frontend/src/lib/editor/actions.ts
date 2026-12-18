@@ -26,6 +26,7 @@ import {
 } from './edit-store';
 import { ACTIVE_STATUSES, type EditPart, type EditProject } from './types';
 import { MAX_PARTS, canvasFor, placeParts, uploadedPartPath } from './parts';
+import { approvalDecisionMessage } from './paid';
 
 /** Acciones de la pantalla de Edición (crear, revisar, renderizar, aprobar…). */
 
@@ -424,18 +425,20 @@ async function runOutsideLock(id: string, a: EditAction): Promise<EditProject | 
       logActivity(q, `${a.decision === 'aprobar' ? 'Aprobado' : 'Rechazado'} el gasto de $${x.montoUSD.toFixed(2)}: ${x.concepto}.`);
       return { ...x };
     });
+    // En un lote, el planificador le da el turno cuando haya espacio (lib/editor/batch.ts)
+    if (e.loteId) {
+      const lote = await import('./batch');
+      if (await lote.batchHandlesApproval(e.loteId)) {
+        lote.kickBatchRunner();
+        return e;
+      }
+    }
     // Claude sigue solo con la decisión (si no está trabajando en otra cosa)
     try {
       const ca = await import('./claude-agent');
       if (!ca.isTurnActive(id)) {
-        await ca.sendToClaude(
-          id,
-          ap.estado === 'aprobada'
-            ? `La persona APROBÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). aprobacionId: ${ap.id}. Sigue con lo que ibas a hacer.`
-            : `La persona RECHAZÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). No lo hagas; dile en una línea qué alternativa gratis hay, si la hay.`,
-          ca.defaultAppUrl(),
-          { mostrar: ap.estado === 'aprobada' ? `Aprobé $${ap.montoUSD.toFixed(2)}` : 'Rechacé el gasto' }
-        );
+        const m = approvalDecisionMessage(ap);
+        await ca.sendToClaude(id, m.texto, ca.defaultAppUrl(), { mostrar: m.mostrar });
       }
     } catch (err) {
       console.error('[edicion] no se pudo avisar a Claude de la aprobación:', err);

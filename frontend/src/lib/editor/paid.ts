@@ -33,6 +33,13 @@ export interface EditApproval {
   resuelta?: string;
 }
 
+/** Mensaje para Claude cuando la persona decide (lo usan la pantalla de la edición y los lotes). */
+export function approvalDecisionMessage(ap: Pick<EditApproval, 'id' | 'estado' | 'montoUSD' | 'concepto'>): { texto: string; mostrar: string } {
+  return ap.estado === 'aprobada'
+    ? { texto: `La persona APROBÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). aprobacionId: ${ap.id}. Sigue con lo que ibas a hacer.`, mostrar: `Aprobé $${ap.montoUSD.toFixed(2)}` }
+    : { texto: `La persona RECHAZÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). No lo hagas; sigue con una alternativa gratis si la hay.`, mostrar: 'Rechacé el gasto' };
+}
+
 export class PaidError extends Error {
   readonly status: number;
   constructor(message: string, status = 400) {
