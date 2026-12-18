@@ -8,6 +8,7 @@ import { editorApi, uploadEdit, uploadPart, type SystemStatus } from './editor-a
 import { MaterialFolderField } from '@/components/material/MaterialFolderBar';
 import { materialApi, type TaggedFolderInput } from '@/components/material/material-api';
 import { LookDots, LookPreview } from './LookPreview';
+import { DEFAULT_EDIT_PEDIDO } from './default-pedido';
 
 /**
  * 1. Tu pedido (texto + uno o varios videos)  2. Elige tu estilo  → "Editar video".
@@ -31,9 +32,6 @@ const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.round(sec 
 const byName = (a: File, b: File) => a.name.localeCompare(b.name, 'es', { numeric: true, sensitivity: 'base' });
 
 const VIDEO_ACCEPT = 'video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,.mp4,.mov,.m4v,.webm,.mkv,.avi';
-// Pedido por defecto (texto del dueño, 2026-11-11): Claude dirige la edición viral completa
-const DEFAULT_PEDIDO =
-  'Eres un editor y diseñador experto en videos virales para Reels, TikTok y Shorts: edita este video para que la gente lo vea hasta el final y deje una muy buena impresión, usando con criterio y equilibrio los recursos que consideres necesarios. Corta bien: quita pausas, silencios, muletillas, repeticiones y errores, y haz los cortes en el momento justo (sin cortar palabras ni respiraciones a medias) para que el video se sienta fluido y con buen ritmo, sin saltos bruscos. Pon ayudas visuales animadas basadas en lo que se dice en cada momento (tarjetas, listas que se construyen, cifras, iconos, plantillas y animaciones sincronizadas con la voz, creadas por ti si hacen falta) y subtítulos dinámicos a la altura del cuello con las palabras clave resaltadas. Pon también palabras clave grandes detrás de la persona, recortándola sin fondo en PNG transparente si queda bien. Mantén la cámara viva con acercamientos, punch-ins y cambios de ángulo. Usa pantallas divididas solo cuando aporten, sin abusar, y efectos de sonido virales sincronizados con cada evento visual, con música que acompañe el ritmo. Cada recurso debe durar lo que dura su idea y luego irse; varía los formatos sin repetir siempre lo mismo y evita que algo tape la cara o quede en la zona de botones de la red. Elige tú la paleta y el estilo visual que mejor encajen con este video, y antes de entregar revisa el resultado como un director exigente y corrige lo que no esté a la altura. Si hay un documento Word o un guion en el material, úsalo solo como guía para saber qué contiene el video en crudo; tienes total libertad creativa para editarlo.';
 
 interface Props {
   perfiles: EditProfile[];
@@ -60,7 +58,7 @@ function duration(file: File): Promise<number> {
 }
 
 export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) {
-  const [pedido, setPedido] = useState(DEFAULT_PEDIDO);
+  const [pedido, setPedido] = useState(DEFAULT_EDIT_PEDIDO);
   const [titulo, setTitulo] = useState('');
   const [items, setItems] = useState<VideoItem[]>([]);
   const [picking, setPicking] = useState(false);
