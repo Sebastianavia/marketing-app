@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, BookOpen, Clapperboard, Loader2, Moon, Music2, Palette, Plus, Stamp, Wrench } from 'lucide-react';
+import { AlertCircle, BookOpen, Clapperboard, Loader2, Moon, Music2, Palette, Plus, Sparkles, Stamp, Wrench } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { EditSummary } from '@/lib/editor/types';
 import { editorApi, type SystemStatus } from './editor-api';
@@ -14,6 +14,7 @@ import { ManualPanel } from './ManualPanel';
 import { AudioLibraryPanel } from './AudioLibraryPanel';
 import { BrandsPanel } from './BrandsPanel';
 import { BatchesPanel } from './BatchesPanel';
+import { EditingStylesPanel } from './EditingStylesPanel';
 
 /**
  * Edición de video: subes un video en bruto, eliges tu perfil y la app lo transcribe,
@@ -21,7 +22,7 @@ import { BatchesPanel } from './BatchesPanel';
  * Todo corre en este PC; solo la transcripción y la IA llaman a servicios externos.
  */
 
-type Tab = 'nueva' | 'ediciones' | 'lotes' | 'perfiles' | 'manual' | 'audio' | 'marcas' | 'herramientas';
+type Tab = 'nueva' | 'ediciones' | 'lotes' | 'perfiles' | 'estilos-edicion' | 'manual' | 'audio' | 'marcas' | 'herramientas';
 const OPEN_KEY = 'lulo_editor_open';
 
 export function VideoEditorView() {
@@ -30,6 +31,7 @@ export function VideoEditorView() {
   const [perfiles, setPerfiles] = useState<EditProfile[] | null>(null);
   const [profileFocus, setProfileFocus] = useState<string | undefined>();
   const [ediciones, setEdiciones] = useState<EditSummary[]>([]);
+  const [editingStylesCount, setEditingStylesCount] = useState<number>(0);
   const [system, setSystem] = useState<SystemStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,11 +47,17 @@ export function VideoEditorView() {
     let alive = true;
     (async () => {
       try {
-        const [p, s, e] = await Promise.all([editorApi.profiles(), editorApi.system(), editorApi.edits()]);
+        const [p, s, e, es] = await Promise.all([
+          editorApi.profiles(),
+          editorApi.system(),
+          editorApi.edits(),
+          editorApi.editingStyles().catch(() => ({ styles: [] })),
+        ]);
         if (!alive) return;
         setPerfiles(p);
         setSystem(s);
         setEdiciones(e);
+        setEditingStylesCount(es.styles.length);
         // Retomar la edición que estaba abierta
         let last: string | null = null;
         try {
@@ -108,6 +116,7 @@ export function VideoEditorView() {
     { id: 'ediciones', label: 'Mis ediciones', icon: Clapperboard, count: ediciones.length },
     { id: 'lotes', label: 'Lotes', icon: Moon },
     { id: 'perfiles', label: 'Estilos', icon: Palette, count: perfiles.length },
+    { id: 'estilos-edicion', label: 'Estilos de edición', icon: Sparkles, count: editingStylesCount || undefined },
     { id: 'manual', label: 'Manual', icon: BookOpen },
     { id: 'audio', label: 'Audio', icon: Music2 },
     { id: 'marcas', label: 'Marcas', icon: Stamp },
@@ -156,6 +165,7 @@ export function VideoEditorView() {
             setProfileFocus(id);
             setTab('perfiles');
           }}
+          onManageEditingStyles={() => setTab('estilos-edicion')}
         />
       )}
 
@@ -181,6 +191,7 @@ export function VideoEditorView() {
       {tab === 'manual' && <ManualPanel />}
       {tab === 'audio' && <AudioLibraryPanel />}
       {tab === 'marcas' && <BrandsPanel />}
+      {tab === 'estilos-edicion' && <EditingStylesPanel onStylesChanged={setEditingStylesCount} />}
 
       {tab === 'perfiles' && (
         <ProfilesPanel

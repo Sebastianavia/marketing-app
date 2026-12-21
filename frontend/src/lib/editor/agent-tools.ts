@@ -1,5 +1,6 @@
 import fs from 'fs/promises';
 import { originFeedbackForClaude, respondFromAgent, takeFeedbackFromAgent } from '@/lib/feedback/feedback';
+import { buildClaudeEditingStyleContext, listEditingStyles, recordStyleLearning } from './editing-styles';
 import fsSync from 'fs';
 import path from 'path';
 import { z } from 'zod';
@@ -212,8 +213,9 @@ const verEdicion = tool({
   schema: z.object({}),
   run: async (editId) => {
     const p = await getEdit(editId);
-    const perfiles = (await listProfiles()).map((x) => ({ id: x.id, nombre: x.nombre, descripcion: x.descripcion }));
-    return { ...snapshot(p), perfilesDisponibles: perfiles };
+    const [perfilesList, editingStyleCtx] = await Promise.all([listProfiles(), buildClaudeEditingStyleContext(p)]);
+    const perfiles = perfilesList.map((x) => ({ id: x.id, nombre: x.nombre, descripcion: x.descripcion }));
+    return { ...snapshot(p), ...editingStyleCtx, perfilesDisponibles: perfiles };
   },
 });
 
@@ -1373,11 +1375,66 @@ const dirigirEdicion = tool({
   },
 });
 
+const verEstilosEdicion = tool({
+  name: 'ver_estilos_edicion',
+  description:
+    'Lista todos los Estilos de Edición extraídos de videos de referencia (técnicas de animaciones, cambios de fondo, ritmo, cortes, zooms, transiciones, SFX, hook y mejoras aprendidas en videos previos). Úsala para estudiar cómo replicar una técnica manteniendo siempre los colores y fuentes del cliente. $0.',
+  schema: z.object({}),
+  run: async () => {
+    const { styles } = await listEditingStyles();
+    return {
+      total: styles.length,
+      styles: styles.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        usesCount: s.usesCount ?? 0,
+        study: s.study,
+        learnings: s.learnings ?? [],
+      })),
+    };
+  },
+});
+
+const mejorarEstiloEdicion = tool({
+  name: 'mejorar_estilo_edicion',
+  description:
+    'Guarda una mejora técnica aprendida al aplicar un Estilo de Edición (qué animación, cambio de fondo, recorte, transición, timing o ajuste de SFX funcionó bien y qué evitar la próxima vez). Se comparte con el equipo en R2 para que Claude ejecute ese estilo cada vez mejor. Nunca guardes colores ni fuentes de un cliente específico como regla fija. $0.',
+  schema: z.object({
+    styleId: z.string().min(4).max(60).describe('ID del estilo de edición (de ver_edicion o ver_estilos_edicion)'),
+    tecnica: z.string().trim().min(3).max(160).describe('Área o técnica (ej. "Cambio de fondo con cutout", "Animación de subtítulos", "Transición en hook")'),
+    queFunciono: z.string().trim().min(5).max(400).describe('Qué ajuste o técnica concreta dio un gran resultado'),
+    queEvitar: z.string().trim().max(300).optional().describe('Qué fallo o error evitar la próxima vez'),
+    nuevaRegla: z.string().trim().max(260).optional().describe('Regla corta y accionable (agnóstica de colores/fuentes) para sumar al estilo'),
+  }),
+  run: async (editId, input) => {
+    const p = await getEdit(editId);
+    const updated = await recordStyleLearning(input.styleId, {
+      video: p.titulo,
+      tecnica: input.tecnica,
+      queFunciono: input.queFunciono,
+      queEvitar: input.queEvitar,
+      nuevaRegla: input.nuevaRegla,
+      quien: 'Claude',
+    });
+    return {
+      ok: true,
+      styleId: updated.id,
+      name: updated.name,
+      usesCount: updated.usesCount ?? 1,
+      totalLearnings: updated.learnings?.length ?? 0,
+      nota: 'Mejora guardada en el estilo (compartida con el equipo). La próxima edición que use este estilo aprovechará este aprendizaje.',
+    };
+  },
+});
+
 export const EDITOR_AGENT_TOOLS: AgentTool[] = [
   verManual,
   aprenderDelFeedback,
   skillsAprendidas,
   guardarSkill,
+  verEstilosEdicion,
+  mejorarEstiloEdicion,
   catalogoEdicion,
   bibliotecaAudio,
   guardarEnBiblioteca,

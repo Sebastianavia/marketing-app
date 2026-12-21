@@ -33,6 +33,8 @@ const STEP_NAMES: Record<string, string> = {
   'lulo: publicar_borrador': 'Publicando la nueva versión',
   'lulo: ver_manual': 'Consultando el manual de edición',
   'lulo: aprender_del_feedback': 'Guardando lo aprendido en el manual',
+  'lulo: ver_estilos_edicion': 'Estudiando estilos de edición guardados',
+  'lulo: mejorar_estilo_edicion': 'Guardando mejora aprendida en el estilo',
   'lulo: catalogo_edicion': 'Mirando efectos, música y recursos',
   'lulo: dirigir_edicion': 'Dirigiendo la edición (cámara, sonido, música, gráficos)',
   'lulo: revisar_html_video': 'Revisando la animación (HyperFrames)',

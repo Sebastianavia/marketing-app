@@ -5,6 +5,7 @@ import type { EditApproval } from './paid';
 import type { BackgroundReport } from './voices';
 import type { EditProfile } from '@/config/editor-looks';
 import type { EditDirection } from './direction';
+import type { EditingStyleMode } from './editing-styles';
 
 /**
  * Proyecto de edición: un video en bruto que se transcribe, la IA propone cortes,
@@ -167,6 +168,10 @@ export interface EditProject {
   aprobaciones?: EditApproval[];
   /** Marca de la edición (kit/brands.ts): si tiene estándar de edición, Claude lo sigue por encima del manual. */
   marcaId?: string;
+  /** Modo de estilo de edición extraído de referencia: manual | auto | none (por defecto libre). */
+  editing_style_mode?: EditingStyleMode;
+  /** ID del estilo de edición seleccionado (solo cuando editing_style_mode === 'manual'). */
+  selected_style_id?: string;
   /** Fase 8: informe de voces de fondo (lib/editor/voices.ts). */
   vocesFondo?: BackgroundReport;
   actividad: EditActivity[];

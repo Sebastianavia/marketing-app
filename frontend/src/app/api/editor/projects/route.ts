@@ -77,6 +77,8 @@ const FIELD_NAMES: Record<string, string> = {
   carpetaMaterial: 'la ruta de la carpeta de material es demasiado larga',
   carpetasEtiquetadas: 'revisa las carpetas adicionales y sus etiquetas',
   marcaId: 'la marca no es válida',
+  editing_style_mode: 'el modo de estilo de edición no es válido',
+  selected_style_id: 'el estilo de edición seleccionado no es válido',
   partes: 'revisa la lista de videos (de 2 a 20)',
 };
 

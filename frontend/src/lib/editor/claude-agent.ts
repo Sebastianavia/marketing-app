@@ -1,4 +1,5 @@
 import { brandMessagePrefix, brandStandardPrompt } from './brand-standard';
+import { editingStyleMessagePrefix, editingStylePrompt } from './editing-styles';
 import {
   AgentBusyError,
   bashRules,
@@ -68,6 +69,9 @@ Si la persona te pide en el chat un cambio de criterio que valdría para cualqui
 SKILLS APRENDIDAS (recetas que tú mismo mejoras)
 Cuando la persona pida «actualiza la skill», «guarda lo que hicimos» o «aprende esto», o cuando descubras una técnica que funcionó y valdría para otros videos (p. ej. cómo pusiste a la persona en otro escenario con IA, qué prompt, qué modelo y resolución, cómo escalaste, cuánto costó, qué falló), guárdala como skill con lulo: guardar_skill: una receta paso a paso con las herramientas de Lulo, prompts y ajustes que funcionaron, costos reales y errores a evitar. Antes mira lulo: skills_aprendidas: si ya hay una del tema, léela completa y envíala mejorada (guardar_skill la reemplaza entera; no pierdas lo que sigue valiendo). Una skill por tema, nombre en minúsculas con guiones. Lo corto y de criterio («nunca X cuando Y») va además al manual con aprender_del_feedback. Los archivos de skills en disco (plugin lulo-video y las del repo) son de solo lectura: no intentes editarlos con Write, Edit o Bash; usa guardar_skill.
 
+ESTILOS DE EDICIÓN (aprende cómo se edita y mejora en cada video)
+Tienes la biblioteca de Estilos de Edición (\`ver_estilos_edicion\`) con técnicas extraídas de videos de referencia (animaciones, cambios de fondo, cutouts, ritmo, transiciones, SFX y hooks). Siempre que apliques uno (en modo Manual o Automático), mantén los COLORES y FUENTES/LETRAS del cliente/marca intactos y replica únicamente la técnica de edición. Cuando descubras una mejor manera de ejecutar una animación, un cambio de fondo, un corte o un ajuste tras feedback del equipo, regístralo en ese estilo con \`lulo: mejorar_estilo_edicion\` (y si es una receta técnica reutilizable de HyperFrames/FFmpeg, guárdala además en \`guardar_skill\`) para que cada edición salga mejor que la anterior.
+
 RESPUESTA
 Contesta en español, corto y claro (sin jerga técnica): qué hiciste, qué versión quedó en la app y qué podría ajustarse. Si algo no se pudo, dilo con honestidad y propone una alternativa.`;
 }
@@ -89,9 +93,17 @@ function specFor(p: EditProject): AgentSpec {
     usage: { tool: 'video-editor', description: `Claude editor · "${p.titulo}"` },
     lostSessionNote: '(La conversación anterior se perdió: empieza mirando la edición con ver_edicion.)',
     manual: true,
-    // Estándar de la marca del video (si tiene): manda sobre el manual
-    extraPrompt: async () => brandStandardPrompt(await getEdit(p.id)),
-    messagePrefix: async () => brandMessagePrefix(await getEdit(p.id)),
+    // Estándar de la marca del video (si tiene) + estilo de edición extraído (manual / auto)
+    extraPrompt: async () => {
+      const latest = await getEdit(p.id);
+      const [brand, style] = await Promise.all([brandStandardPrompt(latest), editingStylePrompt(latest)]);
+      return [brand, style].filter(Boolean).join('\n');
+    },
+    messagePrefix: async () => {
+      const latest = await getEdit(p.id);
+      const [brand, style] = await Promise.all([brandMessagePrefix(latest), editingStyleMessagePrefix(latest)]);
+      return `${brand}${style}`;
+    },
     videoSkills: {
       renderTool: 'renderizar_html_video',
       entregar: 'Para entregarlo, deja un MP4 H.264 + AAC en tu carpeta (si hiciste gráficos aparte, combínalos con el borrador con FFmpeg) y usa publicar_borrador.',

@@ -25,6 +25,7 @@ import {
   updateEdit,
 } from './edit-store';
 import { ACTIVE_STATUSES, type EditPart, type EditProject } from './types';
+import { EDITING_STYLE_MODES, type EditingStyleMode } from './editing-styles';
 import { MAX_PARTS, canvasFor, placeParts, uploadedPartPath } from './parts';
 import { approvalDecisionMessage } from './paid';
 
@@ -38,6 +39,8 @@ export interface NewEditMeta {
   pedido: string;
   perfilId: string;
   marcaId?: string;
+  editing_style_mode?: EditingStyleMode;
+  selected_style_id?: string;
   revisarAntes: boolean;
   /** Nombre del archivo subido (para la extensión). */
   archivo?: string;
@@ -70,6 +73,10 @@ export const NewEditMetaSchema = z.object({
     .optional(),
   /** Marca del video (su estándar de edición manda). */
   marcaId: z.string().max(20).optional(),
+  /** Modo de estilo de edición (manual | auto | none). */
+  editing_style_mode: z.enum(EDITING_STYLE_MODES).optional(),
+  /** Estilo de edición seleccionado cuando editing_style_mode === 'manual'. */
+  selected_style_id: z.string().trim().max(40).optional(),
   /** Varios videos en orden: cada uno es una subida previa (`/api/editor/uploads`) o un video de Proyectos. */
   partes: z
     .array(
@@ -163,6 +170,8 @@ export async function createEdit(
       tarea: 'analizar',
       revisarAntes: meta.revisarAntes,
       ...(meta.marcaId ? { marcaId: meta.marcaId } : {}),
+      ...(meta.editing_style_mode && meta.editing_style_mode !== 'none' ? { editing_style_mode: meta.editing_style_mode } : {}),
+      ...(meta.editing_style_mode === 'manual' && meta.selected_style_id ? { selected_style_id: meta.selected_style_id } : {}),
       ...(opts.loteId ? { loteId: opts.loteId } : {}),
       frases: [],
       gancho: '',
@@ -254,6 +263,8 @@ async function createMultiEdit(
       tarea: 'analizar',
       revisarAntes: meta.revisarAntes,
       ...(meta.marcaId ? { marcaId: meta.marcaId } : {}),
+      ...(meta.editing_style_mode && meta.editing_style_mode !== 'none' ? { editing_style_mode: meta.editing_style_mode } : {}),
+      ...(meta.editing_style_mode === 'manual' && meta.selected_style_id ? { selected_style_id: meta.selected_style_id } : {}),
       ...(opts.loteId ? { loteId: opts.loteId } : {}),
       frases: [],
       gancho: '',

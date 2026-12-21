@@ -8,6 +8,8 @@ import { editorApi, uploadEdit, uploadPart, type SystemStatus } from './editor-a
 import { MaterialFolderField } from '@/components/material/MaterialFolderBar';
 import { materialApi, type TaggedFolderInput } from '@/components/material/material-api';
 import { LookDots, LookPreview } from './LookPreview';
+import { EditingStyleSelector } from './EditingStyleSelector';
+import type { EditingStyleMode } from '@/lib/editor/editing-styles';
 import { DEFAULT_EDIT_PEDIDO } from './default-pedido';
 
 /**
@@ -38,6 +40,7 @@ interface Props {
   system: SystemStatus | null;
   onCreated: (edit: EditProject) => void;
   onEditProfiles: (id?: string) => void;
+  onManageEditingStyles?: () => void;
 }
 
 function duration(file: File): Promise<number> {
@@ -57,12 +60,14 @@ function duration(file: File): Promise<number> {
   });
 }
 
-export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) {
+export function NewEdit({ perfiles, system, onCreated, onEditProfiles, onManageEditingStyles }: Props) {
   const [pedido, setPedido] = useState(DEFAULT_EDIT_PEDIDO);
   const [titulo, setTitulo] = useState('');
   const [items, setItems] = useState<VideoItem[]>([]);
   const [picking, setPicking] = useState(false);
   const [perfilId, setPerfilId] = useState<string>(perfiles[0]?.id ?? '');
+  const [editingStyleMode, setEditingStyleMode] = useState<EditingStyleMode>('none');
+  const [selectedStyleId, setSelectedStyleId] = useState<string>('');
   const [revisarAntes, setRevisarAntes] = useState(true);
   const [material, setMaterial] = useState<string | null>(null);
   const [carpetasEtiquetadas, setCarpetasEtiquetadas] = useState<TaggedFolderInput[]>([]);
@@ -126,10 +131,14 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
   const totalSeconds = items.reduce((s, x) => s + x.seconds, 0);
   const cost = totalSeconds && system ? (totalSeconds / 60) * system.costoMinuto : null;
   const hasVideo = items.length > 0;
-  const canSend = hasVideo && !!perfil && !busy && blockers.length === 0;
+  const canSend = hasVideo && !!perfil && !busy && blockers.length === 0 && (editingStyleMode !== 'manual' || Boolean(selectedStyleId));
 
   const send = async () => {
     if (!perfil || !hasVideo) return;
+    if (editingStyleMode === 'manual' && !selectedStyleId) {
+      setError('Elige un estilo de edición de tu biblioteca o cambia a Automático / Libre.');
+      return;
+    }
     setBusy(true);
     setError(null);
     const meta = {
@@ -140,6 +149,8 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
       ...(material ? { carpetaMaterial: material } : {}),
       ...(carpetasEtiquetadas.length ? { carpetasEtiquetadas } : {}),
       ...(marcaId ? { marcaId } : {}),
+      editing_style_mode: editingStyleMode,
+      ...(editingStyleMode === 'manual' && selectedStyleId ? { selected_style_id: selectedStyleId } : {}),
     };
     try {
       // Antes de subir el video: si alguna carpeta ya no vale, el error llega claro y sin esperar la subida
@@ -361,6 +372,14 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles }: Props) 
               )}
             </div>
           </div>
+
+          <EditingStyleSelector
+            mode={editingStyleMode}
+            selectedStyleId={selectedStyleId}
+            onModeChange={setEditingStyleMode}
+            onSelectedStyleChange={setSelectedStyleId}
+            onManageStyles={onManageEditingStyles}
+          />
         </section>
       </div>
 

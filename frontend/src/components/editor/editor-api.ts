@@ -4,6 +4,7 @@ import type { ClaudeToolbox } from '@/lib/editor/claude-toolbox';
 
 import type { EditProfile, ProfileInput } from '@/config/editor-looks';
 import type { EditProject, EditSummary } from '@/lib/editor/types';
+import type { EditingStyle, EditingStyleMode } from '@/lib/editor/editing-styles';
 import type { EditorEnvSettings, EnvStatus, InstallJob, InstallTarget } from '@/lib/editor/python-env';
 
 /** Llamadas de la pantalla de Edición a /api/editor/*. */
@@ -84,6 +85,25 @@ export const editorApi = {
 
   fromProjects: (meta: NewEditPayload & { rutaLocal: string }) =>
     api<{ edicion: EditProject }>('/api/editor/projects', { method: 'POST', ...json(meta) }).then((d) => d.edicion),
+
+  editingStyles: () =>
+    api<{ styles: EditingStyle[]; compartido: boolean; aviso: string | null; ytdlpDisponible: boolean }>('/api/editor/editing-styles'),
+  extractEditingStyleFromFile: (file: File, opts: { name?: string; brandId?: string } = {}) => {
+    const form = new FormData();
+    form.append('video', file);
+    if (opts.name?.trim()) form.append('name', opts.name.trim());
+    if (opts.brandId?.trim()) form.append('brandId', opts.brandId.trim());
+    return api<{ style: EditingStyle }>('/api/editor/editing-styles/extract', { method: 'POST', body: form }).then((d) => d.style);
+  },
+  extractEditingStyleFromUrl: (url: string, opts: { name?: string; brandId?: string } = {}) =>
+    api<{ style: EditingStyle }>('/api/editor/editing-styles/extract', {
+      method: 'POST',
+      ...json({ url: url.trim(), ...(opts.name?.trim() ? { name: opts.name.trim() } : {}), ...(opts.brandId?.trim() ? { brandId: opts.brandId.trim() } : {}) }),
+    }).then((d) => d.style),
+  updateEditingStyle: (id: string, patch: { name?: string; description?: string; brandId?: string | null }) =>
+    api<{ style: EditingStyle }>(`/api/editor/editing-styles/${encodeURIComponent(id)}`, { method: 'PATCH', ...json(patch) }).then((d) => d.style),
+  deleteEditingStyle: (id: string) =>
+    api<{ ok: boolean }>(`/api/editor/editing-styles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
 export interface NewEditPayload {
@@ -94,6 +114,8 @@ export interface NewEditPayload {
   carpetaMaterial?: string;
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
   marcaId?: string;
+  editing_style_mode?: EditingStyleMode;
+  selected_style_id?: string;
 }
 
 /**

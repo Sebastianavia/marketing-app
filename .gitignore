@@ -56,3 +56,8 @@ brand/lulo-studio-logo.zip
 
 # Proyectos guardados localmente: en Mac la ruta Windows del storage-config ("C:\\...") se crea dentro de frontend/
 frontend/C:*/
+
+# Reportes locales y skill vendored de Archify (pesados, generados en local)
+.archify/
+.agents/skills/archify/
+.claude/skills/archify/
