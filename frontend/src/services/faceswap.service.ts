@@ -99,6 +99,50 @@ export function buildSeedanceMultimodalPrompt(params: {
   return custom ? `${SEEDANCE_PROMPT_TEMPLATE} ${custom}` : SEEDANCE_PROMPT_TEMPLATE;
 }
 
+function validateSeedanceModelOptions(opts: NonNullable<SeedanceTransformInput['options']>) {
+  const model: SeedanceModelId = opts.model ?? 'seedance-2.0';
+  const modelSpec = SEEDANCE_MODELS.find((m) => m.id === model);
+  if (!modelSpec) {
+    throw new SeedanceValidationError(`Modelo Seedance no soportado: "${model}". Usa seedance-2.0, seedance-2.0-fast o seedance-2.0-mini.`);
+  }
+  const size: SeedanceSize = opts.size ?? '16:9';
+  if (!SEEDANCE_SIZES.some((s) => s.value === size)) {
+    throw new SeedanceValidationError(`Proporción (size) no válida: "${size}".`);
+  }
+  const resolution: SeedanceResolution = opts.resolution ?? '720p';
+  if (!modelSpec.resolutions.includes(resolution)) {
+    throw new SeedanceValidationError(
+      `La resolución "${resolution}" solo es compatible con seedance-2.0. ${modelSpec.name} admite: ${modelSpec.resolutions.join(', ')}.`
+    );
+  }
+  const duration = opts.duration ?? 5;
+  if (!Number.isInteger(duration) || duration < 4 || duration > 15) {
+    throw new SeedanceValidationError('La duración del video a generar debe ser un número entero entre 4 y 15 segundos.');
+  }
+  return { model, size, resolution, duration };
+}
+
+function validateUrlList(urls: string[], max: number, label: string, maxMsg: string): void {
+  if (urls.length > max) throw new SeedanceValidationError(maxMsg);
+  for (const url of urls) {
+    if (!isValidMediaOrAssetUrl(url)) {
+      throw new SeedanceValidationError(`URL de ${label} no válida ("${url}"). Usa https:// o asset://.`);
+    }
+  }
+}
+
+function collectSeedanceImages(input: SeedanceTransformInput): string[] {
+  const imageUrls: string[] = [];
+  if (input.faceRefUrl?.trim()) imageUrls.push(input.faceRefUrl.trim());
+  if (input.objectRefUrl?.trim()) imageUrls.push(input.objectRefUrl.trim());
+  if (Array.isArray(input.extraImageUrls)) {
+    for (const extra of input.extraImageUrls) {
+      if (extra?.trim()) imageUrls.push(extra.trim());
+    }
+  }
+  return imageUrls;
+}
+
 /**
  * Valida estrictamente las entradas multimodales según las reglas de Seedance 2.0 en Apimart
  * y construye el payload listo para POST /v1/videos/generations.
@@ -108,81 +152,26 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
   estimatedCostUSD: number;
 } {
   const opts = input.options ?? {};
-  const model: SeedanceModelId = opts.model ?? 'seedance-2.0';
-  const modelSpec = SEEDANCE_MODELS.find((m) => m.id === model);
-  if (!modelSpec) {
-    throw new SeedanceValidationError(`Modelo Seedance no soportado: "${model}". Usa seedance-2.0, seedance-2.0-fast o seedance-2.0-mini.`);
-  }
+  const { model, size, resolution, duration } = validateSeedanceModelOptions(opts);
 
-  const size: SeedanceSize = opts.size ?? '16:9';
-  if (!SEEDANCE_SIZES.some((s) => s.value === size)) {
-    throw new SeedanceValidationError(`Proporción (size) no válida: "${size}".`);
-  }
-
-  const resolution: SeedanceResolution = opts.resolution ?? '720p';
-  if (!modelSpec.resolutions.includes(resolution)) {
+  const videoUrls = normalizeUrlArray(input.videoUrl);
+  validateUrlList(videoUrls, 3, 'video', 'Seedance 2.0 admite como máximo 3 videos de referencia en video_urls.');
+  if (typeof opts.videoDurationSec === 'number' && videoUrls.length > 0 && (opts.videoDurationSec < 1.8 || opts.videoDurationSec > 15.2)) {
     throw new SeedanceValidationError(
-      `La resolución "${resolution}" solo es compatible con seedance-2.0. ${modelSpec.name} admite: ${modelSpec.resolutions.join(', ')}.`
+      `La duración acumulada del video base (${opts.videoDurationSec.toFixed(1)}s) debe estar entre 1.8s y 15.2s.`
     );
   }
 
-  const duration = opts.duration ?? 5;
-  if (!Number.isInteger(duration) || duration < 4 || duration > 15) {
-    throw new SeedanceValidationError('La duración del video a generar debe ser un número entero entre 4 y 15 segundos.');
-  }
+  const imageUrls = collectSeedanceImages(input);
+  validateUrlList(imageUrls, 9, 'imagen de referencia', 'Seedance 2.0 admite como máximo 9 imágenes de referencia en image_urls.');
 
-  // 1. Video base (video_urls): máx. 3 videos, duración acumulada entre 1.8s y 15.2s
-  const videoUrls = normalizeUrlArray(input.videoUrl);
-  if (videoUrls.length > 3) {
-    throw new SeedanceValidationError('Seedance 2.0 admite como máximo 3 videos de referencia en video_urls.');
-  }
-  for (const vUrl of videoUrls) {
-    if (!isValidMediaOrAssetUrl(vUrl)) {
-      throw new SeedanceValidationError(`URL de video no válida ("${vUrl}"). Usa una URL pública https:// o asset://.`);
-    }
-  }
-  if (typeof opts.videoDurationSec === 'number' && videoUrls.length > 0) {
-    if (opts.videoDurationSec < 1.8 || opts.videoDurationSec > 15.2) {
-      throw new SeedanceValidationError(
-        `La duración acumulada del video base (${opts.videoDurationSec.toFixed(1)}s) debe estar entre 1.8s y 15.2s.`
-      );
-    }
-  }
-
-  // 2. Imágenes de referencia (image_urls): Slot 1 = rostro/personaje, Slot 2 = objeto, hasta máx. 9 URLs
-  const imageUrls: string[] = [];
-  if (input.faceRefUrl?.trim()) imageUrls.push(input.faceRefUrl.trim());
-  if (input.objectRefUrl?.trim()) imageUrls.push(input.objectRefUrl.trim());
-  if (Array.isArray(input.extraImageUrls)) {
-    for (const extra of input.extraImageUrls) {
-      if (extra?.trim()) imageUrls.push(extra.trim());
-    }
-  }
-  if (imageUrls.length > 9) {
-    throw new SeedanceValidationError('Seedance 2.0 admite como máximo 9 imágenes de referencia en image_urls.');
-  }
-  for (const imgUrl of imageUrls) {
-    if (!isValidMediaOrAssetUrl(imgUrl)) {
-      throw new SeedanceValidationError(`URL de imagen de referencia no válida ("${imgUrl}"). Usa https:// o asset://.`);
-    }
-  }
-
-  // Regla estricta: No combinar image_urls con image_with_roles ni pasar first_frame/last_frame si se envían video_urls o audio_urls
   const imageWithRoles = opts.imageWithRoles ?? [];
   if (imageUrls.length > 0 && imageWithRoles.length > 0) {
     throw new SeedanceValidationError('Regla multimodal Seedance: No se puede combinar image_urls con image_with_roles simultáneamente.');
   }
 
-  // 3. Audio de referencia (audio_urls): máx. 3 audios, duración total <= 15s, solo si hay video o imagen de referencia
   const audioUrls = normalizeUrlArray(input.audioUrl);
-  if (audioUrls.length > 3) {
-    throw new SeedanceValidationError('Seedance 2.0 admite como máximo 3 archivos de audio de referencia en audio_urls.');
-  }
-  for (const aUrl of audioUrls) {
-    if (!isValidMediaOrAssetUrl(aUrl)) {
-      throw new SeedanceValidationError(`URL de audio de referencia no válida ("${aUrl}"). Usa https:// o asset://.`);
-    }
-  }
+  validateUrlList(audioUrls, 3, 'audio de referencia', 'Seedance 2.0 admite como máximo 3 archivos de audio de referencia en audio_urls.');
   if (typeof opts.audioDurationSec === 'number' && audioUrls.length > 0 && opts.audioDurationSec > 15) {
     throw new SeedanceValidationError(
       `La duración acumulada del audio de referencia (${opts.audioDurationSec.toFixed(1)}s) no puede superar los 15 segundos.`
@@ -193,15 +182,12 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
       'Regla multimodal Seedance: El audio de referencia (audio_urls) solo puede enviarse junto con un video (video_urls) o imagen de referencia (image_urls).'
     );
   }
-
-  const hasFirstOrLastFrame = imageWithRoles.some((r) => r.role === 'first_frame' || r.role === 'last_frame');
-  if (hasFirstOrLastFrame && (videoUrls.length > 0 || audioUrls.length > 0)) {
+  if (imageWithRoles.some((r) => r.role === 'first_frame' || r.role === 'last_frame') && (videoUrls.length > 0 || audioUrls.length > 0)) {
     throw new SeedanceValidationError(
       'Regla multimodal Seedance: Al usar first_frame / last_frame en image_with_roles, no están disponibles video_urls ni audio_urls.'
     );
   }
 
-  // 4. Constructor del Prompt
   const finalPrompt = buildSeedanceMultimodalPrompt({
     userPrompt: input.prompt,
     hasVideoRef: videoUrls.length > 0,
@@ -209,7 +195,6 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
     hasObjectRef: Boolean(input.objectRefUrl?.trim()),
     hasAudioRef: audioUrls.length > 0,
   });
-
   if (model !== 'seedance-2.0-mini' && finalPrompt.length > 4000) {
     throw new SeedanceValidationError(`El prompt supera el límite de 4000 caracteres para ${model} (${finalPrompt.length} caracteres).`);
   }
@@ -230,10 +215,8 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
     ...(audioUrls.length > 0 ? { audio_urls: audioUrls } : {}),
   };
 
-  // Resultado por segundo según resolución + segundos del video subido (Apimart cobra ambos)
   const inputSec = videoUrls.length > 0 ? (typeof opts.videoDurationSec === 'number' ? opts.videoDurationSec : duration) : 0;
-  const estimatedCostUSD = apimartVideoCostUSD(model, resolution, duration, inputSec);
-  return { payload, estimatedCostUSD };
+  return { payload, estimatedCostUSD: apimartVideoCostUSD(model, resolution, duration, inputSec) };
 }
 
 /**

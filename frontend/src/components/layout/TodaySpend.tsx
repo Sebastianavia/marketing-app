@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 
 interface TodaySpendProps {
   onClick?: () => void;
@@ -10,22 +11,19 @@ interface TodaySpendProps {
 export function TodaySpend({ onClick }: TodaySpendProps) {
   const [data, setData] = useState<{ todayUSD: number; dailyLimitUSD: number } | null>(null);
 
-  useEffect(() => {
-    let alive = true;
-    const load = () =>
-      fetch('/api/usage/today', { cache: 'no-store' })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => alive && d && setData(d))
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 20_000);
-    window.addEventListener('focus', load);
-    return () => {
-      alive = false;
-      clearInterval(t);
-      window.removeEventListener('focus', load);
-    };
+  const load = useCallback(() => {
+    fetch('/api/usage/today', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setData(d))
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    load();
+    window.addEventListener('focus', load);
+    return () => window.removeEventListener('focus', load);
+  }, [load]);
+  useVisibilityInterval(load, 20_000, { refreshOnVisible: false });
 
   if (!data) return null;
   const over = data.dailyLimitUSD > 0 && data.todayUSD >= data.dailyLimitUSD * 0.9;

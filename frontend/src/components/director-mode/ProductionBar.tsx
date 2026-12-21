@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { ChevronDown, Clapperboard, Eye, Film, Image as ImageIcon, Loader2, Pause, Play, RefreshCw, SkipBack, SkipForward, Wallet, X } from 'lucide-react';
 import type { Production, ProductionScene } from '@/lib/director/production-store';
 import type { useDirectorMode } from './useDirectorMode';
@@ -41,12 +42,8 @@ export function ProductionBar({ dm, production, pulirConClaude }: { dm: DM; prod
   const generating = mine.some((s) => s.estado === 'generando');
   const produce = dm.produce;
 
-  // Mientras algo se genera, se consulta el estado cada 8 s (el lienzo se actualiza solo y lanza clips encadenados)
-  useEffect(() => {
-    if (!generating) return;
-    const t = setInterval(() => void produce('estado'), 8_000);
-    return () => clearInterval(t);
-  }, [generating, produce]);
+  // Mientras algo se genera, se consulta el estado cada 8 s (se pausa en segundo plano)
+  useVisibilityInterval(() => void produce('estado'), generating ? 8_000 : null);
 
   if (d.etapas.prompts.estado !== 'aprobada') {
     return (

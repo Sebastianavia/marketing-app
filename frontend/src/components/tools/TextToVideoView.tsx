@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { FeedbackButton } from '@/components/feedback/FeedbackButton';
 import {
   AlertCircle,
@@ -221,16 +222,12 @@ export function TextToVideoView() {
 
   useEffect(() => {
     if (!activeId) return;
-    let alive = true;
-    const run = () => alive && void poll(activeId);
-    const first = setTimeout(run, 0);
-    const timer = setInterval(run, 4000);
-    return () => {
-      alive = false;
-      clearTimeout(first);
-      clearInterval(timer);
-    };
+    const first = setTimeout(() => void poll(activeId), 0);
+    return () => clearTimeout(first);
   }, [activeId, poll]);
+  useVisibilityInterval(() => {
+    if (activeId) void poll(activeId);
+  }, activeId ? 4000 : null);
 
   const persona = images.find((i) => i.id === personaId) ?? images[0];
   // Las tomas de apoyo parten de una foto de producto si hay; si no, solo de la descripción.

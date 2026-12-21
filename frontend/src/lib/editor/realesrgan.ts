@@ -4,7 +4,7 @@ import fsSync from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { toolsRoot } from './claude-toolbox';
+import { toolsRoot } from './tools-paths';
 
 /**
  * Real-ESRGAN (ncnn + Vulkan): escalador de video/imagen con IA que corre en este PC, gratis.

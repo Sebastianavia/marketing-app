@@ -6,7 +6,7 @@ import { getDataDir, writeJsonAtomic } from '@/lib/data/data-dir';
 import { errorMessage } from '@/lib/errors';
 import { sttCost } from '@/config/cost-rates';
 import { resolveMode } from '@/lib/ai/orchestrator';
-import { cancelResume, getResume } from '@/lib/ai/claude-code/quota-resume';
+import { cancelResume, getResume } from '@/lib/ai/claude-code/quota-store';
 import { setMaterialFolder, setTaggedMaterialFolders, validateMaterialFolder, validateTaggedMaterialFolders } from '@/lib/material/material';
 import { keepAwake, releaseAwake } from '@/lib/system/keep-awake';
 import { createEdit, NewEditMetaSchema, VIDEO_EXTENSIONS } from '@/lib/editor/actions';
@@ -15,6 +15,7 @@ import { getProfile } from './profile-store';
 import { probeVideo } from './media';
 import { MAX_PARTS } from './parts';
 import { approvalDecisionMessage } from './paid';
+import { registerBatchApprovalHook } from './batch-hooks';
 import { getEnvSettings } from './python-env';
 import { isTurnActive, sendToClaude, startClaudeFirstPass } from '@/lib/editor/claude-agent';
 import { defaultAppUrl } from '@/lib/ai/claude-code/agent-runner';
@@ -903,3 +904,8 @@ export function kickBatchRunner() {
   if (!state.timer) startBatchRunner();
   setTimeout(() => void tick(), 200);
 }
+
+registerBatchApprovalHook({
+  handlesApproval: batchHandlesApproval,
+  kick: kickBatchRunner,
+});

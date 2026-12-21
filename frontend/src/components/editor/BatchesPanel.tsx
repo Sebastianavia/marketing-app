@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { AlertCircle, ArrowDown, ArrowUp, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Pencil, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { Batch, BatchItemState, BatchPreview } from '@/lib/editor/batch';
@@ -72,12 +73,9 @@ export function BatchesPanel({ perfiles, onOpenEdit }: { perfiles: EditProfile[]
 
   useEffect(() => {
     const first = setTimeout(() => void refresh(), 0);
-    const t = setInterval(() => void refresh(), 5000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(t);
-    };
+    return () => clearTimeout(first);
   }, [refresh]);
+  useVisibilityInterval(() => void refresh(), 5000);
 
   const act = async (id: string, accion: string) => {
     if (accion === 'cancelar' && !window.confirm('¿Cancelar el lote? Los turnos en curso terminan y no empiezan otros.')) return;

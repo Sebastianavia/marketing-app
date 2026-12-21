@@ -17,7 +17,7 @@ import { materialPrompt, type TaggedMaterialFolder, usableMaterialFolder, usable
 import { manualPrompt } from '@/lib/editor/manual';
 import { pythonPackageDirs, toolboxPromptLine } from '@/lib/editor/claude-toolbox';
 import { ClaudeCodeError, acquireClaudeSlot, childEnv, claudeApiKeyEnv, execClaude, hasClaudeApiKey, type ToolUseEvent } from './bridge';
-import { cancelResume, getResume, MAX_AUTO_RESUMES, resumeLabel, scheduleResume } from './quota-resume';
+import { cancelResume, getResume, MAX_AUTO_RESUMES, resumeLabel, scheduleResume } from './quota-store';
 import type { AgentEvent, ClaudeChatMessage, ClaudeChatState, ClaudeChatStep, SandboxMode } from './agent-types';
 
 /**
@@ -138,6 +138,8 @@ export interface AgentSpec {
   usage: { tool: string; description: string };
   /** Se antepone al mensaje si la sesión anterior se perdió. */
   lostSessionNote: string;
+  /** Techo de turnos por ejecución (--max-turns) para proteger la ventana de cupo. */
+  maxTurns?: number;
   /**
    * Skills de video (plugin lulo-video, ver video-skills.ts). `renderTool`: herramienta MCP que
    * renderiza HyperFrames (null = este agente no renderiza); `entregar`: cómo se entrega el video.
@@ -437,6 +439,7 @@ async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionI
   const steps = new Map<string, ClaudeChatStep>();
   let streamed = '';
   let session = { id: o.sessionId, resume: o.resume };
+  let circuitBroken = false;
   try {
     release = await acquireClaudeSlot();
     const mode = sandboxMode();
@@ -500,6 +503,7 @@ async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionI
     const userSettings = await getSettings().catch(() => ({ claudeModel: undefined, claudeEffort: undefined, orchestrator: undefined }));
     const model = process.env.CLAUDE_CODE_MODEL?.trim() || userSettings.claudeModel || CLAUDE_SUBSCRIPTION_MODEL;
     const effort = process.env.CLAUDE_CODE_EFFORT?.trim() || userSettings.claudeEffort || CLAUDE_DEFAULT_EFFORT;
+    const maxTurns = spec.maxTurns ?? (Number(process.env.CLAUDE_CODE_MAX_TURNS) || 40);
     const args = [
       '-p',
       '--output-format', 'stream-json',
@@ -507,6 +511,7 @@ async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionI
       '--include-partial-messages',
       '--model', model,
       '--effort', effort,
+      ...(maxTurns > 0 ? ['--max-turns', String(maxTurns)] : []),
       '--system-prompt-file', systemFile,
       '--mcp-config', mcpFile,
       '--strict-mcp-config',
@@ -546,10 +551,15 @@ async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionI
       PUPPETEER_CACHE_DIR: path.join(dirs.tools, 'cache', 'puppeteer'),
       HYPERFRAMES_NO_TELEMETRY: '1',
       HYPERFRAMES_SKIP_SKILLS: '1',
+      // Lazy-loading de herramientas MCP: evita cargar 72 esquemas (~25k–35k tokens) de golpe
+      ENABLE_TOOL_SEARCH: process.env.ENABLE_TOOL_SEARCH?.trim() || 'auto',
       // Herramientas largas (storyboard, render, edición): que Claude Code no las corte antes
       MCP_TOOL_TIMEOUT: String(40 * 60_000),
       ...(useApiKey ? claudeApiKeyEnv() : {}),
     });
+
+    let consecutiveErrKey = '';
+    let consecutiveErrCount = 0;
 
     const exec = (stdin: string) =>
       execClaude({
@@ -578,6 +588,23 @@ async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionI
           const step = steps.get(e.id);
           if (step && e.isError) step.error = e.text.slice(0, 300);
           emit(turn, { tipo: 'resultado_paso', id: e.id, error: e.isError, resumen: e.text.slice(0, 300) });
+          // Circuit breaker: si la misma herramienta falla 3 veces seguidas con el mismo error, frena para no quemar cupo
+          if (e.isError) {
+            const sig = `${step?.herramienta ?? 'tool'}:${e.text.slice(0, 120).trim()}`;
+            if (sig === consecutiveErrKey) {
+              consecutiveErrCount++;
+              if (consecutiveErrCount >= 3 && !turn.abort.signal.aborted) {
+                circuitBroken = true;
+                turn.abort.abort();
+              }
+            } else {
+              consecutiveErrKey = sig;
+              consecutiveErrCount = 1;
+            }
+          } else {
+            consecutiveErrKey = '';
+            consecutiveErrCount = 0;
+          }
         },
       });
 
@@ -629,7 +656,11 @@ async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionI
     emit(turn, { tipo: 'fin', mensaje: msg });
   } catch (err) {
     const cancelled = turn.abort.signal.aborted;
-    let mensaje = cancelled ? 'Detuviste a Claude.' : errorMessage(err, 'Claude no pudo terminar.');
+    let mensaje = circuitBroken
+      ? 'Se detuvo el turno automáticamente porque una herramienta falló 3 veces seguidas con el mismo error (protección de cupo).'
+      : cancelled
+        ? 'Detuviste a Claude.'
+        : errorMessage(err, 'Claude no pudo terminar.');
     const codigo = err instanceof ClaudeCodeError ? err.reason : undefined;
     // Sin cupo: se apunta para seguir solo cuando se libere
     let reanudarEn: string | undefined;

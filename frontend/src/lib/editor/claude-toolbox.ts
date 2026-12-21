@@ -3,7 +3,8 @@ import { findRealEsrgan } from './realesrgan';
 import fsSync from 'fs';
 import os from 'os';
 import path from 'path';
-import { getDataDir } from '@/lib/data/data-dir';
+import { pythonPackageDirs, toolsRoot } from './tools-paths';
+export { pythonPackageDirs, toolsRoot };
 import { getClaudeCodeStatus } from '@/lib/ai/claude-code/bridge';
 import { HYPERFRAMES_VERSION } from '@/lib/ai/claude-code/code-video';
 import { AGENT_VIDEO_SKILLS } from '@/lib/ai/claude-code/video-skills';
@@ -58,23 +59,6 @@ export interface ClaudeToolbox {
   skills: string[];
   python: { carpetas: Array<{ nombre: string; mb: number }>; paquetes: Array<{ nombre: string; version: string; para?: string; carpeta: string }> };
   programas: Array<{ nombre: string; ruta: string; para: string }>;
-}
-
-export function toolsRoot(): string {
-  return path.join(/*turbopackIgnore: true*/ getDataDir(), 'claude-herramientas');
-}
-
-/** Carpetas de paquetes de Python que Claude ha creado (py, py2, py3…): todas van en PYTHONPATH. */
-export function pythonPackageDirs(root = toolsRoot()): string[] {
-  try {
-    return fsSync
-      .readdirSync(root, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && /^py\d*$/.test(e.name))
-      .map((e) => path.join(/*turbopackIgnore: true*/ root, e.name))
-      .sort();
-  } catch {
-    return [path.join(/*turbopackIgnore: true*/ root, 'py')];
-  }
 }
 
 async function dirMb(dir: string): Promise<number> {

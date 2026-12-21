@@ -89,12 +89,17 @@ export function isClaudeEffortLevel(v: unknown): v is ClaudeEffortLevel {
   return v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max';
 }
 
+/** Nivel de complejidad de una tarea para ruteo inteligente de modelos. */
+export type TaskTier = 'fast' | 'standard' | 'pro';
+
 /**
- * Modelo y esfuerzo de Claude Code por defecto: Opus 5.5 con Esfuerzo Medio.
- * Se pueden cambiar en el selector superior o vía .env.local.
+ * Modelo y esfuerzo de Claude Code por defecto: Sonnet 5.5 con Esfuerzo Medio (multiplica 3×–4×
+ * el cupo por ventana de 5 h frente a Opus; Opus 5.5 sigue disponible en el selector o .env.local).
  */
-export const CLAUDE_SUBSCRIPTION_MODEL: ClaudeModelTier = 'opus';
+export const CLAUDE_SUBSCRIPTION_MODEL: ClaudeModelTier = 'sonnet';
+export const CLAUDE_FAST_MODEL: ClaudeModelTier = 'haiku';
 export const CLAUDE_DEFAULT_EFFORT: ClaudeEffortLevel = 'medium';
+export const CLAUDE_FAST_EFFORT: ClaudeEffortLevel = 'low';
 
 export interface OrchestratorOption {
   mode: OrchestratorMode;

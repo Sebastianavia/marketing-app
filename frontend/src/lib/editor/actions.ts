@@ -28,6 +28,7 @@ import { ACTIVE_STATUSES, type EditPart, type EditProject } from './types';
 import { EDITING_STYLE_MODES, type EditingStyleMode } from './editing-styles';
 import { MAX_PARTS, canvasFor, placeParts, uploadedPartPath } from './parts';
 import { approvalDecisionMessage } from './paid';
+import { notifyBatchApproval } from './batch-hooks';
 
 /** Acciones de la pantalla de Edición (crear, revisar, renderizar, aprobar…). */
 
@@ -438,11 +439,7 @@ async function runOutsideLock(id: string, a: EditAction): Promise<EditProject | 
     });
     // En un lote, el planificador le da el turno cuando haya espacio (lib/editor/batch.ts)
     if (e.loteId) {
-      const lote = await import('./batch');
-      if (await lote.batchHandlesApproval(e.loteId)) {
-        lote.kickBatchRunner();
-        return e;
-      }
+      if (await notifyBatchApproval(e.loteId)) return e;
     }
     // Claude sigue solo con la decisión (si no está trabajando en otra cosa)
     try {

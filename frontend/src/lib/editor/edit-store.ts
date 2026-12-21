@@ -20,11 +20,60 @@ export class EditError extends Error {
 }
 
 const MAX_ACTIVITY = 40;
+const UUID_JSON_RE = /^[a-f0-9-]{36}\.json$/;
+const INDEX_FILENAME = '_edits-index.json';
 
 async function indexDir(): Promise<string> {
   const d = path.join(/*turbopackIgnore: true*/ await ensureDataDir(), 'edits');
   await fs.mkdir(d, { recursive: true });
   return d;
+}
+
+async function summaryIndexPath(): Promise<string> {
+  return path.join(/*turbopackIgnore: true*/ await indexDir(), INDEX_FILENAME);
+}
+
+const gIdx = globalThis as unknown as {
+  __luloEditSummaryCache?: { map: Map<string, EditSummary> | null; lock?: Promise<unknown> };
+};
+const idxState = (gIdx.__luloEditSummaryCache ??= { map: null });
+
+function withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = (idxState.lock ?? Promise.resolve()).then(fn, fn);
+  idxState.lock = run.catch(() => undefined);
+  return run;
+}
+
+async function persistSummaryIndex(map: Map<string, EditSummary>): Promise<void> {
+  const obj = Object.fromEntries(map.entries());
+  await writeJsonAtomic(await summaryIndexPath(), obj).catch(() => undefined);
+}
+
+async function upsertSummaryIndex(p: EditProject): Promise<void> {
+  await withIndexLock(async () => {
+    if (!idxState.map) {
+      const saved = await readJson<Record<string, EditSummary> | null>(await summaryIndexPath(), null);
+      if (saved && typeof saved === 'object') {
+        idxState.map = new Map(Object.entries(saved));
+      } else {
+        idxState.map = new Map();
+      }
+    }
+    idxState.map.set(p.id, summarize(p));
+    await persistSummaryIndex(idxState.map);
+  });
+}
+
+async function removeFromSummaryIndex(id: string): Promise<void> {
+  await withIndexLock(async () => {
+    if (!idxState.map) {
+      const saved = await readJson<Record<string, EditSummary> | null>(await summaryIndexPath(), null);
+      idxState.map = saved && typeof saved === 'object' ? new Map(Object.entries(saved)) : new Map();
+    }
+    if (idxState.map.delete(id)) {
+      await persistSummaryIndex(idxState.map);
+    }
+  });
 }
 
 function safeId(id: string): string {
@@ -70,6 +119,7 @@ export function editFile(p: Pick<EditProject, 'carpeta'>, name: string): string 
 
 export async function saveNewEdit(p: EditProject): Promise<EditProject> {
   await writeJsonAtomic(await indexFile(p.id), p);
+  await upsertSummaryIndex(p);
   return p;
 }
 
@@ -96,6 +146,7 @@ export async function updateEdit<T = void>(id: string, fn: (p: EditProject) => T
     const result = await fn(p);
     p.actualizado = new Date().toISOString();
     await writeJsonAtomic(await indexFile(id), p);
+    await upsertSummaryIndex(p);
     return { edit: p, result };
   } finally {
     release();
@@ -110,13 +161,56 @@ export function logActivity(p: EditProject, msg: string) {
 
 export async function listEdits(): Promise<EditProject[]> {
   const d = await indexDir();
-  const files = (await fs.readdir(d)).filter((f) => f.endsWith('.json'));
+  const files = (await fs.readdir(d)).filter((f) => UUID_JSON_RE.test(f));
   const out: EditProject[] = [];
   for (const f of files) {
     const p = await readJson<EditProject | null>(path.join(/*turbopackIgnore: true*/ d, f), null);
     if (p?.id) out.push(p);
   }
   return out.sort((a, b) => b.creado.localeCompare(a.creado));
+}
+
+/**
+ * Listado ligero para `GET /api/editor/projects`: lee `_edits-index.json` (solo resúmenes) en vez
+ * de parsear todos los JSON completos con transcripciones e historiales de chat. Se auto-reconstruye
+ * si falta el índice o si el número de archivos `<uuid>.json` difiere (p. ej. tras borrar a mano).
+ */
+export async function listEditSummaries(): Promise<EditSummary[]> {
+  const d = await indexDir();
+  const files = (await fs.readdir(d)).filter((f) => UUID_JSON_RE.test(f));
+  const ids = new Set(files.map((f) => f.slice(0, -5)));
+
+  if (!idxState.map) {
+    const saved = await readJson<Record<string, EditSummary> | null>(await summaryIndexPath(), null);
+    if (saved && typeof saved === 'object') {
+      idxState.map = new Map(Object.entries(saved));
+    }
+  }
+
+  let dirty = !idxState.map;
+  const map = idxState.map ?? new Map<string, EditSummary>();
+
+  for (const existingId of [...map.keys()]) {
+    if (!ids.has(existingId)) {
+      map.delete(existingId);
+      dirty = true;
+    }
+  }
+  for (const id of ids) {
+    if (!map.has(id)) {
+      const p = await readJson<EditProject | null>(path.join(/*turbopackIgnore: true*/ d, `${id}.json`), null);
+      if (p?.id) {
+        map.set(p.id, summarize(p));
+        dirty = true;
+      }
+    }
+  }
+
+  idxState.map = map;
+  if (dirty) {
+    await withIndexLock(() => persistSummaryIndex(map));
+  }
+  return [...map.values()].sort((a, b) => b.creado.localeCompare(a.creado));
 }
 
 export function summarize(p: EditProject): EditSummary {
@@ -143,4 +237,5 @@ export async function archiveEdit(id: string): Promise<void> {
   const trash = path.join(/*turbopackIgnore: true*/ await indexDir(), '_papelera');
   await fs.mkdir(trash, { recursive: true });
   await fs.rename(file, path.join(/*turbopackIgnore: true*/ trash, `${id}.json`));
+  await removeFromSummaryIndex(id);
 }

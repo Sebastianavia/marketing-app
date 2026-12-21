@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { AlertCircle, BookOpen, Clapperboard, Loader2, Moon, Music2, Palette, Plus, Sparkles, Stamp, Wrench } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { EditSummary } from '@/lib/editor/types';
@@ -88,13 +89,9 @@ export function VideoEditorView() {
     }
   };
 
-  // La lista se refresca sola mientras haya algo procesándose
+  // La lista se refresca sola mientras haya algo procesándose (se pausa en segundo plano)
   const anyWorking = ediciones.some((e) => ['en_cola', 'transcribiendo', 'analizando', 'renderizando'].includes(e.estado));
-  useEffect(() => {
-    if (!anyWorking || tab !== 'ediciones' || openId) return;
-    const t = setInterval(() => void refreshEdits(), 2500);
-    return () => clearInterval(t);
-  }, [anyWorking, tab, openId, refreshEdits]);
+  useVisibilityInterval(() => void refreshEdits(), anyWorking && tab === 'ediciones' && !openId ? 2500 : null);
 
   if (error) {
     return (

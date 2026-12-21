@@ -502,7 +502,7 @@ export const LULO_BASE_RULES: Array<{ area: string; reglas: string[] }> = [
     area: 'Entrega',
     reglas: [
       'Si el crudo trae dos ganchos (A y B), salen dos archivos (variantes): nunca los dos ganchos en el mismo video.',
-      'Antes de entregar: hoja de fotogramas de TODO el video (≈2 por segundo) y escucha alrededor de cada corte. En la respuesta, di qué comprobaste, cómo y qué NO pudiste comprobar (arriba, no al final).',
+      'Antes de entregar: revisa visualmente con revisar_borrador_visual o hoja_contacto_borrador (1 imagen mosaico 4×3 con timestamps) y escucha alrededor de cada corte. En la respuesta, di qué comprobaste, cómo y qué NO pudiste comprobar (arriba, no al final).',
       'Si una regla no se puede cumplir con el motor, dilo antes de entregar, con el segundo exacto.',
     ],
   },
@@ -514,19 +514,28 @@ export async function manualPrompt(): Promise<string> {
   const { manual } = await loadManual();
   const activas = manual.reglas.filter((r) => r.estado === 'activa');
   const lines: string[] = [];
+  let totalIncluded = 0;
+  const MAX_TOTAL_RULES = 30;
   for (const area of MANUAL_AREAS) {
+    if (totalIncluded >= MAX_TOTAL_RULES) break;
     const rs = activas.filter((r) => r.area === area).sort((a, b) => b.confirmaciones - a.confirmaciones);
     if (!rs.length) continue;
+    const slice = rs.slice(0, Math.min(6, MAX_TOTAL_RULES - totalIncluded));
     lines.push(`${AREA_LABEL[area]}:`);
-    for (const r of rs.slice(0, 12)) lines.push(`- [${r.id}${r.confirmaciones > 1 ? ` · confirmada ${r.confirmaciones}×` : ''}] ${r.regla}${r.porQue ? ` (${r.porQue})` : ''}`);
+    for (const r of slice) {
+      lines.push(`- [${r.id}${r.confirmaciones > 1 ? ` · confirmada ${r.confirmaciones}×` : ''}] ${r.regla}${r.porQue ? ` (${r.porQue})` : ''}`);
+      totalIncluded++;
+    }
   }
+  const omitted = Math.max(0, activas.length - totalIncluded);
+  const moreNote = omitted > 0 ? `\n(+${omitted} reglas adicionales en el manual completo: consulta ver_manual si necesitas detalle de un área específica.)` : '';
   return `
 ## CRITERIO BASE DE LULO (para cualquier video; si la edición es de una marca con estándar, su estándar manda)
 ${baseRulesText()}
 
-## MANUAL DE EDICIÓN LULO (aprendido del feedback del equipo; versión ${manual.version})
+## MANUAL DE EDICIÓN LULO (top ${totalIncluded} reglas aprendidas del equipo; versión ${manual.version})
 Estas reglas salen de lo que el equipo ha pedido en videos anteriores: síguelas por encima de tus preferencias generales (las más confirmadas pesan más). Si el pedido de la persona contradice una regla, manda el pedido.
-${lines.join('\n')}
+${lines.join('\n')}${moreNote}
 
 ## LO QUE PUEDES USAR (radar: recursos disponibles, no obligaciones; elige lo que pida cada video, con equilibrio)
 ${radarText()}`;
