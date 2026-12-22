@@ -14,7 +14,7 @@ import { audioStartOffset, ffmpeg, filterScriptArgs, hasSubtitlesFilter, stageFo
 import { FPS, editIntervals, ensureEnvelope, snapToFrames, type CutReport } from './cuts';
 import { envStatus } from './python-env';
 import { AdvancedUnavailable, runFaces, runMatte, type FaceTrack } from './advanced';
-import { CUT_ZONE_SEC, formatClock, mapClamped, subtitleWords, totalDuration, type KeptInterval } from './timeline';
+import { CUT_ZONE_SEC, formatClock, mapClamped, subtitleWords, totalDuration, type KeptInterval, type SubWord } from './timeline';
 import { editFile } from './edit-store';
 import type { EditProject, QualityCheck } from './types';
 
@@ -141,204 +141,470 @@ function seedFrom(id: string): number {
 
 export type RenderStage = 'base' | 'recorte' | 'composicion' | 'sonido';
 
-async function renderEditInner(
-  p: EditProject,
-  version: number,
-  onProgress?: (pct: number, etapa?: RenderStage, detalle?: string) => void,
-  /** conservarBases: no borra las bases de otros cortes (variantes que comparten carpeta). */
-  opts: { conservarBases?: boolean } = {}
-): Promise<RenderResult> {
-  // Con plan de dirección de Claude, el perfil efectivo es el del plan y no hay reglas mecánicas
-  const perfil = p.direccion ? directedProfile(p.perfil, p.direccion) : p.perfil;
-  // Cortes afinados con el sonido (envolvente del original; se crea la primera vez)
-  await ensureEnvelope(p);
-  const cutReport: CutReport = { sobreVoz: [] };
-  let intervals = editIntervals(p, perfil.ritmo, cutReport);
-  if (!intervals.length) throw new Error('Con los cortes elegidos no queda nada del video. Vuelve a marcar alguna frase para conservar.');
-  // Fase 9 · aire al final: el último tramo sigue con el plano real hasta colaFinal s después de la última palabra
+type RenderProgress = (pct: number, etapa?: RenderStage, detalle?: string) => void;
+
+/** Lo que comparten las etapas de un render: proyecto, perfil efectivo, tamaño, duración y dónde anotar. */
+interface RenderCtx {
+  p: EditProject;
+  perfil: EditProfile;
+  f: (name: string) => string;
+  W: number;
+  H: number;
+  total: number;
+  notas: string[];
+  calidad: QualityCheck[];
+  onProgress?: RenderProgress;
+}
+
+/** Fase 9 · aire al final: el último tramo sigue con el plano real hasta colaFinal s después de la última palabra. */
+function withTailAir(p: EditProject, intervals: KeptInterval[]): { intervals: KeptInterval[]; colaFalta: number } {
   const cola = p.direccion?.colaFinal ?? 0;
-  let colaCorta = false;
-  let colaFalta = 0;
-  if (cola > 0) {
-    const lastWord = Math.max(...p.frases.filter((x) => !x.cortar).flatMap((x) => x.palabras.filter((w) => !w.cortar).map((w) => w.e)));
-    const last = intervals[intervals.length - 1];
-    const want = lastWord + cola;
-    if (want > last.e) {
-      const e = Math.min(p.original.duracion - 0.02, want);
-      colaCorta = e < want - 0.05;
-      colaFalta = colaCorta ? want - e : 0;
-      intervals = snapToFrames([...intervals.slice(0, -1), { ...last, e }]);
+  if (cola <= 0) return { intervals, colaFalta: 0 };
+  const lastWord = Math.max(...p.frases.filter((x) => !x.cortar).flatMap((x) => x.palabras.filter((w) => !w.cortar).map((w) => w.e)));
+  const last = intervals[intervals.length - 1];
+  const want = lastWord + cola;
+  if (want <= last.e) return { intervals, colaFalta: 0 };
+  const e = Math.min(p.original.duracion - 0.02, want);
+  const colaCorta = e < want - 0.05;
+  return { intervals: snapToFrames([...intervals.slice(0, -1), { ...last, e }]), colaFalta: colaCorta ? want - e : 0 };
+}
+
+/** Cortes por palabra en habla seguida: no hay silencio donde cortar y se oye el empalme. */
+function cutsOverVoiceCheck(cutReport: CutReport, intervals: KeptInterval[]): QualityCheck | null {
+  if (!cutReport.sobreVoz.length) return null;
+  const at = [...new Set(cutReport.sobreVoz.map((t) => mapClamped(t, intervals)).filter((t): t is number => t !== null).map((t) => formatClock(t)))];
+  return {
+    ok: false,
+    texto: `${cutReport.sobreVoz.length} corte(s) caen sobre voz sin silencio${at.length ? ` (${at.slice(0, 6).join(', ')})` : ''}: se oye el empalme. Mejor cortar la frase entera o donde haya una pausa.`,
+  };
+}
+
+/** Estabilización (plan de Claude): la base estabilizada pasa a ser la base de todo lo demás. */
+async function stabilizeStage(ctx: RenderCtx, baseKey: string, basePlate: string): Promise<{ key: string; plate: string }> {
+  const { f, W, H, notas, calidad, onProgress, p } = ctx;
+  const est = `plate-${baseKey}e.mp4`;
+  try {
+    if (!fsSync.existsSync(f(est))) {
+      onProgress?.(30, 'base', 'Estabilizando la toma');
+      const how = await stabilizePlate(p.carpeta, basePlate, est, W, H);
+      notas.push(how === 'vidstab' ? 'Toma estabilizada (vidstab, dos pasadas).' : 'Toma estabilizada (deshake; para más calidad instala FFmpeg «full» con vidstab).');
     }
+    return { key: `${baseKey}e`, plate: est };
+  } catch (err) {
+    await fs.rm(f(est), { force: true }).catch(() => undefined);
+    calidad.push({ ok: false, texto: `No se pudo estabilizar (${errorMessage(err)}): va la toma original` });
+    return { key: baseKey, plate: basePlate };
   }
-  const total = totalDuration(intervals);
-  const { width: W, height: H } = formatSize(perfil.formato);
-  const notas: string[] = [];
-  const calidad: QualityCheck[] = [];
-  if (cutReport.sobreVoz.length) {
-    // Cortes por palabra en habla seguida: no hay silencio donde cortar y se oye el empalme
-    const at = [...new Set(cutReport.sobreVoz.map((t) => mapClamped(t, intervals)).filter((t): t is number => t !== null).map((t) => formatClock(t)))];
-    calidad.push({
-      ok: false,
-      texto: `${cutReport.sobreVoz.length} corte(s) caen sobre voz sin silencio${at.length ? ` (${at.slice(0, 6).join(', ')})` : ''}: se oye el empalme. Mejor cortar la frase entera o donde haya una pausa.`,
+}
+
+/** B. Recorte de la persona (solo si hay palabras detrás y está instalado). */
+async function matteStage(ctx: RenderCtx, plate: string, key: string): Promise<string | null> {
+  const { f, W, H, total, notas, calidad, onProgress } = ctx;
+  const status = await envStatus();
+  const prueba = process.env.LULO_MATTE_PRUEBA === '1';
+  if (!status.recorteListo && !prueba) {
+    calidad.push({ ok: null, texto: 'Palabras gigantes DELANTE de ti: para ponerlas detrás instala el recorte en Edición → Herramientas' });
+    return null;
+  }
+  const m = `matte-${key}.mp4`;
+  try {
+    if (!fsSync.existsSync(f(m))) {
+      const frames = Math.round(total * FPS);
+      onProgress?.(31, 'recorte', 'Recortando tu silueta');
+      const r = await runMatte({
+        src: f(plate),
+        out: f(m),
+        w: W,
+        h: H,
+        frames,
+        prueba,
+        onProgress: (done, tot, fps) => {
+          const left = fps > 0 ? Math.max(0, (tot - done) / fps) : 0;
+          onProgress?.(31 + Math.round((done / Math.max(1, tot)) * 34), 'recorte', `Recortando tu silueta · ${done}/${tot} · quedan ~${Math.ceil(left / 60)} min`);
+        },
+      });
+      notas.push(`Recorte con ${r.dispositivo}.`);
+    }
+    return m;
+  } catch (err) {
+    await fs.rm(f(m), { force: true }).catch(() => undefined);
+    const msg = err instanceof AdvancedUnavailable ? err.message : `El recorte falló (${errorMessage(err)})`;
+    calidad.push({ ok: false, texto: `${msg}. Las palabras gigantes van delante.` });
+    return null;
+  }
+}
+
+/** Dónde está la cara (para que gráficos y subtítulos no la tapen). */
+async function facesStage(ctx: RenderCtx, plate: string, key: string, hasGraphics: boolean): Promise<FaceTrack | null> {
+  const { f, W, H, calidad, onProgress } = ctx;
+  const cf = `caras-${key}.json`;
+  try {
+    let faces: FaceTrack | null;
+    if (fsSync.existsSync(f(cf))) faces = JSON.parse(await fs.readFile(f(cf), 'utf-8')) as FaceTrack;
+    else {
+      onProgress?.(65, 'composicion', 'Buscando tu cara');
+      faces = await runFaces({ src: f(plate), out: f(cf), w: W, h: H });
+    }
+    if (!faces && hasGraphics) {
+      calidad.push({ ok: null, texto: 'Instala el detector de caras en Edición → Herramientas para que los gráficos se coloquen siempre debajo de tu barbilla' });
+    }
+    return faces;
+  } catch (err) {
+    calidad.push({ ok: null, texto: `No se pudo detectar tu cara (${errorMessage(err)}): los gráficos van en su posición normal` });
+    return null;
+  }
+}
+
+const zoomedShot = (c: { zoom: number; zoomFinal?: number }) => c.zoom > 1.02 || (c.zoomFinal ?? 1) > 1.02;
+
+/** La pista de persona solo hace falta con efectos de persona, elementos que la siguen o cámara que sigue la cara con zoom. */
+function needsPersonTrack(dir: ResolvedDirection | null): dir is ResolvedDirection {
+  if (!dir) return false;
+  if (dir.persona.length > 0) return true;
+  if (dir.elementos.some((e) => e.seguir || e.detrasDePersona)) return true;
+  return !!dir.camaraSigueCara && dir.camara.some(zoomedShot);
+}
+
+/** Pista de persona (MediaPipe): reencuadre, seguimiento, fondo, clon y persona delante. */
+async function personStage(ctx: RenderCtx, dir: ResolvedDirection, plate: string, key: string): Promise<{ person: PersonTrack | null; personMask: string | null }> {
+  const { p, W, H, total, notas, calidad, onProgress } = ctx;
+  try {
+    onProgress?.(66, 'composicion', 'Siguiendo a la persona');
+    const r = await ensurePersonTrack({
+      carpeta: p.carpeta,
+      plate,
+      key,
+      W,
+      H,
+      frames: Math.round(total * FPS),
+      onProgress: (done, tot) => onProgress?.(66, 'composicion', `Siguiendo a la persona · ${done}/${tot}`),
     });
+    if (r.nueva) notas.push('Pista de persona calculada (cara, manos, pose y máscara).');
+    return { person: r.track, personMask: r.mask };
+  } catch (err) {
+    const msg = err instanceof PersonUnavailable ? err.message : errorMessage(err);
+    const lost = [dir.persona.length ? 'efectos de fondo y clon' : '', dir.elementos.some((e) => e.seguir) ? 'elementos que siguen' : '', dir.elementos.some((e) => e.detrasDePersona) ? 'persona delante de elementos' : ''].filter(Boolean);
+    calidad.push({ ok: lost.length ? false : null, texto: `Sin pista de persona (${msg})${lost.length ? `: sin ${lost.join(', ')}` : ''}. Instala el kit de herramientas de Claude en Edición → Herramientas.` });
+    return { person: null, personMask: null };
   }
-  const f = (name: string) => editFile(p, name);
-  const dir = p.direccion ? resolveDirection(p, p.direccion, intervals, total, await musicDir()) : null;
-  if (p.direccion) notas.push(`Dirigido por Claude: ${describeDirection(p.direccion, p.graficos?.filter((g) => g.activo).length)}.`);
-  // dirigir_edicion copia el texto del gancho a p.gancho: así, si la persona lo cambia en la app, manda su cambio
-  const ganchoTexto = p.gancho;
+}
 
-  // Gráficos y subtítulos
-  const placed = placeGraphics(p, intervals, total);
-  const wantsBehind = perfil.graficos.textoDetras && placed.some((x) => x.g.tipo === 'detras');
-
-  const { key: baseKey, plate: basePlate, voz } = await buildPlate(p, perfil, intervals, onProgress);
-  onProgress?.(30, 'base');
-  // Estabilización (plan de Claude): la base estabilizada pasa a ser la base de todo lo demás
-  let key = baseKey;
-  let plate = basePlate;
-  if (dir?.estabilizar) {
-    const est = `plate-${baseKey}e.mp4`;
-    try {
-      if (!fsSync.existsSync(f(est))) {
-        onProgress?.(30, 'base', 'Estabilizando la toma');
-        const how = await stabilizePlate(p.carpeta, basePlate, est, W, H);
-        notas.push(how === 'vidstab' ? 'Toma estabilizada (vidstab, dos pasadas).' : 'Toma estabilizada (deshake; para más calidad instala FFmpeg «full» con vidstab).');
-      }
-      key = `${baseKey}e`;
-      plate = est;
-    } catch (err) {
-      await fs.rm(f(est), { force: true }).catch(() => undefined);
-      calidad.push({ ok: false, texto: `No se pudo estabilizar (${errorMessage(err)}): va la toma original` });
-    }
-  }
-
-  // ── B. Recorte de la persona (solo si hay palabras detrás y está instalado) ──
-  let matte: string | null = null;
-  if (wantsBehind) {
-    const status = await envStatus();
-    const prueba = process.env.LULO_MATTE_PRUEBA === '1';
-    if (!status.recorteListo && !prueba) {
-      calidad.push({ ok: null, texto: 'Palabras gigantes DELANTE de ti: para ponerlas detrás instala el recorte en Edición → Herramientas' });
-    } else {
-      const m = `matte-${key}.mp4`;
-      try {
-        if (!fsSync.existsSync(f(m))) {
-          const frames = Math.round(total * FPS);
-          onProgress?.(31, 'recorte', 'Recortando tu silueta');
-          const r = await runMatte({
-            src: f(plate),
-            out: f(m),
-            w: W,
-            h: H,
-            frames,
-            prueba,
-            onProgress: (done, tot, fps) => {
-              const left = fps > 0 ? Math.max(0, (tot - done) / fps) : 0;
-              onProgress?.(31 + Math.round((done / Math.max(1, tot)) * 34), 'recorte', `Recortando tu silueta · ${done}/${tot} · quedan ~${Math.ceil(left / 60)} min`);
-            },
-          });
-          notas.push(`Recorte con ${r.dispositivo}.`);
-        }
-        matte = m;
-      } catch (err) {
-        await fs.rm(f(m), { force: true }).catch(() => undefined);
-        const msg = err instanceof AdvancedUnavailable ? err.message : `El recorte falló (${errorMessage(err)})`;
-        calidad.push({ ok: false, texto: `${msg}. Las palabras gigantes van delante.` });
-      }
-    }
-  }
-  // ── Dónde está la cara (para que gráficos y subtítulos no la tapen) ──
+/** Zoom del modo automático (alterno en cortes / acercamiento suave) y zoom máximo que se verá. */
+function zoomParams(perfil: EditProfile, dir: ResolvedDirection | null) {
   const r = perfil.ritmo;
   const factor = 1 + Math.max(0, Math.min(25, r.zoomPct)) / 100;
   const smoothAmount = Math.min(0.06, (r.zoomPct / 100) * 0.5);
   const zoomMax = dir
     ? Math.max(1, ...dir.camara.map((c) => Math.max(c.zoom, c.zoomFinal ?? 1)))
     : (r.zoomEnCortes ? factor : 1) * (r.zoomSuave ? 1 + smoothAmount : 1);
-  const hookOn = perfil.gancho.activo && ganchoTexto.trim().length > 0;
-  let faces: FaceTrack | null = null;
-  if (placed.length || perfil.subtitulos.activo || (dir && dir.camara.length)) {
-    const cf = `caras-${key}.json`;
-    try {
-      if (fsSync.existsSync(f(cf))) faces = JSON.parse(await fs.readFile(f(cf), 'utf-8')) as FaceTrack;
-      else {
-        onProgress?.(65, 'composicion', 'Buscando tu cara');
-        faces = await runFaces({ src: f(plate), out: f(cf), w: W, h: H });
-      }
-      if (!faces && placed.length) {
-        calidad.push({ ok: null, texto: 'Instala el detector de caras en Edición → Herramientas para que los gráficos se coloquen siempre debajo de tu barbilla' });
-      }
-    } catch (err) {
-      faces = null;
-      calidad.push({ ok: null, texto: `No se pudo detectar tu cara (${errorMessage(err)}): los gráficos van en su posición normal` });
-    }
-  }
-  // ── Pista de persona (MediaPipe): reencuadre, seguimiento, fondo, clon y persona delante ──
-  let person: PersonTrack | null = null;
-  let personMask: string | null = null;
-  const needPerson =
-    !!dir &&
-    (dir.persona.length > 0 ||
-      dir.elementos.some((e) => e.seguir || e.detrasDePersona) ||
-      (dir.camaraSigueCara && dir.camara.some((c) => c.zoom > 1.02 || (c.zoomFinal ?? 1) > 1.02)));
-  if (needPerson) {
-    try {
-      onProgress?.(66, 'composicion', 'Siguiendo a la persona');
-      const r = await ensurePersonTrack({
-        carpeta: p.carpeta,
-        plate,
-        key,
-        W,
-        H,
-        frames: Math.round(total * FPS),
-        onProgress: (done, tot) => onProgress?.(66, 'composicion', `Siguiendo a la persona · ${done}/${tot}`),
-      });
-      person = r.track;
-      personMask = r.mask;
-      if (r.nueva) notas.push('Pista de persona calculada (cara, manos, pose y máscara).');
-    } catch (err) {
-      const msg = err instanceof PersonUnavailable ? err.message : errorMessage(err);
-      const lost = [dir!.persona.length ? 'efectos de fondo y clon' : '', dir!.elementos.some((e) => e.seguir) ? 'elementos que siguen' : '', dir!.elementos.some((e) => e.detrasDePersona) ? 'persona delante de elementos' : ''].filter(Boolean);
-      calidad.push({ ok: lost.length ? false : null, texto: `Sin pista de persona (${msg})${lost.length ? `: sin ${lost.join(', ')}` : ''}. Instala el kit de herramientas de Claude en Edición → Herramientas.` });
-    }
-  }
-  // Sin detector de caras (OpenCV) pero con pista de persona: las caras salen de ella
-  if (!faces && person) faces = personFaces(person);
-  onProgress?.(66, 'composicion', 'Gráficos, zoom y subtítulos');
+  return { factor, smoothAmount, zoomMax };
+}
 
-  // ── C. Composición ──
+/** Subtítulos abajo: si la barbilla (con el zoom) llega a la línea de subtítulos, bajan hasta el límite de la zona segura. */
+function subtitleMarginFor(ctx: RenderCtx, faces: FaceTrack | null, zoomMax: number): number | undefined {
+  const { perfil, H, total, calidad } = ctx;
+  const whole = faceWindow(faces, 0, total);
+  if (!whole || !perfil.subtitulos.activo || perfil.subtitulos.posicion !== 'abajo') return undefined;
+  const chin = (whole.chin * H) * zoomMax - H * (zoomMax - 1) * 0.35;
+  const lineTop = H - defaultSubMargin(perfil) - perfil.subtitulos.tamano * 1.3;
+  if (chin <= lineTop - 10) return undefined;
+  calidad.push({ ok: null, texto: 'Estás cerca de la cámara: los subtítulos bajaron para no tapar tu barbilla' });
+  return safeZone(perfil.red, perfil.formato).bottom + 30;
+}
+
+/** Segundo idioma: cada frase conservada (mismo índice que subtitleWords) con su primera y última palabra. */
+function translationLines(p: EditProject, words: SubWord[]) {
+  const t = p.direccion?.segundoIdioma;
+  if (!t?.frases.length) return undefined;
+  const kept = p.frases.filter((x) => !x.cortar && x.palabras.length);
+  const byId = new Map(t.frases.map((x) => [x.id, x.texto.trim()]));
+  const lineas: Array<{ s: number; e: number; texto: string }> = [];
+  kept.forEach((fr, i) => {
+    const texto = byId.get(fr.id);
+    const ws = words.filter((w) => w.frase === i);
+    if (texto && ws.length) lineas.push({ s: ws[0].s, e: ws[ws.length - 1].e, texto });
+  });
+  return { lineas, escala: t.escala, color: t.color };
+}
+
+/** Base de la composición: la toma, con las palabras gigantes detrás de la persona si hay recorte. */
+function baseCompositionGraph(behindOn: boolean, W: number, H: number, total: number, fontsOpt: string): string[] {
+  if (!behindOn) return [`[0:v]format=yuv420p[comp]`];
+  return [
+    `color=c=black@0.0:s=${W}x${H}:r=${FPS}:d=${total.toFixed(3)},format=rgba,subtitles=detras.ass${fontsOpt}:alpha=1[beh]`,
+    `[0:v]split[p1][p2]`,
+    `[p1][beh]overlay=format=auto:shortest=1[pb]`,
+    `[1:v]format=gray,scale=${W}:${H}[m]`,
+    `[p2][m]alphamerge[fg]`,
+    `[pb][fg]overlay=format=auto,format=yuv420p[comp]`,
+  ];
+}
+
+/** Elemento que sigue a la persona: su posición pasa a ser una expresión con la serie del objetivo. */
+function followElement(ctx: RenderCtx, person: PersonTrack, e: ResolvedDirection['elementos'][number]): ResolvedDirection['elementos'][number] {
+  const { W, H, calidad } = ctx;
+  if (!e.seguir) return e;
+  const s = targetSeries(person, e.seguir);
+  if (!s) {
+    calidad.push({ ok: null, texto: `No se ve ${e.seguir.replace('_', ' ')} en ${e.desde.toFixed(1)}–${e.hasta.toFixed(1)} s: el elemento queda fijo` });
+    return e;
+  }
+  const ex = seriesExpr(fitSeries(s.x, e.desde, e.hasta, 40), 't');
+  const ey = seriesExpr(fitSeries(s.y, e.desde, e.hasta, 40), 't');
+  const dx = e.seguirDx ?? 0;
+  const dy = e.seguirDy ?? (e.seguir === 'cara' ? -0.17 : -0.07);
+  if (e.modo === 'capa') {
+    // La capa es de pantalla completa: su punto «ancla» se pega al objetivo (+ desplazamiento)
+    const an = e.seguirAncla ?? { x: 0.5, y: 0.5 };
+    return { ...e, pos: { x: `${W}*(${ex}+${dx.toFixed(4)}-${an.x.toFixed(4)})`, y: `${H}*(${ey}+${dy.toFixed(4)}-${an.y.toFixed(4)})` } };
+  }
+  return { ...e, pos: { x: `${W}*(${ex}+${dx.toFixed(4)})-overlay_w/2`, y: `${H}*(${ey}+${dy.toFixed(4)})-overlay_h/2` } };
+}
+
+interface DirectedScene {
+  dir: ResolvedDirection;
+  intervals: KeptInterval[];
+  plate: string;
+  faces: FaceTrack | null;
+  person: PersonTrack | null;
+  personMask: string | null;
+  firstInput: number;
+}
+
+/**
+ * Plan de Claude: luz → persona (fondo, clon) → elementos «en la escena» → cámara → color →
+ * imágenes/videos → transiciones (todo con sus tiempos). Termina en la etiqueta [zc].
+ */
+async function directedGraph(ctx: RenderCtx, s: DirectedScene): Promise<{ graph: string[]; inputs: string[] }> {
+  const { p, perfil, W, H, total, notas } = ctx;
+  const { dir, intervals, plate, faces, person, personMask } = s;
+  const c: string[] = [];
+  const inputs: string[] = [];
+  let nextInput = s.firstInput;
+  let scene = 'comp';
+  if (dir.igualarLuz) {
+    const tramos = intervals.map((iv) => [iv.out, iv.out + (iv.e - iv.s)] as [number, number]);
+    const lm = matchLightFilter(await lightStats(p.carpeta, plate, tramos).catch(() => []));
+    if (lm.filtro) {
+      c.push(`[${scene}]${lm.filtro}[lit]`);
+      scene = 'lit';
+      notas.push(`Luz y color igualados en ${lm.ajustados} tramo${lm.ajustados === 1 ? '' : 's'}.`);
+    } else notas.push('Luz pareja: no hizo falta igualar.');
+  }
+  // Elementos que siguen a la persona o quedan detrás de ella: van ANTES de la cámara (son parte de la escena)
+  const inScene = (e: (typeof dir.elementos)[number]) => !!person && (!!e.seguir || !!e.detrasDePersona);
+  const preEls = person ? dir.elementos.filter(inScene).map((e) => followElement(ctx, person, e)) : [];
+  const postEls = dir.elementos.filter((e) => !inScene(e));
+  if (person && personMask) {
+    const pfx = personEffectsGraph({ W, H, fps: FPS, total, plateIdx: nextInput, maskIdx: nextInput + 1, firstExtraInput: nextInput + 2, efectos: dir.persona });
+    inputs.push('-i', plate, '-i', personMask, ...pfx.inputs);
+    nextInput += 2 + pfx.inputs.filter((x) => x === '-i').length;
+    c.push(...pfx.build(scene, 'pfx'));
+    if (dir.persona.length) notas.push(`${dir.persona.length} efecto${dir.persona.length === 1 ? '' : 's'} con la persona (${[...new Set(dir.persona.map((x) => x.efecto.replace('_', ' ')))].join(', ')}).`);
+    const pre = elementsFilter(preEls, nextInput, 'pfx', 'pre', perfil, FPS, faceCenter(faces).y);
+    c.push(...pre.graph);
+    inputs.push(...pre.inputs);
+    nextInput += pre.inputs.filter((x) => x === '-i').length;
+    c.push(...pfx.front('pre', 'scn', preEls.filter((e) => e.detrasDePersona).map((e) => [e.desde, e.hasta] as [number, number])));
+    scene = 'scn';
+    if (preEls.some((e) => e.seguir)) notas.push(`${preEls.filter((e) => e.seguir).length} elemento(s) siguen a la persona.`);
+  }
+  // Reencuadre: la cámara sigue la cara en cada momento (suavizado); solo importa donde hay zoom
+  const fs1 = dir.camaraSigueCara ? faceSeries(person, faces) : null;
+  const zoomed = dir.camara.filter(zoomedShot);
+  const za = zoomed.length ? Math.min(...zoomed.map((x) => x.desde)) : 0;
+  const zb = zoomed.length ? Math.max(...zoomed.map((x) => x.hasta)) : 0;
+  const follow = fs1 && zoomed.length ? { x: seriesExpr(fitSeries(fs1.x, za, zb, 60), `(on/${FPS})`), y: seriesExpr(fitSeries(fs1.y, za, zb, 60), `(on/${FPS})`) } : null;
+  const cam = cameraFilter(dir.camara, W, H, FPS, faceCenter(faces), follow, headTopOf(faces));
+  if (follow && cam) notas.push('La cámara sigue tu cara.');
+  const col = colorFilter(dir.color, dir.transiciones);
+  // El color es de la toma (las capturas y fotos quedan con su color); los destellos y glitch, de todo
+  c.push(`[${scene}]${[cam, col.grade].filter(Boolean).join(',') || 'null'}[cam]`);
+  const els = elementsFilter(postEls, nextInput, 'cam', 'elx', perfil, FPS, faceCenter(faces).y);
+  c.push(...els.graph);
+  c.push(`[elx]${col.fx ?? 'null'}[zc]`);
+  inputs.push(...els.inputs);
+  return { graph: c, inputs };
+}
+
+/** Cadena de zoom de un plano del modo automático. */
+function shotZoomChain(len: number, base: number, smooth: boolean, smoothAmount: number, W: number, H: number): string {
+  const frames = Math.max(1, Math.round(len * FPS));
+  if (smooth && len >= 1.2) {
+    // Se escala al doble antes de zoompan: así el acercamiento lento no tiembla
+    return (
+      `scale=${W * 2}:${H * 2},zoompan=z='${base.toFixed(4)}+${smoothAmount.toFixed(4)}*on/${frames}':` +
+      `x='(iw-iw/zoom)/2':y='(ih-ih/zoom)*0.35':d=1:s=${W}x${H}:fps=${FPS},setsar=1`
+    );
+  }
+  if (base > 1.001) {
+    const zw = Math.round((W * base) / 2) * 2;
+    const zh = Math.round((H * base) / 2) * 2;
+    // Con zoom se recorta un poco más arriba del centro: la cara suele estar en el tercio superior
+    return `scale=${zw}:${zh},crop=${W}:${H}:(iw-${W})/2:(ih-${H})*0.35,setsar=1`;
+  }
+  return 'null';
+}
+
+/** Modo automático: zoom alterno en los cortes y/o acercamiento suave continuo (con whoosh en los cambios). Termina en [zc]. */
+function cutZoomGraph(ctx: RenderCtx, intervals: KeptInterval[], zoom: { factor: number; smoothAmount: number }): { graph: string[]; eventos: SfxEvent[] } {
+  const { perfil, W, H } = ctx;
+  const r = perfil.ritmo;
+  const sfx = perfil.sonido;
+  const n = intervals.length;
+  const c: string[] = [n > 1 ? `[comp]split=${n}${intervals.map((_, i) => `[c${i}]`).join('')}` : `[comp]null[c0]`];
+  const eventos: SfxEvent[] = [];
+  let zoomed = false;
+  let lastWhoosh = -10;
+  intervals.forEach((iv, i) => {
+    const len = iv.e - iv.s;
+    if (r.zoomEnCortes && i > 0 && len >= 0.6) {
+      zoomed = !zoomed;
+      // Whoosh 30 ms antes del cambio de plano, como mucho uno cada 2,5 s
+      if (sfx.efectosCortes !== false && iv.out - lastWhoosh >= 2.5 && iv.out > 1) {
+        eventos.push({ tipo: 'whoosh', t: Math.max(0, iv.out - 0.03) });
+        lastWhoosh = iv.out;
+      }
+    }
+    const base = r.zoomEnCortes && zoomed ? zoom.factor : 1;
+    const chain = shotZoomChain(len, base, r.zoomSuave, zoom.smoothAmount, W, H);
+    c.push(`[c${i}]trim=start=${iv.out.toFixed(4)}:end=${(iv.out + len).toFixed(4)},setpts=PTS-STARTPTS,${chain}[z${i}]`);
+  });
+  c.push(`${intervals.map((_, i) => `[z${i}]`).join('')}concat=n=${n}:v=1:a=0[zc]`);
+  return { graph: c, eventos };
+}
+
+/** Barra de progreso (listas) y subtítulos quemados al final de la cadena: [zc] → [vout]. */
+function finishGraph(bar: string | null, burn: boolean, fontsOpt: string): string[] {
+  const subs = (from: string) => (burn ? `[${from}]subtitles=subtitulos.ass${fontsOpt}[vout]` : `[${from}]null[vout]`);
+  return bar ? [`[zc]${bar}[zb]`, subs('zb')] : [subs('zc')];
+}
+
+/** E. Estructura de retención: silencios dramáticos, arranque en frío y bucle (sobre el video montado). Devuelve la duración final. */
+async function structureStage(ctx: RenderCtx, dir: ResolvedDirection | null, out: string): Promise<number> {
+  const { p, f, W, H, total, notas, calidad, onProgress } = ctx;
+  if (!dir || !(dir.pausas.length || dir.arranque || dir.bucle)) return total;
+  onProgress?.(97, 'sonido', 'Estructura: avance, pausas y bucle');
+  const st = await applyStructure({ carpeta: p.carpeta, file: f(out), dir, total, W, H, fps: FPS });
+  notas.push(...st.notas);
+  if (st.bucleParecido !== undefined) {
+    calidad.push({
+      ok: st.bucleParecido >= 0.55,
+      texto: `Bucle: el último plano se parece al primero en un ${Math.round(st.bucleParecido * 100)} %${st.bucleParecido >= 0.55 ? '' : ' (iguala encuadre y zoom del final con los del inicio)'}`,
+    });
+  }
+  return st.duracion;
+}
+
+/** Fase 9 · si el original no tenía plano suficiente para el aire final, el último fotograma se queda quieto. */
+async function freezeTail(ctx: RenderCtx, out: string, version: number, colaFalta: number): Promise<void> {
+  const { p, f, notas } = ctx;
+  const tmp = f(`cola-${version}.mp4`);
+  await ffmpeg({
+    cwd: p.carpeta,
+    args: ['-y', '-hide_banner', '-i', out, '-vf', `tpad=stop_mode=clone:stop_duration=${colaFalta.toFixed(3)}`, '-af', `apad=pad_dur=${colaFalta.toFixed(3)}`, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '320k', '-movflags', '+faststart', tmp],
+    timeoutMs: 10 * 60 * 1000,
+  });
+  await fs.rename(tmp, f(out));
+  notas.push(`Aire final: el original acababa justo tras la última palabra; el último fotograma se queda quieto ${colaFalta.toFixed(1)} s.`);
+}
+
+/** Portada: un fotograma con el gancho en pantalla (o el primer segundo). */
+async function coverFrame(ctx: RenderCtx, out: string, version: number, hookOn: boolean): Promise<string | undefined> {
+  const { p, perfil, total } = ctx;
+  const portada = `portada-v${version}.jpg`;
+  const at = hookOn ? Math.min(perfil.gancho.duracionSeg * 0.6, Math.max(0.1, total - 0.1)) : Math.min(1, total / 2);
+  try {
+    await ffmpeg({ cwd: p.carpeta, args: ['-y', '-hide_banner', '-ss', at.toFixed(2), '-i', out, '-frames:v', '1', '-q:v', '3', portada], timeoutMs: 60_000 });
+    return portada;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Control de calidad del borrador terminado. */
+async function qualityChecks(
+  ctx: RenderCtx,
+  out: string,
+  o: { subs: { lineas: number; cortas: number }; hookOn: boolean; placed: number; faces: boolean; behindOn: boolean; finalDur: number }
+): Promise<void> {
+  const { perfil, f, calidad } = ctx;
+  const loud = await measureLoudness(f(out));
+  if (perfil.ritmo.normalizarAudio) {
+    calidad.unshift(
+      { ok: Math.abs(loud.lufs + 14) <= 1, texto: `Volumen ${loud.lufs.toFixed(1)} LUFS (objetivo −14)` },
+      { ok: loud.tp <= -1, texto: `Pico real ${loud.tp.toFixed(1)} dB (debe quedar por debajo de −1)` }
+    );
+  } else {
+    calidad.unshift({ ok: null, texto: `Volumen ${loud.lufs.toFixed(1)} LUFS (sin igualar: lo tienes apagado en el perfil)` });
+  }
+  const { subs } = o;
+  if (perfil.subtitulos.activo && subs.lineas > 0) {
+    calidad.push({
+      ok: subs.cortas === 0,
+      texto:
+        subs.cortas === 0
+          ? `${subs.lineas} líneas de subtítulo, todas de 0,4 s o más`
+          : `${subs.cortas} de ${subs.lineas} subtítulos duran menos de 0,4 s (hablas muy rápido en esos tramos)`,
+    });
+  }
+  const red = networkInfo(perfil.red);
+  const sz = safeZone(perfil.red, perfil.formato);
+  if (perfil.subtitulos.activo || o.hookOn || o.placed) {
+    calidad.push({ ok: true, texto: `Textos y gráficos fuera de la zona de botones de ${red.label} (${sz.top} px arriba, ${sz.bottom} px abajo, ${sz.right} px a la derecha)` });
+  }
+  if (o.placed) {
+    calidad.push({ ok: true, texto: `${o.placed} gráfico${o.placed === 1 ? '' : 's'}, cada uno en su palabra${o.faces ? ', colocados según dónde está tu cara' : ''}${o.behindOn ? ' · palabras gigantes detrás de ti' : ''}` });
+  }
+  calidad.push({ ok: o.finalDur <= red.maxSeg, texto: `Duración ${o.finalDur.toFixed(1)} s (${red.label} admite hasta ${Math.round(red.maxSeg / 60)} min)` });
+  calidad.push({ ok: null, texto: 'Míralo en el móvil con y sin sonido, y comprueba que nada te tape la cara (también con el zoom)' });
+}
+
+/** Limpieza: intermedios de esta versión y bases de cortes anteriores (la actual se guarda para volver a renderizar rápido). */
+async function cleanupRender(ctx: RenderCtx, videoOnly: string, baseKey: string, conservarBases: boolean): Promise<void> {
+  const { p, f } = ctx;
+  for (const tmp of [videoOnly, 'mezcla.wav', 'master.wav']) await fs.rm(f(tmp), { force: true }).catch(() => undefined);
+  if (conservarBases) return;
+  try {
+    for (const name of await fs.readdir(p.carpeta)) {
+      // Se guardan la base actual (y su versión estabilizada) y la pista de persona de la base en uso
+      if (/^(plate|voz|matte|caras|persona|persona-mask)-[0-9a-f]{10}e?\.(mp4|wav|json)$/.test(name) && !name.includes(baseKey)) await fs.rm(f(name), { force: true });
+    }
+  } catch {
+    // no pasa nada si no se puede limpiar
+  }
+}
+
+type PlacedGraphics = ReturnType<typeof placeGraphics>;
+
+/** C1. Subtítulos, gancho, gráficos y contador en ASS (y la capa de detrás si hay recorte). */
+async function subtitlesStage(
+  ctx: RenderCtx,
+  o: { dir: ResolvedDirection | null; placed: PlacedGraphics; matte: string | null; faces: FaceTrack | null; person: PersonTrack | null; zoomMax: number; hookOn: boolean; ganchoTexto: string; intervals: KeptInterval[] }
+) {
+  const { p, perfil, f, W, H, total, calidad } = ctx;
+  const { dir, placed, matte, faces, person, hookOn } = o;
   const gfx = graphicsEvents(perfil, placed, !!matte, {
     track: faces,
-    zoomMax,
+    zoomMax: o.zoomMax,
     hook: hookOn ? [0, perfil.gancho.duracionSeg] : undefined,
   });
   for (const a of gfx.avisos) calidad.push({ ok: a.includes('no cabían') ? false : null, texto: a });
-
-  // Subtítulos abajo: si tu barbilla (con el zoom) llega a la línea de subtítulos, bajan hasta el límite de la zona segura
-  let subMargin: number | undefined;
-  const whole = faceWindow(faces, 0, total);
-  if (whole && perfil.subtitulos.activo && perfil.subtitulos.posicion === 'abajo') {
-    const chin = (whole.chin * H) * zoomMax - H * (zoomMax - 1) * 0.35;
-    const lineTop = H - defaultSubMargin(perfil) - perfil.subtitulos.tamano * 1.3;
-    if (chin > lineTop - 10) {
-      subMargin = safeZone(perfil.red, perfil.formato).bottom + 30;
-      calidad.push({ ok: null, texto: 'Estás cerca de la cámara: los subtítulos bajaron para no tapar tu barbilla' });
-    }
-  }
+  const subMargin = subtitleMarginFor(ctx, faces, o.zoomMax);
   const style = cardStyle(perfil);
   // Progreso de una lista (barra y contador), con el acento de la paleta
   const progressColor = dir?.progreso?.color ?? perfil.subtitulos.colorResaltado;
   const sz0 = safeZone(perfil.red, perfil.formato);
   const progressCounter = dir?.progreso ? counterEvents(dir.progreso, total, W, sz0.top, sz0.right, progressColor) : [];
-  const words = subtitleWords(p.frases, intervals);
+  const words = subtitleWords(p.frases, o.intervals);
   // Fase 9: subtítulos anclados a la cara (posición «Bajo el mentón»)
   const posicionar = perfil.subtitulos.posicion === 'cara' ? subtitleAnchor({ perfil, dir, faces, person, W, H }) : undefined;
   if (perfil.subtitulos.posicion === 'cara' && perfil.subtitulos.activo && !posicionar) calidad.push({ ok: false, texto: 'Subtítulos «bajo el mentón» sin detección de cara: van abajo. Instala el kit de herramientas de Claude (MediaPipe) en Edición → Herramientas.' });
-  const subs = buildAss({
+  const result = buildAss({
     posicionar,
     perfil,
     words,
-    gancho: ganchoTexto,
+    gancho: o.ganchoTexto,
     resaltar: p.resaltar,
     claves: dir?.palabrasClave,
     centrar: dir?.divididas,
@@ -349,22 +615,9 @@ async function renderEditInner(
     ocultar: [...gfx.hide, ...(dir?.elementos.filter((e) => e.ocultarSubtitulos).map((e) => [e.desde, e.hasta] as [number, number]) ?? [])],
     cardStyle: style,
     marginV: subMargin,
-    traduccion: (() => {
-      const t = p.direccion?.segundoIdioma;
-      if (!t?.frases.length) return undefined;
-      // Índice de cada frase conservada (el mismo que usa subtitleWords) → su primera y última palabra
-      const kept = p.frases.filter((x) => !x.cortar && x.palabras.length);
-      const byId = new Map(t.frases.map((x) => [x.id, x.texto.trim()]));
-      const lineas: Array<{ s: number; e: number; texto: string }> = [];
-      kept.forEach((fr, i) => {
-        const texto = byId.get(fr.id);
-        const ws = words.filter((w) => w.frase === i);
-        if (texto && ws.length) lineas.push({ s: ws[0].s, e: ws[ws.length - 1].e, texto });
-      });
-      return { lineas, escala: t.escala, color: t.color };
-    })(),
+    traduccion: translationLines(p, words),
   });
-  await fs.writeFile(f('subtitulos.ass'), subs.ass, 'utf-8');
+  await fs.writeFile(f('subtitulos.ass'), result.ass, 'utf-8');
   const burn = (perfil.subtitulos.activo && words.length > 0) || hookOn || gfx.front.length > 0 || progressCounter.length > 0 || Boolean(perfil.firma?.activo && perfil.firma.texto.trim());
   const behindOn = !!matte && gfx.behind.length > 0;
   if (behindOn) await fs.writeFile(f('detras.ass'), buildBehindAss(perfil, style, gfx.behind), 'utf-8');
@@ -373,139 +626,102 @@ async function renderEditInner(
   }
   const fonts = burn || behindOn ? await stageFonts(p.carpeta) : null;
   const fontsOpt = fonts ? `:fontsdir=${fonts}` : '';
+  const bar = dir?.progreso ? progressBarFilter(dir.progreso, total, W, sz0.top, progressColor) : null;
+  return { result, words, burn, behindOn, fontsOpt, bar };
+}
 
-  const c: string[] = [];
-  if (behindOn) {
-    c.push(`color=c=black@0.0:s=${W}x${H}:r=${FPS}:d=${total.toFixed(3)},format=rgba,subtitles=detras.ass${fontsOpt}:alpha=1[beh]`);
-    c.push(`[0:v]split[p1][p2]`);
-    c.push(`[p1][beh]overlay=format=auto:shortest=1[pb]`);
-    c.push(`[1:v]format=gray,scale=${W}:${H}[m]`);
-    c.push(`[p2][m]alphamerge[fg]`);
-    c.push(`[pb][fg]overlay=format=auto,format=yuv420p[comp]`);
-  } else {
-    c.push(`[0:v]format=yuv420p[comp]`);
+/** C2. Grafo de video completo ([0:v] → [vout]) y efectos de sonido del modo automático. */
+async function videoGraph(
+  ctx: RenderCtx,
+  o: {
+    dir: ResolvedDirection | null;
+    intervals: KeptInterval[];
+    plate: string;
+    faces: FaceTrack | null;
+    person: PersonTrack | null;
+    personMask: string | null;
+    matte: string | null;
+    zoom: { factor: number; smoothAmount: number };
+    hookOn: boolean;
+    placed: PlacedGraphics;
+    subs: Awaited<ReturnType<typeof subtitlesStage>>;
   }
-
-  // Zoom por plano: alterno en los cortes y/o acercamiento suave continuo
+) {
+  const { perfil, W, H, total } = ctx;
+  const { dir, subs } = o;
+  const c = baseCompositionGraph(subs.behindOn, W, H, total, subs.fontsOpt);
   // Efectos de sonido: cada tipo se puede apagar en el perfil (Sonido)
   const sfx = perfil.sonido;
-  const eventos: SfxEvent[] = hookOn && sfx.efectosGancho !== false ? [{ tipo: 'impacto', t: 0 }] : [];
-  let nextInput = matte ? 2 : 1;
+  const eventos: SfxEvent[] = o.hookOn && sfx.efectosGancho !== false ? [{ tipo: 'impacto', t: 0 }] : [];
   const elementInputs: string[] = [];
   if (dir) {
-    // Plan de Claude: luz → persona (fondo, clon) → elementos «en la escena» → cámara → color →
-    // imágenes/videos → transiciones (todo con sus tiempos)
-    let scene = 'comp';
-    if (dir.igualarLuz) {
-      const tramos = intervals.map((iv) => [iv.out, iv.out + (iv.e - iv.s)] as [number, number]);
-      const lm = matchLightFilter(await lightStats(p.carpeta, plate, tramos).catch(() => []));
-      if (lm.filtro) {
-        c.push(`[${scene}]${lm.filtro}[lit]`);
-        scene = 'lit';
-        notas.push(`Luz y color igualados en ${lm.ajustados} tramo${lm.ajustados === 1 ? '' : 's'}.`);
-      } else notas.push('Luz pareja: no hizo falta igualar.');
-    }
-    // Elementos que siguen a la persona o quedan detrás de ella: van ANTES de la cámara (son parte de la escena)
-    const inScene = (e: (typeof dir.elementos)[number]) => !!person && (!!e.seguir || !!e.detrasDePersona);
-    const preEls = dir.elementos.filter(inScene).map((e) => {
-      if (!e.seguir || !person) return e;
-      const s = targetSeries(person, e.seguir);
-      if (!s) {
-        calidad.push({ ok: null, texto: `No se ve ${e.seguir.replace('_', ' ')} en ${e.desde.toFixed(1)}–${e.hasta.toFixed(1)} s: el elemento queda fijo` });
-        return e;
-      }
-      const ex = seriesExpr(fitSeries(s.x, e.desde, e.hasta, 40), 't');
-      const ey = seriesExpr(fitSeries(s.y, e.desde, e.hasta, 40), 't');
-      const dx = e.seguirDx ?? 0;
-      const dy = e.seguirDy ?? (e.seguir === 'cara' ? -0.17 : -0.07);
-      if (e.modo === 'capa') {
-        // La capa es de pantalla completa: su punto «ancla» se pega al objetivo (+ desplazamiento)
-        const an = e.seguirAncla ?? { x: 0.5, y: 0.5 };
-        return { ...e, pos: { x: `${W}*(${ex}+${dx.toFixed(4)}-${an.x.toFixed(4)})`, y: `${H}*(${ey}+${dy.toFixed(4)}-${an.y.toFixed(4)})` } };
-      }
-      return { ...e, pos: { x: `${W}*(${ex}+${dx.toFixed(4)})-overlay_w/2`, y: `${H}*(${ey}+${dy.toFixed(4)})-overlay_h/2` } };
-    });
-    const postEls = dir.elementos.filter((e) => !inScene(e));
-    if (person && personMask) {
-      const pfx = personEffectsGraph({ W, H, fps: FPS, total, plateIdx: nextInput, maskIdx: nextInput + 1, firstExtraInput: nextInput + 2, efectos: dir.persona });
-      elementInputs.push('-i', plate, '-i', personMask, ...pfx.inputs);
-      nextInput += 2 + pfx.inputs.filter((x) => x === '-i').length;
-      c.push(...pfx.build(scene, 'pfx'));
-      if (dir.persona.length) notas.push(`${dir.persona.length} efecto${dir.persona.length === 1 ? '' : 's'} con la persona (${[...new Set(dir.persona.map((x) => x.efecto.replace('_', ' ')))].join(', ')}).`);
-      const pre = elementsFilter(preEls, nextInput, 'pfx', 'pre', perfil, FPS, faceCenter(faces).y);
-      c.push(...pre.graph);
-      elementInputs.push(...pre.inputs);
-      nextInput += pre.inputs.filter((x) => x === '-i').length;
-      c.push(...pfx.front('pre', 'scn', preEls.filter((e) => e.detrasDePersona).map((e) => [e.desde, e.hasta] as [number, number])));
-      scene = 'scn';
-      if (preEls.some((e) => e.seguir)) notas.push(`${preEls.filter((e) => e.seguir).length} elemento(s) siguen a la persona.`);
-    }
-    // Reencuadre: la cámara sigue la cara en cada momento (suavizado)
-    const fs1 = dir.camaraSigueCara ? faceSeries(person, faces) : null;
-    // Solo importa donde hay zoom (con zoom 1 se ve todo el cuadro)
-    const zoomed = dir.camara.filter((c) => c.zoom > 1.02 || (c.zoomFinal ?? 1) > 1.02);
-    const za = zoomed.length ? Math.min(...zoomed.map((c) => c.desde)) : 0;
-    const zb = zoomed.length ? Math.max(...zoomed.map((c) => c.hasta)) : 0;
-    const follow = fs1 && zoomed.length ? { x: seriesExpr(fitSeries(fs1.x, za, zb, 60), `(on/${FPS})`), y: seriesExpr(fitSeries(fs1.y, za, zb, 60), `(on/${FPS})`) } : null;
-    const cam = cameraFilter(dir.camara, W, H, FPS, faceCenter(faces), follow, headTopOf(faces));
-    if (follow && cam) notas.push('La cámara sigue tu cara.');
-    const col = colorFilter(dir.color, dir.transiciones);
-    // El color es de la toma (las capturas y fotos quedan con su color); los destellos y glitch, de todo
-    c.push(`[${scene}]${[cam, col.grade].filter(Boolean).join(',') || 'null'}[cam]`);
-    const els = elementsFilter(postEls, nextInput, 'cam', 'elx', perfil, FPS, faceCenter(faces).y);
-    c.push(...els.graph);
-    c.push(`[elx]${col.fx ?? 'null'}[zc]`);
-    elementInputs.push(...els.inputs);
-  } else if (r.zoomEnCortes || r.zoomSuave) {
-    const n = intervals.length;
-    c.push(n > 1 ? `[comp]split=${n}${intervals.map((_, i) => `[c${i}]`).join('')}` : `[comp]null[c0]`);
-    let zoomed = false;
-    let lastWhoosh = -10;
-    intervals.forEach((iv, i) => {
-      const len = iv.e - iv.s;
-      if (r.zoomEnCortes && i > 0 && len >= 0.6) {
-        zoomed = !zoomed;
-        // Whoosh 30 ms antes del cambio de plano, como mucho uno cada 2,5 s
-        if (sfx.efectosCortes !== false && iv.out - lastWhoosh >= 2.5 && iv.out > 1) {
-          eventos.push({ tipo: 'whoosh', t: Math.max(0, iv.out - 0.03) });
-          lastWhoosh = iv.out;
-        }
-      }
-      const base = r.zoomEnCortes && zoomed ? factor : 1;
-      const frames = Math.max(1, Math.round(len * FPS));
-      let chain: string;
-      if (r.zoomSuave && len >= 1.2) {
-        // Se escala al doble antes de zoompan: así el acercamiento lento no tiembla
-        chain =
-          `scale=${W * 2}:${H * 2},zoompan=z='${base.toFixed(4)}+${smoothAmount.toFixed(4)}*on/${frames}':` +
-          `x='(iw-iw/zoom)/2':y='(ih-ih/zoom)*0.35':d=1:s=${W}x${H}:fps=${FPS},setsar=1`;
-      } else if (base > 1.001) {
-        const zw = Math.round((W * base) / 2) * 2;
-        const zh = Math.round((H * base) / 2) * 2;
-        // Con zoom se recorta un poco más arriba del centro: la cara suele estar en el tercio superior
-        chain = `scale=${zw}:${zh},crop=${W}:${H}:(iw-${W})/2:(ih-${H})*0.35,setsar=1`;
-      } else {
-        chain = 'null';
-      }
-      c.push(`[c${i}]trim=start=${iv.out.toFixed(4)}:end=${(iv.out + len).toFixed(4)},setpts=PTS-STARTPTS,${chain}[z${i}]`);
-    });
-    c.push(`${intervals.map((_, i) => `[z${i}]`).join('')}concat=n=${n}:v=1:a=0[zc]`);
+    const d = await directedGraph(ctx, { dir, intervals: o.intervals, plate: o.plate, faces: o.faces, person: o.person, personMask: o.personMask, firstInput: o.matte ? 2 : 1 });
+    c.push(...d.graph);
+    elementInputs.push(...d.inputs);
+  } else if (perfil.ritmo.zoomEnCortes || perfil.ritmo.zoomSuave) {
+    const z = cutZoomGraph(ctx, o.intervals, o.zoom);
+    c.push(...z.graph);
+    eventos.push(...z.eventos);
   } else {
     c.push(`[comp]null[zc]`);
   }
   // Barra de progreso (listas) antes de los subtítulos
-  const bar = dir?.progreso ? progressBarFilter(dir.progreso, total, W, sz0.top, progressColor) : null;
-  if (bar) {
-    c.push(`[zc]${bar}[zb]`);
-    c.push(burn ? `[zb]subtitles=subtitulos.ass${fontsOpt}[vout]` : `[zb]null[vout]`);
-  } else {
-    c.push(burn ? `[zc]subtitles=subtitulos.ass${fontsOpt}[vout]` : `[zc]null[vout]`);
-  }
-
+  c.push(...finishGraph(subs.bar, subs.burn, subs.fontsOpt));
   // Efectos en los gráficos: whoosh al entrar una tarjeta, golpe en las palabras gigantes
-  if (sfx.efectosGraficos !== false) for (const x of placed) eventos.push({ tipo: x.g.tipo === 'detras' ? 'impacto' : 'whoosh', t: Math.max(0, x.start - 0.03) });
+  if (sfx.efectosGraficos !== false) for (const x of o.placed) eventos.push({ tipo: x.g.tipo === 'detras' ? 'impacto' : 'whoosh', t: Math.max(0, x.start - 0.03) });
   eventos.sort((a, b) => a.t - b.t);
   const spaced = eventos.filter((e, i) => i === 0 || e.t - eventos[i - 1].t >= 0.8);
+  return { c, elementInputs, spaced };
+}
+
+async function renderEditInner(
+  p: EditProject,
+  version: number,
+  onProgress?: RenderProgress,
+  /** conservarBases: no borra las bases de otros cortes (variantes que comparten carpeta). */
+  opts: { conservarBases?: boolean } = {}
+): Promise<RenderResult> {
+  // Con plan de dirección de Claude, el perfil efectivo es el del plan y no hay reglas mecánicas
+  const perfil = p.direccion ? directedProfile(p.perfil, p.direccion) : p.perfil;
+  // Cortes afinados con el sonido (envolvente del original; se crea la primera vez)
+  await ensureEnvelope(p);
+  const cutReport: CutReport = { sobreVoz: [] };
+  const edited = editIntervals(p, perfil.ritmo, cutReport);
+  if (!edited.length) throw new Error('Con los cortes elegidos no queda nada del video. Vuelve a marcar alguna frase para conservar.');
+  const { intervals, colaFalta } = withTailAir(p, edited);
+  const total = totalDuration(intervals);
+  const { width: W, height: H } = formatSize(perfil.formato);
+  const ctx: RenderCtx = { p, perfil, f: (name) => editFile(p, name), W, H, total, notas: [], calidad: [], onProgress };
+  const { f, notas, calidad } = ctx;
+  const overVoice = cutsOverVoiceCheck(cutReport, intervals);
+  if (overVoice) calidad.push(overVoice);
+  const dir = p.direccion ? resolveDirection(p, p.direccion, intervals, total, await musicDir()) : null;
+  if (p.direccion) notas.push(`Dirigido por Claude: ${describeDirection(p.direccion, p.graficos?.filter((g) => g.activo).length)}.`);
+  // dirigir_edicion copia el texto del gancho a p.gancho: así, si la persona lo cambia en la app, manda su cambio
+  const ganchoTexto = p.gancho;
+
+  // Gráficos y subtítulos
+  const placed = placeGraphics(p, intervals, total);
+  const wantsBehind = perfil.graficos.textoDetras && placed.some((x) => x.g.tipo === 'detras');
+
+  // ── A. Base (y estabilizada si el plan lo pide) ──
+  const { key: baseKey, plate: basePlate, voz } = await buildPlate(p, perfil, intervals, onProgress);
+  onProgress?.(30, 'base');
+  const { key, plate } = dir?.estabilizar ? await stabilizeStage(ctx, baseKey, basePlate) : { key: baseKey, plate: basePlate };
+
+  // ── B. Recorte, cara y pista de persona ──
+  const matte = wantsBehind ? await matteStage(ctx, plate, key) : null;
+  const zoom = zoomParams(perfil, dir);
+  const hookOn = perfil.gancho.activo && ganchoTexto.trim().length > 0;
+  let faces = placed.length || perfil.subtitulos.activo || (dir && dir.camara.length) ? await facesStage(ctx, plate, key, placed.length > 0) : null;
+  const { person, personMask } = needsPersonTrack(dir) ? await personStage(ctx, dir, plate, key) : { person: null, personMask: null };
+  // Sin detector de caras (OpenCV) pero con pista de persona: las caras salen de ella
+  if (!faces && person) faces = personFaces(person);
+  onProgress?.(66, 'composicion', 'Gráficos, zoom y subtítulos');
+
+  // ── C. Composición ──
+  const subs = await subtitlesStage(ctx, { dir, placed, matte, faces, person, zoomMax: zoom.zoomMax, hookOn, ganchoTexto, intervals });
+  const { c, elementInputs, spaced } = await videoGraph(ctx, { dir, intervals, plate, faces, person, personMask, matte, zoom, hookOn, placed, subs });
 
   const videoOnly = 'video-sin-audio.mp4';
   await fs.writeFile(f('filtros.txt'), c.join(';\n'), 'utf-8');
@@ -524,7 +740,7 @@ async function renderEditInner(
 
   // ── D. Sonido ──
   onProgress?.(91, 'sonido', 'Efectos, música y volumen');
-  const audio = await buildFinalAudio({ carpeta: p.carpeta, voz: f(voz), duracion: total, perfil, eventos: dir ? [] : spaced, seed: seedFrom(p.id), direccion: dir, words, silenciar: shortBackgroundZones(p, intervals) });
+  const audio = await buildFinalAudio({ carpeta: p.carpeta, voz: f(voz), duracion: total, perfil, eventos: dir ? [] : spaced, seed: seedFrom(p.id), direccion: dir, words: subs.words, silenciar: shortBackgroundZones(p, intervals) });
   notas.push(...audio.notas);
   const out = `borrador-v${version}.mp4`;
   await ffmpeg({
@@ -533,86 +749,17 @@ async function renderEditInner(
     timeoutMs: 10 * 60 * 1000,
   });
 
-  // ── E. Estructura de retención: silencios dramáticos, arranque en frío y bucle (sobre el video montado) ──
-  let finalDur = total;
-  if (dir && (dir.pausas.length || dir.arranque || dir.bucle)) {
-    onProgress?.(97, 'sonido', 'Estructura: avance, pausas y bucle');
-    const st = await applyStructure({ carpeta: p.carpeta, file: f(out), dir, total, W, H, fps: FPS });
-    finalDur = st.duracion;
-    notas.push(...st.notas);
-    if (st.bucleParecido !== undefined) {
-      calidad.push({
-        ok: st.bucleParecido >= 0.55,
-        texto: `Bucle: el último plano se parece al primero en un ${Math.round(st.bucleParecido * 100)} %${st.bucleParecido >= 0.55 ? '' : ' (iguala encuadre y zoom del final con los del inicio)'}`,
-      });
-    }
-  }
-
-  // Fase 9 · si el original no tenía plano suficiente para el aire final, el último fotograma se queda quieto
+  // ── E. Estructura, aire final, portada, calidad y limpieza ──
+  let finalDur = await structureStage(ctx, dir, out);
   if (colaFalta > 0.05) {
-    const tmp = f(`cola-${version}.mp4`);
-    await ffmpeg({
-      cwd: p.carpeta,
-      args: ['-y', '-hide_banner', '-i', out, '-vf', `tpad=stop_mode=clone:stop_duration=${colaFalta.toFixed(3)}`, '-af', `apad=pad_dur=${colaFalta.toFixed(3)}`, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '320k', '-movflags', '+faststart', tmp],
-      timeoutMs: 10 * 60 * 1000,
-    });
-    await fs.rename(tmp, f(out));
+    await freezeTail(ctx, out, version, colaFalta);
     finalDur += colaFalta;
-    notas.push(`Aire final: el original acababa justo tras la última palabra; el último fotograma se queda quieto ${colaFalta.toFixed(1)} s.`);
   }
+  const portada = await coverFrame(ctx, out, version, hookOn);
+  await qualityChecks(ctx, out, { subs: subs.result, hookOn, placed: placed.length, faces: !!faces, behindOn: subs.behindOn, finalDur });
+  await cleanupRender(ctx, videoOnly, baseKey, !!opts.conservarBases);
 
-  // Portada: un fotograma con el gancho en pantalla (o el primer segundo)
-  const portada = `portada-v${version}.jpg`;
-  const at = hookOn ? Math.min(perfil.gancho.duracionSeg * 0.6, Math.max(0.1, total - 0.1)) : Math.min(1, total / 2);
-  let portadaOk = true;
-  try {
-    await ffmpeg({ cwd: p.carpeta, args: ['-y', '-hide_banner', '-ss', at.toFixed(2), '-i', out, '-frames:v', '1', '-q:v', '3', portada], timeoutMs: 60_000 });
-  } catch {
-    portadaOk = false;
-  }
-
-  // Control de calidad
-  const loud = await measureLoudness(f(out));
-  if (perfil.ritmo.normalizarAudio) {
-    calidad.unshift(
-      { ok: Math.abs(loud.lufs + 14) <= 1, texto: `Volumen ${loud.lufs.toFixed(1)} LUFS (objetivo −14)` },
-      { ok: loud.tp <= -1, texto: `Pico real ${loud.tp.toFixed(1)} dB (debe quedar por debajo de −1)` }
-    );
-  } else {
-    calidad.unshift({ ok: null, texto: `Volumen ${loud.lufs.toFixed(1)} LUFS (sin igualar: lo tienes apagado en el perfil)` });
-  }
-  if (perfil.subtitulos.activo && subs.lineas > 0) {
-    calidad.push({
-      ok: subs.cortas === 0,
-      texto:
-        subs.cortas === 0
-          ? `${subs.lineas} líneas de subtítulo, todas de 0,4 s o más`
-          : `${subs.cortas} de ${subs.lineas} subtítulos duran menos de 0,4 s (hablas muy rápido en esos tramos)`,
-    });
-  }
-  const red = networkInfo(perfil.red);
-  const sz = safeZone(perfil.red, perfil.formato);
-  if (perfil.subtitulos.activo || hookOn || placed.length) {
-    calidad.push({ ok: true, texto: `Textos y gráficos fuera de la zona de botones de ${red.label} (${sz.top} px arriba, ${sz.bottom} px abajo, ${sz.right} px a la derecha)` });
-  }
-  if (placed.length) {
-    calidad.push({ ok: true, texto: `${placed.length} gráfico${placed.length === 1 ? '' : 's'}, cada uno en su palabra${faces ? ', colocados según dónde está tu cara' : ''}${behindOn ? ' · palabras gigantes detrás de ti' : ''}` });
-  }
-  calidad.push({ ok: finalDur <= red.maxSeg, texto: `Duración ${finalDur.toFixed(1)} s (${red.label} admite hasta ${Math.round(red.maxSeg / 60)} min)` });
-  calidad.push({ ok: null, texto: 'Míralo en el móvil con y sin sonido, y comprueba que nada te tape la cara (también con el zoom)' });
-
-  // Limpieza: intermedios de esta versión y bases de cortes anteriores (la actual se guarda para volver a renderizar rápido)
-  for (const tmp of [videoOnly, 'mezcla.wav', 'master.wav']) await fs.rm(f(tmp), { force: true }).catch(() => undefined);
-  try {
-    for (const name of opts.conservarBases ? [] : await fs.readdir(p.carpeta)) {
-      // Se guardan la base actual (y su versión estabilizada) y la pista de persona de la base en uso
-      if (/^(plate|voz|matte|caras|persona|persona-mask)-[0-9a-f]{10}e?\.(mp4|wav|json)$/.test(name) && !name.includes(baseKey)) await fs.rm(f(name), { force: true });
-    }
-  } catch {
-    // no pasa nada si no se puede limpiar
-  }
-
-  return { archivo: out, duracion: finalDur, portada: portadaOk ? portada : undefined, calidad, notas };
+  return { archivo: out, duracion: finalDur, portada, calidad, notas };
 }
 
 /** Fase 8: zonas de voz ajena cortas (no se cortan) que caen dentro de lo conservado, en tiempos del video. */
