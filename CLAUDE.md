@@ -39,7 +39,7 @@ node .agents/skills/archify/bin/archify.mjs code-analysis check . --config .arch
    - System prompt ordenado **estático → semi-estático → dinámico** al final para maximizar el hit rate del Prompt Cache.
    - Para revisión visual usar `hoja_contacto_borrador` / `revisar_borrador_visual` (1 imagen mosaico 4×3) en vez de leer decenas de frames sueltos.
 3. **Ruteo de modelos (`config/llm-models.ts`, `lib/ai/orchestrator.ts`):**
-   - Edición diaria/lotes: **Sonnet** por defecto (`CLAUDE_SUBSCRIPTION_MODEL = 'sonnet'`), **Opus** opcional en selector/env.
+   - Edición de video / dirección creativa: **Opus 5.5** por defecto (`CLAUDE_SUBSCRIPTION_MODEL = 'opus'`), manteniendo el resto de ahorros de tokens (lazy-loading MCP, Prompt Caching y Contact Sheet 4×3).
    - Tareas ligeras (`taskTier: 'fast'`): **Gemini Flash ($0)** o **Haiku (`low`)**.
    - OpenRouter Anthropic usa `cacheControl: { type: 'ephemeral' }`.
 4. **Dirección de dependencias (verificada por Archify):**

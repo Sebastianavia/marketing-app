@@ -93,10 +93,11 @@ export function isClaudeEffortLevel(v: unknown): v is ClaudeEffortLevel {
 export type TaskTier = 'fast' | 'standard' | 'pro';
 
 /**
- * Modelo y esfuerzo de Claude Code por defecto: Sonnet 5.5 con Esfuerzo Medio (multiplica 3×–4×
- * el cupo por ventana de 5 h frente a Opus; Opus 5.5 sigue disponible en el selector o .env.local).
+ * Modelo y esfuerzo de Claude Code por defecto: Opus 5.5 con Esfuerzo Medio para edición de video
+ * y dirección creativa (máxima calidad). Las tareas ligeras (`taskTier: 'fast'`) siguen usando
+ * Haiku 5.5 / Gemini Flash ($0) junto con lazy-loading MCP, Prompt Caching y Contact Sheet 4×3.
  */
-export const CLAUDE_SUBSCRIPTION_MODEL: ClaudeModelTier = 'sonnet';
+export const CLAUDE_SUBSCRIPTION_MODEL: ClaudeModelTier = 'opus';
 export const CLAUDE_FAST_MODEL: ClaudeModelTier = 'haiku';
 export const CLAUDE_DEFAULT_EFFORT: ClaudeEffortLevel = 'medium';
 export const CLAUDE_FAST_EFFORT: ClaudeEffortLevel = 'low';

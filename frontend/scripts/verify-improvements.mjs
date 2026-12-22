@@ -29,9 +29,9 @@ async function test(name, fn) {
 
 console.log('\n=== Verificación Plan Maestro Lulo Studio ===\n');
 
-await test('1. Ruteo de modelos: Sonnet por defecto + Haiku para tareas rápidas', () => {
+await test('1. Ruteo de modelos: Opus por defecto para edición + Haiku para tareas rápidas', () => {
   const txt = fs.readFileSync(path.join(src, 'config/llm-models.ts'), 'utf8');
-  assert.match(txt, /CLAUDE_SUBSCRIPTION_MODEL:\s*ClaudeModelTier\s*=\s*'sonnet'/);
+  assert.match(txt, /CLAUDE_SUBSCRIPTION_MODEL:\s*ClaudeModelTier\s*=\s*'opus'/);
   assert.match(txt, /CLAUDE_FAST_MODEL:\s*ClaudeModelTier\s*=\s*'haiku'/);
   assert.match(txt, /export type TaskTier = 'fast' \| 'standard' \| 'pro'/);
 });
