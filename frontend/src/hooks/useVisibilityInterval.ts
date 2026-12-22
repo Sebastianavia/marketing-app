@@ -13,7 +13,10 @@ export function useVisibilityInterval(
   options: { refreshOnVisible?: boolean } = {}
 ) {
   const savedCallback = useRef(callback);
-  savedCallback.current = callback;
+  // Siempre la última versión del callback (se actualiza tras cada render, no durante)
+  useEffect(() => {
+    savedCallback.current = callback;
+  });
   const refreshOnVisible = options.refreshOnVisible ?? true;
 
   useEffect(() => {

@@ -100,10 +100,14 @@ export function FeedbackButton({ fuente, className = '' }: { fuente: FeedbackSou
   const formOpen = Boolean(form);
   useEffect(() => {
     if (!formOpen) return;
-    void loadCarpetas();
+    // Un tick después de abrir: la carga cambia estado y no debe hacerlo dentro del efecto
+    const t = setTimeout(() => void loadCarpetas(), 0);
     const onFocus = () => void loadCarpetas();
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [formOpen, loadCarpetas]);
 
   const refresh = useCallback(async () => {
