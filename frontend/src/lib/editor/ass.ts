@@ -126,29 +126,23 @@ function mergeShort(chunks: SubWord[][], max: number): SubWord[][] {
   return out;
 }
 
-export function buildAss({ perfil, words: allWords, gancho, resaltar, duracionFinal, graficos = [], ocultar = [], cardStyle, marginV: marginOverride, claves = [], centrar = [], sombra, traduccion, posicionar }: AssInput): AssResult {
-  const words = ocultar.length ? allWords.filter((w) => !ocultar.some(([a, b]) => w.s >= a - 0.05 && w.s < b)) : allWords;
-  const { width, height } = formatSize(perfil.formato);
-  const sub = perfil.subtitulos;
-  const hook = perfil.gancho;
-  const font = sub.fuente.replace(/,/g, ' ');
+type SubStyle = EditProfile['subtitulos'];
 
-  const safe = safeZone(perfil.red, perfil.formato);
-  const alignment = sub.posicion === 'arriba' ? 8 : sub.posicion === 'centro' ? 5 : 2;
-  // Abajo: por encima de los botones de la red (y a la altura del pecho). Arriba: debajo de la barra de la red.
-  const marginV = marginOverride ??
-    (sub.posicion === 'abajo' || sub.posicion === 'cara'
-      ? Math.max(Math.round(height * 0.2), safe.bottom + 40)
-      : sub.posicion === 'arriba'
-        ? Math.max(Math.round(height * 0.17), safe.top + 40)
-        : 0);
-  const marginL = 80;
-  const marginR = Math.max(80, safe.right + 20);
+/** Margen vertical de los subtítulos según la posición. Abajo: por encima de los botones de la red. Arriba: debajo de su barra. */
+function subMarginFor(sub: SubStyle, height: number, safe: ReturnType<typeof safeZone>): number {
+  if (sub.posicion === 'abajo' || sub.posicion === 'cara') return Math.max(Math.round(height * 0.2), safe.bottom + 40);
+  if (sub.posicion === 'arriba') return Math.max(Math.round(height * 0.17), safe.top + 40);
+  return 0;
+}
+
+/** Estilo «Sub» de los subtítulos (caja o borde, sombra, alineación y márgenes). */
+function subStyleLine(sub: SubStyle, font: string, sombra: AssInput['sombra'], m: { alignment: number; marginL: number; marginR: number; marginV: number }): string {
   // En «caja en la palabra» el bloque va solo detrás de la palabra activa (no en toda la línea)
   const box = sub.caja && sub.estilo !== 'caja_activa';
   // Opacidad de la caja (100 % = opaca). En ASS el alfa va de 0 (opaco) a 255 (transparente).
   const boxAlpha = Math.round(255 * (1 - Math.max(30, Math.min(100, sub.opacidadCaja ?? 100)) / 100));
-  const subStyle = [
+  const shadowPx = sombra ? sombra.px : sub.grosorBorde > 0 ? 2 : 0;
+  return [
     'Sub',
     font,
     sub.tamano,
@@ -159,15 +153,18 @@ export function buildAss({ perfil, words: allWords, gancho, resaltar, duracionFi
     -1, 0, 0, 0, 100, 100, 0, 0,
     box ? 3 : 1,
     box ? Math.round(sub.tamano * 0.22) : sub.grosorBorde,
-    box ? 0 : sombra ? sombra.px : sub.grosorBorde > 0 ? 2 : 0,
-    alignment,
-    marginL, marginR, marginV, 1,
+    box ? 0 : shadowPx,
+    m.alignment,
+    m.marginL, m.marginR, m.marginV, 1,
   ].join(',');
+}
 
-  // El gancho va arriba; si los subtítulos ya están arriba, va abajo para no taparse.
-  const hookAlign = sub.posicion === 'arriba' ? 2 : 8;
+/** Estilo «Hook» del gancho: arriba; si los subtítulos ya están arriba, abajo para no taparse. */
+function hookStyleLine(perfil: EditProfile, font: string, height: number, safe: ReturnType<typeof safeZone>): string {
+  const hook = perfil.gancho;
+  const hookAlign = perfil.subtitulos.posicion === 'arriba' ? 2 : 8;
   const hookFont = (hook.fuente?.trim() || font).replace(/,/g, ' ');
-  const hookStyle = [
+  return [
     'Hook',
     hookFont,
     hook.tamano,
@@ -180,14 +177,13 @@ export function buildAss({ perfil, words: allWords, gancho, resaltar, duracionFi
     hookAlign,
     90, Math.max(90, safe.right + 20), hookAlign === 8 ? Math.max(Math.round(height * 0.11), safe.top + 30) : Math.max(Math.round(height * 0.2), safe.bottom + 40), 1,
   ].join(',');
+}
 
+/** Palabras clave: las del plan (con su color, tamaño y efecto; con t, solo esa aparición) y las de «resaltar». */
+function keywordResolver(claves: KeywordStyle[], resaltar: string[]) {
   const keySet = new Set(resaltar.map(normalizeWord).filter(Boolean));
-  const hi = `{\\1c${assColor(sub.colorResaltado)}&}`;
-  const ks = Math.round(Math.max(100, Math.min(250, sub.escalaClave ?? 130)));
-  const label = (t: string) => escapeText(sub.mayusculas ? t.toLocaleUpperCase('es') : t);
-  // Palabras clave: las del plan (con su color, tamaño y efecto; con t, solo esa aparición) y las de «resaltar»
   const planKeys = claves.map((c) => ({ ...c, n: normalizeWord(c.palabra) })).filter((c) => c.n);
-  const keyInfo = (w: { t: string; s: number }): KeywordStyle | null => {
+  return (w: { t: string; s: number }): KeywordStyle | null => {
     const n = normalizeWord(w.t);
     if (!n) return null;
     const exact = planKeys.find((c) => c.n === n && c.t !== undefined && Math.abs(c.t - w.s) < 0.4);
@@ -195,154 +191,224 @@ export function buildAss({ perfil, words: allWords, gancho, resaltar, duracionFi
     if (any) return any;
     return keySet.has(n) ? { palabra: w.t, efecto: 'ninguno' } : null;
   };
-  /** Etiquetas de una palabra clave; `animar` = la palabra empieza en este evento (el efecto se dispara). */
-  const keyTag = (k: KeywordStyle, animar: boolean) => {
-    const sc = Math.round(Math.max(100, Math.min(250, k.escala ?? ks)));
-    const col = `\\1c${assColor(k.color ?? sub.colorResaltado)}&`;
-    const big = (f: number) => `\\fscx${Math.round(sc * f)}\\fscy${Math.round(sc * f)}`;
-    if (!animar || k.efecto === 'ninguno') return `{${col}${big(1)}}`;
-    switch (k.efecto) {
-      case 'rebote':
-        return `{${col}${big(0.7)}\\t(0,90,${big(1.15)})\\t(90,170,${big(1)})}`;
-      case 'crecer':
-        return `{${col}${big(0.55)}\\t(0,200,${big(1)})}`;
-      case 'sacudida':
-        return `{${col}${big(1)}\\t(0,50,\\frz7)\\t(50,100,\\frz-7)\\t(100,150,\\frz4)\\t(150,200,\\frz0)}`;
-      case 'brillo': {
-        const b = Math.max(2, sub.grosorBorde);
-        return `{${col}${big(1)}\\3c${assColor(k.color ?? sub.colorResaltado)}&\\bord${b}\\t(0,150,\\bord${b + 7}\\blur4)\\t(150,380,\\bord${b}\\blur0)}`;
-      }
-    }
-  };
+}
 
-  const events: string[] = [];
-  // Con pantalla dividida, los subtítulos van al centro (sobre la unión de las dos mitades)
-  const center = `{\\an5\\pos(${Math.round(width / 2)},${Math.round(height / 2)})}`;
-  // Anclados a la cara: la posición se calcula al empezar cada línea y vale para toda la línea
-  let linePos: { x: number; y: number } | null = null;
-  // Sombra suave (desenfoque ~8 px, 60 %): una copia negra desenfocada en la capa de abajo; el texto va encima
-  const soft = !!sub.sombraSuave;
-  const SHADOW_TAGS = '\\1c&H000000&\\3c&H000000&\\alpha&H66&\\bord2\\shad0\\blur8';
-  // {\r} vuelve al estilo (marfil): en la copia de sombra se vuelve a poner negro desenfocado
-  const shadowOf = (text: string) =>
-    `{${SHADOW_TAGS}}${text
-      .replace(/\\[13]c&H[0-9A-Fa-f]+&/g, '')
-      .replace(/\\bord[\d.]+/g, '')
-      .replace(/\{\\r\}/g, `{\\r${SHADOW_TAGS}}`)}`;
-  const add = (start: number, end: number, style: string, text: string) => {
+/** Etiquetas de una palabra clave; `animar` = la palabra empieza en este evento (el efecto se dispara). */
+function keywordTag(sub: SubStyle, k: KeywordStyle, animar: boolean): string {
+  const ks = Math.round(Math.max(100, Math.min(250, sub.escalaClave ?? 130)));
+  const sc = Math.round(Math.max(100, Math.min(250, k.escala ?? ks)));
+  const col = `\\1c${assColor(k.color ?? sub.colorResaltado)}&`;
+  const big = (f: number) => `\\fscx${Math.round(sc * f)}\\fscy${Math.round(sc * f)}`;
+  if (!animar || k.efecto === 'ninguno') return `{${col}${big(1)}}`;
+  switch (k.efecto) {
+    case 'rebote':
+      return `{${col}${big(0.7)}\\t(0,90,${big(1.15)})\\t(90,170,${big(1)})}`;
+    case 'crecer':
+      return `{${col}${big(0.55)}\\t(0,200,${big(1)})}`;
+    case 'sacudida':
+      return `{${col}${big(1)}\\t(0,50,\\frz7)\\t(50,100,\\frz-7)\\t(100,150,\\frz4)\\t(150,200,\\frz0)}`;
+    case 'brillo': {
+      const b = Math.max(2, sub.grosorBorde);
+      return `{${col}${big(1)}\\3c${assColor(k.color ?? sub.colorResaltado)}&\\bord${b}\\t(0,150,\\bord${b + 7}\\blur4)\\t(150,380,\\bord${b}\\blur0)}`;
+    }
+  }
+}
+
+// Sombra suave (desenfoque ~8 px, 60 %): una copia negra desenfocada en la capa de abajo; el texto va encima
+const SHADOW_TAGS = '\\1c&H000000&\\3c&H000000&\\alpha&H66&\\bord2\\shad0\\blur8';
+// {\r} vuelve al estilo (marfil): en la copia de sombra se vuelve a poner negro desenfocado
+const shadowOf = (text: string) =>
+  `{${SHADOW_TAGS}}${text
+    .replace(/\\[13]c&H[0-9A-Fa-f]+&/g, '')
+    .replace(/\\bord[\d.]+/g, '')
+    .replace(/\{\\r\}/g, `{\\r${SHADOW_TAGS}}`)}`;
+
+/** Lista de eventos «Dialogue» con la posición de la línea (cara, centro en pantalla dividida) y la sombra suave. */
+class AssEvents {
+  readonly events: string[] = [];
+  /** Anclados a la cara: la posición se calcula al empezar cada línea y vale para toda la línea. */
+  linePos: { x: number; y: number } | null = null;
+  constructor(
+    private readonly center: string,
+    private readonly centrar: Array<[number, number]>,
+    private readonly soft: boolean
+  ) {}
+
+  add(start: number, end: number, style: string, text: string) {
     if (end - start < 0.03) return;
-    const centered = style === 'Sub' && !linePos && centrar.some(([a, b]) => start >= a - 0.05 && start < b);
-    const pos = style === 'Sub' && linePos ? `{\\an8\\pos(${Math.round(linePos.x)},${Math.round(linePos.y)})}` : centered ? center : '';
-    if (style === 'Sub' && soft) {
-      events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${style},,0,0,0,,${pos}${shadowOf(text)}`);
-      events.push(`Dialogue: 1,${assTime(start)},${assTime(end)},${style},,0,0,0,,${pos}{\\shad0}${text}`);
+    const linePos = this.linePos;
+    const centered = style === 'Sub' && !linePos && this.centrar.some(([a, b]) => start >= a - 0.05 && start < b);
+    const pos = style === 'Sub' && linePos ? `{\\an8\\pos(${Math.round(linePos.x)},${Math.round(linePos.y)})}` : centered ? this.center : '';
+    if (style === 'Sub' && this.soft) {
+      this.events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${style},,0,0,0,,${pos}${shadowOf(text)}`);
+      this.events.push(`Dialogue: 1,${assTime(start)},${assTime(end)},${style},,0,0,0,,${pos}{\\shad0}${text}`);
       return;
     }
-    events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${style},,0,0,0,,${pos}${text}`);
-  };
-  const lineSpans: number[] = [];
-
-  if (sub.activo && words.length) {
-    const max = sub.estilo === 'palabra' ? 1 : sub.palabrasPorLinea;
-    const activeBox = `{\\1c${assColor(textOn(sub.colorResaltado))}&\\3c${assColor(sub.colorResaltado)}&\\bord${Math.max(6, Math.round(sub.tamano * 0.26))}\\shad0}`;
-    const chunks = mergeShort(chunkWords(words, max), max);
-    chunks.forEach((chunk, ci) => {
-      const nextStart = chunks[ci + 1]?.[0]?.s ?? duracionFinal;
-      // Cola de 0,35 s y mínimo de 0,4 s, sin pisar la línea siguiente
-      const chunkEnd = Math.min(nextStart, Math.max(chunk[chunk.length - 1].e + 0.35, chunk[0].s + MIN_CAPTION_SEC), duracionFinal);
-      lineSpans.push(chunkEnd - chunk[0].s);
-      linePos = posicionar ? posicionar(chunk[0].s) : null;
-
-      if (sub.estilo === 'karaoke' || sub.estilo === 'caja_activa') {
-        chunk.forEach((w, j) => {
-          const start = w.s;
-          const end = j < chunk.length - 1 ? chunk[j + 1].s : chunkEnd;
-          const text = chunk
-            .map((x, k) => {
-              const key = keyInfo(x);
-              if (sub.estilo === 'caja_activa' && k === j) return `${activeBox}${key ? keyTag(key, true).replace(/\\1c[^\\}]+/, '') : ''}${label(x.t)}{\\r}`;
-              if (key) return `${keyTag(key, k === j)}${label(x.t)}{\\r}`;
-              return k === j ? `${hi}{\\fscx108\\fscy108}${label(x.t)}{\\r}` : label(x.t);
-            })
-            .join(' ');
-          add(start, end, 'Sub', text);
-        });
-      } else if (sub.estilo === 'pop') {
-        // Cada palabra aparece cuando se dice, con rebote; las que faltan ocupan su sitio invisibles
-        chunk.forEach((w, j) => {
-          const start = w.s;
-          const end = j < chunk.length - 1 ? chunk[j + 1].s : chunkEnd;
-          const text = chunk
-            .map((x, k) => {
-              if (k > j) return `{\\alpha&HFF&}${label(x.t)}{\\r}`;
-              const key = keyInfo(x);
-              if (key) return `${keyTag(key, k === j)}${label(x.t)}{\\r}`;
-              return k === j ? `{\\fscx70\\fscy70\\t(0,80,\\fscx112\\fscy112)\\t(80,150,\\fscx100\\fscy100)}${label(x.t)}{\\r}` : label(x.t);
-            })
-            .join(' ');
-          add(start, end, 'Sub', text);
-        });
-      } else if (sub.estilo === 'palabra') {
-        // Palabra a palabra (si una dura menos de 0,4 s, se junta con la siguiente)
-        const w = chunk[0];
-        const key = chunk.map((x) => keyInfo(x)).find(Boolean) ?? null;
-        if (key) {
-          add(w.s, Math.max(chunkEnd, w.s + 0.12), 'Sub', chunk.map((x) => `${keyTag(keyInfo(x) ?? key, true)}${label(x.t)}{\\r}`).join(' '));
-        } else {
-          const text = chunk.map((x) => label(x.t)).join(' ');
-          add(w.s, Math.max(chunkEnd, w.s + 0.12), 'Sub', `{\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)}${text}`);
-        }
-      } else {
-        const text = chunk.map((x) => {
-          const key = keyInfo(x);
-          return key ? `${keyTag(key, false)}${label(x.t)}{\\r}` : label(x.t);
-        }).join(' ');
-        add(chunk[0].s, chunkEnd, 'Sub', text);
-      }
-    });
+    this.events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${style},,0,0,0,,${pos}${text}`);
   }
+}
+
+interface ChunkCtx {
+  sub: SubStyle;
+  out: AssEvents;
+  keyInfo: (w: { t: string; s: number }) => KeywordStyle | null;
+  label: (t: string) => string;
+}
+
+/** Karaoke y «caja en la palabra»: un evento por palabra con la palabra activa resaltada. */
+function karaokeChunk(c: ChunkCtx, chunk: SubWord[], chunkEnd: number) {
+  const { sub, keyInfo, label } = c;
+  const hi = `{\\1c${assColor(sub.colorResaltado)}&}`;
+  const activeBox = `{\\1c${assColor(textOn(sub.colorResaltado))}&\\3c${assColor(sub.colorResaltado)}&\\bord${Math.max(6, Math.round(sub.tamano * 0.26))}\\shad0}`;
+  chunk.forEach((w, j) => {
+    const end = j < chunk.length - 1 ? chunk[j + 1].s : chunkEnd;
+    const text = chunk
+      .map((x, k) => {
+        const key = keyInfo(x);
+        if (sub.estilo === 'caja_activa' && k === j) return `${activeBox}${key ? keywordTag(sub, key, true).replace(/\\1c[^\\}]+/, '') : ''}${label(x.t)}{\\r}`;
+        if (key) return `${keywordTag(sub, key, k === j)}${label(x.t)}{\\r}`;
+        return k === j ? `${hi}{\\fscx108\\fscy108}${label(x.t)}{\\r}` : label(x.t);
+      })
+      .join(' ');
+    c.out.add(w.s, end, 'Sub', text);
+  });
+}
+
+/** «Pop»: cada palabra aparece cuando se dice, con rebote; las que faltan ocupan su sitio invisibles. */
+function popChunk(c: ChunkCtx, chunk: SubWord[], chunkEnd: number) {
+  const { sub, keyInfo, label } = c;
+  chunk.forEach((w, j) => {
+    const end = j < chunk.length - 1 ? chunk[j + 1].s : chunkEnd;
+    const text = chunk
+      .map((x, k) => {
+        if (k > j) return `{\\alpha&HFF&}${label(x.t)}{\\r}`;
+        const key = keyInfo(x);
+        if (key) return `${keywordTag(sub, key, k === j)}${label(x.t)}{\\r}`;
+        return k === j ? `{\\fscx70\\fscy70\\t(0,80,\\fscx112\\fscy112)\\t(80,150,\\fscx100\\fscy100)}${label(x.t)}{\\r}` : label(x.t);
+      })
+      .join(' ');
+    c.out.add(w.s, end, 'Sub', text);
+  });
+}
+
+/** Palabra a palabra (si una dura menos de 0,4 s, se junta con la siguiente). */
+function wordChunk(c: ChunkCtx, chunk: SubWord[], chunkEnd: number) {
+  const { sub, keyInfo, label } = c;
+  const w = chunk[0];
+  const key = chunk.map((x) => keyInfo(x)).find(Boolean) ?? null;
+  if (key) {
+    c.out.add(w.s, Math.max(chunkEnd, w.s + 0.12), 'Sub', chunk.map((x) => `${keywordTag(sub, keyInfo(x) ?? key, true)}${label(x.t)}{\\r}`).join(' '));
+  } else {
+    const text = chunk.map((x) => label(x.t)).join(' ');
+    c.out.add(w.s, Math.max(chunkEnd, w.s + 0.12), 'Sub', `{\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)}${text}`);
+  }
+}
+
+/** Frase: la línea entera a la vez, con las palabras clave marcadas. */
+function phraseChunk(c: ChunkCtx, chunk: SubWord[], chunkEnd: number) {
+  const { sub, keyInfo, label } = c;
+  const text = chunk.map((x) => {
+    const key = keyInfo(x);
+    return key ? `${keywordTag(sub, key, false)}${label(x.t)}{\\r}` : label(x.t);
+  }).join(' ');
+  c.out.add(chunk[0].s, chunkEnd, 'Sub', text);
+}
+
+const CHUNK_RENDERERS: Partial<Record<SubStyle['estilo'], (c: ChunkCtx, chunk: SubWord[], chunkEnd: number) => void>> = {
+  karaoke: karaokeChunk,
+  caja_activa: karaokeChunk,
+  pop: popChunk,
+  palabra: wordChunk,
+};
+
+/** Líneas de subtítulo; devuelve lo que dura cada línea en pantalla. */
+function subtitleEvents(c: ChunkCtx, words: SubWord[], duracionFinal: number, posicionar: AssInput['posicionar']): number[] {
+  const { sub } = c;
+  const max = sub.estilo === 'palabra' ? 1 : sub.palabrasPorLinea;
+  const chunks = mergeShort(chunkWords(words, max), max);
+  const render = CHUNK_RENDERERS[sub.estilo] ?? phraseChunk;
+  const spans: number[] = [];
+  chunks.forEach((chunk, ci) => {
+    const nextStart = chunks[ci + 1]?.[0]?.s ?? duracionFinal;
+    // Cola de 0,35 s y mínimo de 0,4 s, sin pisar la línea siguiente
+    const chunkEnd = Math.min(nextStart, Math.max(chunk[chunk.length - 1].e + 0.35, chunk[0].s + MIN_CAPTION_SEC), duracionFinal);
+    spans.push(chunkEnd - chunk[0].s);
+    c.out.linePos = posicionar ? posicionar(chunk[0].s) : null;
+    render(c, chunk, chunkEnd);
+  });
+  return spans;
+}
+
+/** Firma (usuario o marca) en pantalla todo el video, pequeña y dentro de la zona segura. Devuelve su estilo. */
+function signatureStyle(perfil: EditProfile, font: string, safe: ReturnType<typeof safeZone>, m: { marginL: number; marginR: number }, duracionFinal: number, events: string[]): string | null {
+  const sig = perfil.firma;
+  const sigText = sig?.activo ? sig.texto.trim() : '';
+  if (!sig || !sigText) return null;
+  const sigAlpha = Math.round(255 * (1 - Math.max(20, Math.min(100, sig.opacidad)) / 100));
+  const sigAlign = sig.posicion === 'abajo' ? 2 : 8;
+  const sigMargin = sig.posicion === 'abajo' ? Math.max(40, safe.bottom - Math.round(sig.tamano * 1.6)) : safe.top + 10;
+  events.push(`Dialogue: 1,${assTime(0)},${assTime(Math.max(0.5, duracionFinal))},Firma,,0,0,0,,${escapeText(sigText)}`);
+  return [
+    'Firma',
+    (sig.fuente?.trim() || font).replace(/,/g, ' '),
+    sig.tamano,
+    assColor(sig.color, sigAlpha),
+    assColor(sig.color, sigAlpha),
+    assColor('#000000', Math.min(255, sigAlpha + 120)),
+    assColor('#000000', 255),
+    -1, 0, 0, 0, 100, 100, 1, 0,
+    1, 1, 0,
+    sigAlign,
+    m.marginL, m.marginR, sigMargin, 1,
+  ].join(',');
+}
+
+/** Segundo idioma: línea pequeña justo debajo de la línea principal, con su propio color. Devuelve su estilo. */
+function translationStyle(
+  sub: SubStyle,
+  traduccion: NonNullable<AssInput['traduccion']>,
+  o: { font: string; width: number; height: number; marginL: number; marginR: number; marginV: number; ocultar: Array<[number, number]> },
+  events: string[]
+): string {
+  const ts = Math.round(sub.tamano * traduccion.escala);
+  const style = ['Trad', o.font, ts, assColor(traduccion.color), assColor(traduccion.color), assColor('#000000'), assColor('#000000', 120), -1, 0, 0, 0, 100, 100, 0, 0, 1, Math.max(2, Math.round(sub.grosorBorde * 0.7)), 1, 8, o.marginL, o.marginR, 0, 1].join(',');
+  const y = sub.posicion === 'abajo' ? o.height - o.marginV + 10 : sub.posicion === 'arriba' ? o.marginV + Math.round(sub.tamano * 1.3) : Math.round(o.height / 2 + sub.tamano * 0.75);
+  for (const l of traduccion.lineas) {
+    if (o.ocultar.some(([a, b]) => l.s >= a - 0.05 && l.s < b)) continue;
+    events.push(`Dialogue: 0,${assTime(l.s)},${assTime(Math.max(l.s + 0.3, l.e))},Trad,,0,0,0,,{\\an8\\pos(${Math.round(o.width / 2)},${y})\\fad(80,80)}${escapeText(l.texto)}`);
+  }
+  return style;
+}
+
+export function buildAss({ perfil, words: allWords, gancho, resaltar, duracionFinal, graficos = [], ocultar = [], cardStyle, marginV: marginOverride, claves = [], centrar = [], sombra, traduccion, posicionar }: AssInput): AssResult {
+  const words = ocultar.length ? allWords.filter((w) => !ocultar.some(([a, b]) => w.s >= a - 0.05 && w.s < b)) : allWords;
+  const { width, height } = formatSize(perfil.formato);
+  const sub = perfil.subtitulos;
+  const hook = perfil.gancho;
+  const font = sub.fuente.replace(/,/g, ' ');
+
+  const safe = safeZone(perfil.red, perfil.formato);
+  const alignment = sub.posicion === 'arriba' ? 8 : sub.posicion === 'centro' ? 5 : 2;
+  const marginV = marginOverride ?? subMarginFor(sub, height, safe);
+  const marginL = 80;
+  const marginR = Math.max(80, safe.right + 20);
+  const subStyle = subStyleLine(sub, font, sombra, { alignment, marginL, marginR, marginV });
+  const hookStyle = hookStyleLine(perfil, font, height, safe);
+
+  // Con pantalla dividida, los subtítulos van al centro (sobre la unión de las dos mitades)
+  const out = new AssEvents(`{\\an5\\pos(${Math.round(width / 2)},${Math.round(height / 2)})}`, centrar, !!sub.sombraSuave);
+  const label = (t: string) => escapeText(sub.mayusculas ? t.toLocaleUpperCase('es') : t);
+  const lineSpans = sub.activo && words.length ? subtitleEvents({ sub, out, keyInfo: keywordResolver(claves, resaltar), label }, words, duracionFinal, posicionar) : [];
+  const events = out.events;
 
   const hookText = gancho.trim();
   if (hook.activo && hookText) {
     const end = Math.min(hook.duracionSeg, Math.max(0.5, duracionFinal));
-    add(0, end, 'Hook', `{\\fad(120,200)}${escapeText(hook.mayusculas === false ? hookText : hookText.toLocaleUpperCase('es'))}`);
+    out.add(0, end, 'Hook', `{\\fad(120,200)}${escapeText(hook.mayusculas === false ? hookText : hookText.toLocaleUpperCase('es'))}`);
   }
 
-  // Firma (usuario o marca) en pantalla todo el video, pequeña y dentro de la zona segura
-  const sig = perfil.firma;
-  const sigText = sig?.activo ? sig.texto.trim() : '';
-  let sigStyle: string | null = null;
-  if (sigText) {
-    const sigAlpha = Math.round(255 * (1 - Math.max(20, Math.min(100, sig.opacidad)) / 100));
-    const sigAlign = sig.posicion === 'abajo' ? 2 : 8;
-    const sigMargin = sig.posicion === 'abajo' ? Math.max(40, safe.bottom - Math.round(sig.tamano * 1.6)) : safe.top + 10;
-    sigStyle = [
-      'Firma',
-      (sig.fuente?.trim() || font).replace(/,/g, ' '),
-      sig.tamano,
-      assColor(sig.color, sigAlpha),
-      assColor(sig.color, sigAlpha),
-      assColor('#000000', Math.min(255, sigAlpha + 120)),
-      assColor('#000000', 255),
-      -1, 0, 0, 0, 100, 100, 1, 0,
-      1, 1, 0,
-      sigAlign,
-      marginL, marginR, sigMargin, 1,
-    ].join(',');
-    events.push(`Dialogue: 1,${assTime(0)},${assTime(Math.max(0.5, duracionFinal))},Firma,,0,0,0,,${escapeText(sigText)}`);
-  }
-
-  // Segundo idioma: línea pequeña justo debajo de la línea principal, con su propio color
-  let tradStyle: string | null = null;
-  if (traduccion?.lineas.length && sub.activo) {
-    const ts = Math.round(sub.tamano * traduccion.escala);
-    tradStyle = ['Trad', font, ts, assColor(traduccion.color), assColor(traduccion.color), assColor('#000000'), assColor('#000000', 120), -1, 0, 0, 0, 100, 100, 0, 0, 1, Math.max(2, Math.round(sub.grosorBorde * 0.7)), 1, 8, marginL, marginR, 0, 1].join(',');
-    const y = sub.posicion === 'abajo' ? height - marginV + 10 : sub.posicion === 'arriba' ? marginV + Math.round(sub.tamano * 1.3) : Math.round(height / 2 + sub.tamano * 0.75);
-    for (const l of traduccion.lineas) {
-      if (ocultar.some(([a, b]) => l.s >= a - 0.05 && l.s < b)) continue;
-      events.push(`Dialogue: 0,${assTime(l.s)},${assTime(Math.max(l.s + 0.3, l.e))},Trad,,0,0,0,,{\\an8\\pos(${Math.round(width / 2)},${y})\\fad(80,80)}${escapeText(l.texto)}`);
-    }
-  }
+  const sigStyle = signatureStyle(perfil, font, safe, { marginL, marginR }, duracionFinal, events);
+  const tradStyle = traduccion?.lineas.length && sub.activo ? translationStyle(sub, traduccion, { font, width, height, marginL, marginR, marginV, ocultar }, events) : null;
 
   const ass = [
     '[Script Info]',

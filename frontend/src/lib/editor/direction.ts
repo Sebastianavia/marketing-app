@@ -990,39 +990,29 @@ export interface RhythmReport {
   avisos: string[];
 }
 
-/** Analiza el plan (tiempos del video FINAL) contra el presupuesto de ritmo. */
-export function analyzeRhythm(
-  d: Pick<DirectionInput, 'camara' | 'elementos' | 'transiciones' | 'sonidos' | 'palabrasClave' | 'pausas'>,
-  graphicStarts: number[],
-  total: number,
-  subtituloPx?: number
-): RhythmReport {
-  const B = RHYTHM_BUDGET;
-  const els = d.elementos ?? [];
-  const r1 = (n: number) => Math.round(n * 10) / 10;
-  // Cobertura por modo (unión de intervalos)
-  const cover = (modes: string[]) => {
-    const iv = els.filter((e) => modes.includes(e.modo)).map((e) => [Math.max(0, e.desde), Math.min(total, e.hasta)] as [number, number]).sort((a, b) => a[0] - b[0]);
-    let sum = 0;
-    let cur: [number, number] | null = null;
-    for (const x of iv) {
-      if (!cur || x[0] > cur[1]) {
-        if (cur) sum += cur[1] - cur[0];
-        cur = [...x] as [number, number];
-      } else cur[1] = Math.max(cur[1], x[1]);
-    }
-    if (cur) sum += cur[1] - cur[0];
-    return total > 0 ? sum / total : 0;
-  };
-  const pct = (x: number) => Math.round(x * 100);
-  const split = cover(['pantalla_dividida']);
-  const completa = cover(['pantalla_completa']);
-  const capas = cover(['capa']);
-  const flot = cover(['flotante']);
-  const anything = cover(['pantalla_dividida', 'pantalla_completa', 'capa', 'flotante']);
-  const persona = 1 - anything;
+type RhythmPlan = Pick<DirectionInput, 'camara' | 'elementos' | 'transiciones' | 'sonidos' | 'palabrasClave' | 'pausas'>;
+type RhythmElement = NonNullable<RhythmPlan['elementos']>[number];
 
-  // Cambios visuales
+const r1 = (n: number) => Math.round(n * 10) / 10;
+const pct = (x: number) => Math.round(x * 100);
+
+/** Fracción del video cubierta por elementos de esos modos (unión de intervalos). */
+function coverage(els: RhythmElement[], modes: string[], total: number): number {
+  const iv = els.filter((e) => modes.includes(e.modo)).map((e) => [Math.max(0, e.desde), Math.min(total, e.hasta)] as [number, number]).sort((a, b) => a[0] - b[0]);
+  let sum = 0;
+  let cur: [number, number] | null = null;
+  for (const x of iv) {
+    if (!cur || x[0] > cur[1]) {
+      if (cur) sum += cur[1] - cur[0];
+      cur = [...x] as [number, number];
+    } else cur[1] = Math.max(cur[1], x[1]);
+  }
+  if (cur) sum += cur[1] - cur[0];
+  return total > 0 ? sum / total : 0;
+}
+
+/** Momentos con un cambio visual (cámara, elementos, transiciones, gráficos, palabras clave, pausas), ordenados. */
+function visualChangeMarks(d: RhythmPlan, els: RhythmElement[], graphicStarts: number[], total: number): number[] {
   const marks = new Set<number>([0, total]);
   for (const c of d.camara ?? []) {
     marks.add(r1(c.desde));
@@ -1036,7 +1026,11 @@ export function analyzeRhythm(
   for (const g of graphicStarts) marks.add(r1(g));
   for (const k of d.palabrasClave ?? []) if (k.t !== undefined) marks.add(r1(k.t));
   for (const pz of d.pausas ?? []) marks.add(r1(pz.t));
-  const sorted = [...marks].filter((t) => t >= 0 && t <= total).sort((a, b) => a - b);
+  return [...marks].filter((t) => t >= 0 && t <= total).sort((a, b) => a - b);
+}
+
+/** El tramo más largo entre dos cambios visuales. */
+function longestStill(sorted: number[], total: number): RhythmReport['tramoMasLargoSinCambio'] {
   let longest = { desde: 0, hasta: total, segundos: total };
   let best = 0;
   for (let i = 1; i < sorted.length; i++) {
@@ -1046,13 +1040,15 @@ export function analyzeRhythm(
       longest = { desde: sorted[i - 1], hasta: sorted[i], segundos: r1(gap) };
     }
   }
-  const cambios = Math.max(0, sorted.length - 2);
-  const sfx = (d.sonidos ?? []).length / Math.max(1, total);
+  return longest;
+}
 
-  const avisos: string[] = [];
-  if (split > B.splitMax) avisos.push(`Demasiada pantalla dividida: ${pct(split)} % del video (máximo ${pct(B.splitMax)} %). Cansa: reserva el split para comparar o demostrar y alterna con persona sola, capas y flotantes.`);
-  if (completa > B.completaMax) avisos.push(`Demasiado tiempo a pantalla completa tapando a la persona: ${pct(completa)} % (máximo ${pct(B.completaMax)} %).`);
-  if (persona < B.personaMin) avisos.push(`La persona sola (sin nada encima) solo ocupa ${pct(persona)} % (mínimo ${pct(B.personaMin)} %): deja respirar con cambios de cámara y subtítulos.`);
+/** Avisos de formatos: demasiado split o pantalla completa, poca persona sola, ayudas largas y tres iguales seguidas. */
+function formatWarnings(els: RhythmElement[], cov: { split: number; completa: number; persona: number }, avisos: string[]) {
+  const B = RHYTHM_BUDGET;
+  if (cov.split > B.splitMax) avisos.push(`Demasiada pantalla dividida: ${pct(cov.split)} % del video (máximo ${pct(B.splitMax)} %). Cansa: reserva el split para comparar o demostrar y alterna con persona sola, capas y flotantes.`);
+  if (cov.completa > B.completaMax) avisos.push(`Demasiado tiempo a pantalla completa tapando a la persona: ${pct(cov.completa)} % (máximo ${pct(B.completaMax)} %).`);
+  if (cov.persona < B.personaMin) avisos.push(`La persona sola (sin nada encima) solo ocupa ${pct(cov.persona)} % (mínimo ${pct(B.personaMin)} %): deja respirar con cambios de cámara y subtítulos.`);
   for (const e of els) {
     const dur = e.hasta - e.desde;
     const max = B.maxSeg[e.modo];
@@ -1066,12 +1062,10 @@ export function analyzeRhythm(
       break;
     }
   }
-  if (longest.segundos > B.sinCambioMax) avisos.push(`De ${longest.desde} a ${longest.hasta} s (${longest.segundos} s) no cambia nada en pantalla (máximo ${B.sinCambioMax} s): añade un cambio de cámara, una palabra clave, un elemento o un gráfico.`);
-  for (const c of d.camara ?? []) {
-    if (c.tipo === 'plano' && c.hasta - c.desde > 5) avisos.push(`Plano fijo de ${r1(c.hasta - c.desde)} s (${r1(c.desde)}–${r1(c.hasta)} s): muévelo (acercar/alejar/paneo) o pártelo en dos ángulos.`);
-  }
-  if (sfx < B.sfxPorSegundo[0]) avisos.push(`Pocos efectos de sonido (${sfx.toFixed(2)}/s; mínimo ${B.sfxPorSegundo[0]}/s): cada evento visual lleva su sonido y entre los fuertes van sonidos sutiles.`);
-  // Huecos sin efectos (inicio y final incluidos); dentro de una pausa dramática el silencio es a propósito
+}
+
+/** Huecos sin efectos (inicio y final incluidos); dentro de una pausa dramática el silencio es a propósito. */
+function sfxGaps(d: RhythmPlan, total: number): RhythmReport['huecosSinEfectos'] {
   const pausas = (d.pausas ?? []).map((p) => [p.t, p.t + (p.duracion ?? 0.6)] as [number, number]);
   const times = [0, ...(d.sonidos ?? []).map((s) => s.t).filter((t) => t >= 0 && t <= total).sort((a, b) => a - b), total];
   const huecos: RhythmReport['huecosSinEfectos'] = [];
@@ -1079,38 +1073,73 @@ export function analyzeRhythm(
     const a = times[i - 1];
     const b = times[i];
     const libre = b - a - pausas.reduce((s, [pa, pb]) => s + Math.max(0, Math.min(b, pb) - Math.max(a, pa)), 0);
-    if (libre > B.sfxHuecoMax) huecos.push({ desde: r1(a), hasta: r1(b), segundos: r1(b - a) });
+    if (libre > RHYTHM_BUDGET.sfxHuecoMax) huecos.push({ desde: r1(a), hasta: r1(b), segundos: r1(b - a) });
   }
+  return huecos;
+}
+
+/** El valor más repetido de una lista y qué parte del total es. */
+function topShare<T>(xs: T[], key: (x: T) => string) {
+  const counts = new Map<string, number>();
+  for (const x of xs) counts.set(key(x), (counts.get(key(x)) ?? 0) + 1);
+  const [top, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? ['', 0];
+  return { top, n, frac: xs.length ? n / xs.length : 0 };
+}
+
+/** Variedad: que ningún recurso se coma el video (la gente desliza cuando todo es igual). */
+function varietyWarnings(d: RhythmPlan, els: RhythmElement[], avisos: string[]) {
+  const files = topShare(els, (e) => e.archivo);
+  if (files.n > 3) avisos.push(`Repites el recurso «${files.top}» ${files.n} veces: varía (otra ayuda, otro formato o solo cámara).`);
+  const modes = topShare(els, (e) => e.modo);
+  if (els.length >= 5 && modes.frac > 0.7) avisos.push(`El ${Math.round(modes.frac * 100)} % de las ayudas son «${modes.top}»: mezcla formatos (capa, flotante, split, pantalla completa, solo cámara).`);
+  const sounds = topShare(d.sonidos ?? [], (x) => (x.tipo === 'archivo' ? `archivo:${x.archivo}` : x.tipo));
+  if ((d.sonidos ?? []).length >= 10 && sounds.frac > 0.4) avisos.push(`El ${Math.round(sounds.frac * 100)} % de los efectos son «${sounds.top}»: varía los sonidos según el evento.`);
+  const cams = topShare(d.camara ?? [], (c) => c.tipo);
+  if ((d.camara ?? []).length >= 6 && cams.frac > 0.7) avisos.push(`El ${Math.round(cams.frac * 100)} % de los movimientos de cámara son «${cams.top}»: alterna planos, punch, acercar/alejar y paneos.`);
+  const keyFx = topShare(d.palabrasClave ?? [], (k) => k.efecto);
+  if ((d.palabrasClave ?? []).length >= 6 && keyFx.frac > 0.8) avisos.push(`Casi todas las palabras clave llevan «${keyFx.top}»: varía el efecto según el peso de cada palabra.`);
+}
+
+/** Re-ganchos: algo fuerte cerca de donde más gente se va (≈3 s, ≈8 s y la mitad). */
+function rehookWarnings(sorted: number[], total: number, avisos: string[]) {
+  if (total <= 12) return;
+  const inner = sorted.filter((t) => t > 0.3 && t < total - 0.3);
+  for (const [c, label] of [[3, '≈3 s'], [8, '≈8 s'], [total / 2, 'la mitad']] as Array<[number, string]>) {
+    if (!inner.some((t) => Math.abs(t - c) <= 1.2)) avisos.push(`Sin re-gancho en ${label} (${r1(c)} s): ahí se va mucha gente; pon un cambio fuerte (punch, palabra gigante, elemento, pregunta).`);
+  }
+}
+
+/** Analiza el plan (tiempos del video FINAL) contra el presupuesto de ritmo. */
+export function analyzeRhythm(d: RhythmPlan, graphicStarts: number[], total: number, subtituloPx?: number): RhythmReport {
+  const B = RHYTHM_BUDGET;
+  const els = d.elementos ?? [];
+  const split = coverage(els, ['pantalla_dividida'], total);
+  const completa = coverage(els, ['pantalla_completa'], total);
+  const capas = coverage(els, ['capa'], total);
+  const flot = coverage(els, ['flotante'], total);
+  const persona = 1 - coverage(els, ['pantalla_dividida', 'pantalla_completa', 'capa', 'flotante'], total);
+
+  const sorted = visualChangeMarks(d, els, graphicStarts, total);
+  const longest = longestStill(sorted, total);
+  const cambios = Math.max(0, sorted.length - 2);
+  const sfx = (d.sonidos ?? []).length / Math.max(1, total);
+
+  const avisos: string[] = [];
+  formatWarnings(els, { split, completa, persona }, avisos);
+  if (longest.segundos > B.sinCambioMax) avisos.push(`De ${longest.desde} a ${longest.hasta} s (${longest.segundos} s) no cambia nada en pantalla (máximo ${B.sinCambioMax} s): añade un cambio de cámara, una palabra clave, un elemento o un gráfico.`);
+  for (const c of d.camara ?? []) {
+    if (c.tipo === 'plano' && c.hasta - c.desde > 5) avisos.push(`Plano fijo de ${r1(c.hasta - c.desde)} s (${r1(c.desde)}–${r1(c.hasta)} s): muévelo (acercar/alejar/paneo) o pártelo en dos ángulos.`);
+  }
+  if (sfx < B.sfxPorSegundo[0]) avisos.push(`Pocos efectos de sonido (${sfx.toFixed(2)}/s; mínimo ${B.sfxPorSegundo[0]}/s): cada evento visual lleva su sonido y entre los fuertes van sonidos sutiles.`);
+  const huecos = sfxGaps(d, total);
   if (huecos.length && (d.sonidos ?? []).length) {
     avisos.push(
       `${huecos.length} hueco(s) de más de ${B.sfxHuecoMax} s sin efectos (${huecos.slice(0, 5).map((h) => `${h.desde}–${h.hasta} s`).join(', ')}): mete un sonido en cada texto, ítem o cambio de plano de ese tramo, o uno sutil (tick, aire, pop suave) entre medias.`
     );
   }
   if (sfx > B.sfxPorSegundo[1]) avisos.push(`Demasiados efectos de sonido (${sfx.toFixed(2)}/s): satura; deja solo los que acompañan un evento.`);
-  // Variedad: que ningún recurso se coma el video (la gente desliza cuando todo es igual)
-  const share = <T>(xs: T[], key: (x: T) => string) => {
-    const counts = new Map<string, number>();
-    for (const x of xs) counts.set(key(x), (counts.get(key(x)) ?? 0) + 1);
-    const [top, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? ['', 0];
-    return { top, n, frac: xs.length ? n / xs.length : 0 };
-  };
-  const files = share(els, (e) => e.archivo);
-  if (files.n > 3) avisos.push(`Repites el recurso «${files.top}» ${files.n} veces: varía (otra ayuda, otro formato o solo cámara).`);
-  const modes = share(els, (e) => e.modo);
-  if (els.length >= 5 && modes.frac > 0.7) avisos.push(`El ${Math.round(modes.frac * 100)} % de las ayudas son «${modes.top}»: mezcla formatos (capa, flotante, split, pantalla completa, solo cámara).`);
-  const sounds = share(d.sonidos ?? [], (x) => (x.tipo === 'archivo' ? `archivo:${x.archivo}` : x.tipo));
-  if ((d.sonidos ?? []).length >= 10 && sounds.frac > 0.4) avisos.push(`El ${Math.round(sounds.frac * 100)} % de los efectos son «${sounds.top}»: varía los sonidos según el evento.`);
-  const cams = share(d.camara ?? [], (c) => c.tipo);
-  if ((d.camara ?? []).length >= 6 && cams.frac > 0.7) avisos.push(`El ${Math.round(cams.frac * 100)} % de los movimientos de cámara son «${cams.top}»: alterna planos, punch, acercar/alejar y paneos.`);
-  const keyFx = share(d.palabrasClave ?? [], (k) => k.efecto);
-  if ((d.palabrasClave ?? []).length >= 6 && keyFx.frac > 0.8) avisos.push(`Casi todas las palabras clave llevan «${keyFx.top}»: varía el efecto según el peso de cada palabra.`);
-  // Re-ganchos: algo fuerte cerca de donde más gente se va (≈3 s, ≈8 s y la mitad)
-  if (total > 12) {
-    const inner = sorted.filter((t) => t > 0.3 && t < total - 0.3);
-    for (const [c, label] of [[3, '≈3 s'], [8, '≈8 s'], [total / 2, 'la mitad']] as Array<[number, string]>) {
-      if (!inner.some((t) => Math.abs(t - c) <= 1.2)) avisos.push(`Sin re-gancho en ${label} (${r1(c)} s): ahí se va mucha gente; pon un cambio fuerte (punch, palabra gigante, elemento, pregunta).`);
-    }
-  }
+  varietyWarnings(d, els, avisos);
+  rehookWarnings(sorted, total, avisos);
   if (subtituloPx !== undefined && subtituloPx < 64) avisos.push(`Subtítulos pequeños (${subtituloPx} px): en vertical usa 72–100 px para que se lean en el móvil.`);
 
   return {
