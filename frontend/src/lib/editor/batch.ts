@@ -648,198 +648,258 @@ async function prepareItem(b: Batch, it: BatchItem) {
   return edit.id;
 }
 
+type BatchAction = { kind: 'prepare' | 'first' | 'improve' | 'continue' | 'decision'; item: BatchItem };
+type EditSnapshot = Awaited<ReturnType<typeof getEdit>>;
+
+/** Se acabó la espera por cupo: el lote vuelve a estar activo. */
+function resumeIfQuotaBack(b: Batch) {
+  if (b.estado === 'sin_cupo' && b.pausaHasta && Date.parse(b.pausaHasta) <= Date.now()) {
+    b.estado = 'activo';
+    b.pausaHasta = undefined;
+    log(b, 'Volvió el cupo de Claude: sigue el lote.');
+  }
+}
+
+/** Video copiándose y transcribiéndose: pasa a esperar turno cuando la edición está lista. */
+function syncPreparing(b: Batch, it: BatchItem, p: EditSnapshot) {
+  if (p.estado === 'error') {
+    it.estado = 'error';
+    it.error = p.error?.mensaje ?? 'No se pudo preparar el video.';
+    log(b, `${it.nombre}: ${it.error}`);
+  } else if (p.transcripcion && !p.tarea) {
+    it.estado = 'esperando';
+  }
+}
+
+/** ¿Ya decidió la persona el gasto? (en la lista de lotes o en la pantalla de la edición) */
+function syncApproval(b: Batch, it: BatchItem, p: EditSnapshot) {
+  const ap = (p.aprobaciones ?? []).find((x) => x.id === it.aprobacion?.id);
+  if (ap && ap.estado !== 'pendiente') {
+    it.decision = approvalDecisionMessage(ap);
+    it.aprobacion = undefined;
+    it.estado = 'esperando';
+    log(b, `${it.nombre}: gasto de $${ap.montoUSD.toFixed(2)} ${ap.estado === 'aprobada' ? 'aprobado' : 'rechazado'}; sigue en su próximo turno.`);
+  } else if (!ap) {
+    const pend = pendingApproval(p);
+    if (pend) it.aprobacion = pend;
+    else {
+      it.aprobacion = undefined;
+      it.estado = 'esperando';
+    }
+  }
+}
+
+type TurnOutcome = Awaited<ReturnType<typeof lastTurnOutcome>>;
+
+/** Turno bueno: cuenta la pasada y decide si el video está listo. */
+function onTurnDone(b: Batch, it: BatchItem, r: TurnOutcome) {
+  it.continuar = false;
+  it.fallos = 0;
+  it.pasadas++;
+  it.nota = r.nota;
+  const done = (r.nota ?? 0) >= b.notaObjetivo || it.pasadas >= b.pasadasMax;
+  if (!r.tieneBorrador && it.pasadas >= b.pasadasMax) {
+    it.estado = 'error';
+    it.error = 'Claude terminó sin dejar un borrador.';
+  } else {
+    it.estado = done && r.tieneBorrador ? 'listo' : 'esperando';
+  }
+  log(b, `${it.nombre}: pasada ${it.pasadas} terminada${r.nota != null ? ` (nota ${r.nota})` : ''}${it.estado === 'listo' ? ' → listo' : ''}.`);
+}
+
+/** Turno fallido: se reintenta hasta MAX_FALLOS. */
+function onTurnFailed(b: Batch, it: BatchItem, r: TurnOutcome) {
+  it.fallos++;
+  if (it.fallos >= MAX_FALLOS) {
+    it.estado = 'error';
+    it.error = r.error ?? 'Claude no pudo terminar.';
+    log(b, `${it.nombre}: se deja (${it.error}).`);
+  } else {
+    it.continuar = true;
+    it.estado = 'esperando';
+    log(b, `${it.nombre}: el turno falló (${r.error ?? 'sin detalle'}); se reintenta más tarde.`);
+  }
+}
+
+/** Sin cupo: el lote entero espera y se encarga de seguir (se quita la reanudación suelta de la edición). */
+async function onTurnOutOfQuota(b: Batch, it: BatchItem, r: TurnOutcome) {
+  await cancelResume(`edit:${it.editId}`);
+  it.continuar = true;
+  it.estado = 'esperando';
+  if (b.estado === 'activo') {
+    b.estado = 'sin_cupo';
+    b.pausaHasta = r.resumeEn;
+    log(b, `Sin cupo de Claude: el lote sigue solo hacia las ${r.resumeEn ? new Date(r.resumeEn).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' }) : '—'}.`);
+  }
+}
+
+/** El turno de Claude de este video terminó: qué pasó y qué sigue. */
+async function syncFinishedTurn(b: Batch, it: BatchItem) {
+  const r = await lastTurnOutcome(it.editId!);
+  it.ultimoTurno = new Date().toISOString();
+  it.turnoDesde = undefined;
+  if (b.gastosIA && r.aprobacion && r.ok && !r.cupo) {
+    // Claude pidió un gasto y terminó su turno: el video espera a la persona (no cuenta como pasada)
+    it.estado = 'aprobacion';
+    it.aprobacion = r.aprobacion;
+    it.fallos = 0;
+    it.continuar = false;
+    log(b, `${it.nombre}: Claude pide aprobar $${r.aprobacion.montoUSD.toFixed(2)} (${r.aprobacion.concepto}). Apruébalo o recházalo en la lista de lotes.`);
+  } else if (r.interrumpido && !r.cupo) {
+    it.continuar = true;
+    it.estado = 'esperando';
+    log(b, `${it.nombre}: el turno quedó a medias (¿se cerró la app?); sigue donde iba.`);
+  } else if (r.cupo) {
+    await onTurnOutOfQuota(b, it, r);
+  } else if (r.ok) {
+    onTurnDone(b, it, r);
+  } else {
+    onTurnFailed(b, it, r);
+  }
+}
+
+/** 1. Sincronizar un video con su edición. */
+async function syncItem(b: Batch, it: BatchItem, now: number) {
+  if (!it.editId || FINAL.includes(it.estado)) return;
+  let p: EditSnapshot;
+  try {
+    p = await getEdit(it.editId);
+  } catch {
+    it.estado = 'error';
+    it.error = 'La edición se borró.';
+    return;
+  }
+  if (it.estado === 'preparando') syncPreparing(b, it, p);
+  else if (it.estado === 'aprobacion') syncApproval(b, it, p);
+  else if (it.estado === 'trabajando' && !isTurnActive(it.editId)) await syncFinishedTurn(b, it);
+  else if (it.estado === 'trabajando' && it.turnoDesde && now - Date.parse(it.turnoDesde) > 3 * 3600_000) {
+    // Turno colgado (no debería pasar: el agente tiene sus propios límites)
+    log(b, `${it.nombre}: el turno lleva más de 3 h.`);
+  }
+}
+
+/** 2. Hora límite: lo que no empezó queda sin terminar y el lote cierra cuando acaba lo que está en marcha. */
+function applyDeadline(b: Batch, working: number, preparing: number) {
+  for (const it of b.items) if (['pendiente', 'esperando'].includes(it.estado)) it.estado = 'sin_terminar';
+  if (!working && !preparing) {
+    b.estado = 'terminado';
+    b.terminado = new Date().toISOString();
+    log(b, 'Llegó la hora límite: lote terminado.');
+  }
+}
+
+/** 3. Turnos de Claude en round robin: menos pasadas primero, luego el que más espera. */
+function scheduleTurns(b: Batch, working: number, actions: BatchAction[]) {
+  const free = b.espacios - working;
+  const ready = b.items
+    .filter((it) => it.estado === 'esperando')
+    // Los que tienen un gasto ya decidido van primero: la persona está esperando ese resultado
+    .sort((a, c) => Number(!!c.decision) - Number(!!a.decision) || a.pasadas - c.pasadas || (a.ultimoTurno ?? '').localeCompare(c.ultimoTurno ?? ''));
+  for (const it of ready.slice(0, Math.max(0, free))) {
+    it.estado = 'trabajando';
+    it.turnoDesde = new Date().toISOString();
+    actions.push({ kind: it.decision ? 'decision' : it.continuar ? 'continue' : it.pasadas === 0 ? 'first' : 'improve', item: { ...it } });
+    it.decision = undefined;
+  }
+}
+
+/** 4. Preparar videos por delante (copiar + transcribir, de uno en uno en el runner del editor). */
+function schedulePrepares(b: Batch, preparing: number, actions: BatchAction[]) {
+  const queued = b.items.filter((it) => it.estado === 'esperando').length;
+  const want = b.espacios + PREPARE_AHEAD - queued - preparing;
+  for (const it of b.items.filter((x) => x.estado === 'pendiente').slice(0, Math.max(0, Math.min(want, 2)))) {
+    it.estado = 'preparando';
+    actions.push({ kind: 'prepare', item: { ...it } });
+  }
+}
+
+/** 5. ¿Terminado? */
+function finishIfDone(b: Batch) {
+  if (!b.items.every((it) => FINAL.includes(it.estado))) return;
+  b.estado = 'terminado';
+  b.terminado = new Date().toISOString();
+  const listos = b.items.filter((it) => it.estado === 'listo');
+  const validos = b.items.filter((it) => !it.error?.startsWith('Se omite')).length;
+  const notas = listos.map((it) => it.nota).filter((n): n is number => n != null);
+  log(b, `Lote terminado: ${listos.length}/${validos} listos${notas.length ? `, nota media ${Math.round(notas.reduce((s, n) => s + n, 0) / notas.length)}` : ''}.`);
+}
+
+/** Lanza una acción decidida por el planificador (fuera del candado del lote). */
+async function runBatchAction(id: string, b: Batch, a: BatchAction) {
+  if (a.kind === 'prepare') {
+    const editId = await prepareItem(b, a.item);
+    await updateBatch(id, (x) => {
+      const it = x.items.find((i) => i.id === a.item.id);
+      if (it) it.editId = editId;
+    });
+    return;
+  }
+  if (a.kind === 'first') {
+    await startClaudeFirstPass(a.item.editId!);
+  } else if (a.kind === 'decision') {
+    await sendToClaude(a.item.editId!, `${a.item.decision!.texto}\n\n${unattended(b)}`, defaultAppUrl(), { mostrar: a.item.decision!.mostrar });
+  } else {
+    const msg = a.kind === 'continue' ? continueMessage(b) : await improveMessage(b, a.item);
+    await sendToClaude(a.item.editId!, msg, defaultAppUrl(), {
+      mostrar: a.kind === 'continue' ? '↻ Lote: continúa donde iba.' : `↻ Lote: pasada ${a.item.pasadas + 1} — mejorar la nota.`,
+    });
+  }
+  if (a.item.editId) {
+    await updateEdit(a.item.editId, (x) => logActivity(x, `Lote «${b.titulo}»: turno de Claude (${a.kind === 'first' ? 'primer pase' : a.kind === 'continue' ? 'continúa' : `pasada ${a.item.pasadas + 1}`}).`)).catch(() => undefined);
+  }
+}
+
+/** La acción falló: se anota en el video (y en el registro del lote). */
+async function onBatchActionError(id: string, a: BatchAction, err: unknown) {
+  const msg = errorMessage(err);
+  const conflict = err instanceof EditError && err.status === 409;
+  await updateBatch(id, (x) => {
+    const it = x.items.find((i) => i.id === a.item.id);
+    if (!it) return;
+    if (a.kind === 'prepare') {
+      it.estado = 'error';
+      it.error = msg;
+    } else if (conflict) {
+      // Ya había un turno (la persona escribió en el chat): se espera a que termine
+      it.estado = 'trabajando';
+      return;
+    } else {
+      it.fallos++;
+      it.estado = it.fallos >= MAX_FALLOS ? 'error' : 'esperando';
+      it.error = it.estado === 'error' ? msg : undefined;
+    }
+    log(x, `${a.item.nombre}: ${msg}`);
+  }).catch(() => undefined);
+}
+
 async function stepBatch(id: string) {
   // Lo que toca hacer se decide con el candado; los turnos y las ediciones se lanzan fuera
   const todo = await updateBatch(id, async (b) => {
-    const actions: Array<{ kind: 'prepare' | 'first' | 'improve' | 'continue' | 'decision'; item: BatchItem }> = [];
-    if (b.estado === 'sin_cupo' && b.pausaHasta && Date.parse(b.pausaHasta) <= Date.now()) {
-      b.estado = 'activo';
-      b.pausaHasta = undefined;
-      log(b, 'Volvió el cupo de Claude: sigue el lote.');
-    }
+    const actions: BatchAction[] = [];
+    resumeIfQuotaBack(b);
     const now = Date.now();
     const pastLimit = Boolean(b.horaLimite && Date.parse(b.horaLimite) <= now);
+    for (const it of b.items) await syncItem(b, it, now);
 
-    // 1. Sincronizar cada video con su edición
-    for (const it of b.items) {
-      if (!it.editId || FINAL.includes(it.estado)) continue;
-      let p;
-      try {
-        p = await getEdit(it.editId);
-      } catch {
-        it.estado = 'error';
-        it.error = 'La edición se borró.';
-        continue;
-      }
-      if (it.estado === 'preparando') {
-        if (p.estado === 'error') {
-          it.estado = 'error';
-          it.error = p.error?.mensaje ?? 'No se pudo preparar el video.';
-          log(b, `${it.nombre}: ${it.error}`);
-        } else if (p.transcripcion && !p.tarea) {
-          it.estado = 'esperando';
-        }
-      } else if (it.estado === 'aprobacion') {
-        // ¿Ya decidió la persona? (en la lista de lotes o en la pantalla de la edición)
-        const ap = (p.aprobaciones ?? []).find((x) => x.id === it.aprobacion?.id);
-        if (ap && ap.estado !== 'pendiente') {
-          it.decision = approvalDecisionMessage(ap);
-          it.aprobacion = undefined;
-          it.estado = 'esperando';
-          log(b, `${it.nombre}: gasto de $${ap.montoUSD.toFixed(2)} ${ap.estado === 'aprobada' ? 'aprobado' : 'rechazado'}; sigue en su próximo turno.`);
-        } else if (!ap) {
-          const pend = pendingApproval(p);
-          if (pend) it.aprobacion = pend;
-          else {
-            it.aprobacion = undefined;
-            it.estado = 'esperando';
-          }
-        }
-      } else if (it.estado === 'trabajando' && !isTurnActive(it.editId)) {
-        const r = await lastTurnOutcome(it.editId);
-        it.ultimoTurno = new Date().toISOString();
-        it.turnoDesde = undefined;
-        if (b.gastosIA && r.aprobacion && r.ok && !r.cupo) {
-          // Claude pidió un gasto y terminó su turno: el video espera a la persona (no cuenta como pasada)
-          it.estado = 'aprobacion';
-          it.aprobacion = r.aprobacion;
-          it.fallos = 0;
-          it.continuar = false;
-          log(b, `${it.nombre}: Claude pide aprobar $${r.aprobacion.montoUSD.toFixed(2)} (${r.aprobacion.concepto}). Apruébalo o recházalo en la lista de lotes.`);
-        } else if (r.interrumpido && !r.cupo) {
-          it.continuar = true;
-          it.estado = 'esperando';
-          log(b, `${it.nombre}: el turno quedó a medias (¿se cerró la app?); sigue donde iba.`);
-        } else if (r.cupo) {
-          // El lote se encarga de seguir: se quita la reanudación suelta de esta edición
-          await cancelResume(`edit:${it.editId}`);
-          it.continuar = true;
-          it.estado = 'esperando';
-          if (b.estado === 'activo') {
-            b.estado = 'sin_cupo';
-            b.pausaHasta = r.resumeEn;
-            log(b, `Sin cupo de Claude: el lote sigue solo hacia las ${r.resumeEn ? new Date(r.resumeEn).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' }) : '—'}.`);
-          }
-        } else if (r.ok) {
-          it.continuar = false;
-          it.fallos = 0;
-          it.pasadas++;
-          it.nota = r.nota;
-          const done = (r.nota ?? 0) >= b.notaObjetivo || it.pasadas >= b.pasadasMax;
-          if (!r.tieneBorrador && it.pasadas >= b.pasadasMax) {
-            it.estado = 'error';
-            it.error = 'Claude terminó sin dejar un borrador.';
-          } else {
-            it.estado = done && r.tieneBorrador ? 'listo' : 'esperando';
-          }
-          log(b, `${it.nombre}: pasada ${it.pasadas} terminada${r.nota != null ? ` (nota ${r.nota})` : ''}${it.estado === 'listo' ? ' → listo' : ''}.`);
-        } else {
-          it.fallos++;
-          if (it.fallos >= MAX_FALLOS) {
-            it.estado = 'error';
-            it.error = r.error ?? 'Claude no pudo terminar.';
-            log(b, `${it.nombre}: se deja (${it.error}).`);
-          } else {
-            it.continuar = true;
-            it.estado = 'esperando';
-            log(b, `${it.nombre}: el turno falló (${r.error ?? 'sin detalle'}); se reintenta más tarde.`);
-          }
-        }
-      } else if (it.estado === 'trabajando' && it.turnoDesde && now - Date.parse(it.turnoDesde) > 3 * 3600_000) {
-        // Turno colgado (no debería pasar: el agente tiene sus propios límites)
-        log(b, `${it.nombre}: el turno lleva más de 3 h.`);
-      }
-    }
-
-    // 2. Hora límite, pausa o cancelado: no se empieza nada nuevo
     const working = b.items.filter((it) => it.estado === 'trabajando').length;
     const preparing = b.items.filter((it) => it.estado === 'preparando').length;
+    // Hora límite, pausa o cancelado: no se empieza nada nuevo
     if (pastLimit && b.estado === 'activo') {
-      for (const it of b.items) if (['pendiente', 'esperando'].includes(it.estado)) it.estado = 'sin_terminar';
-      if (!working && !preparing) {
-        b.estado = 'terminado';
-        b.terminado = new Date().toISOString();
-        log(b, 'Llegó la hora límite: lote terminado.');
-      }
+      applyDeadline(b, working, preparing);
       return actions;
     }
     if (b.estado !== 'activo') return actions;
-
-    // 3. Turnos de Claude en round robin: menos pasadas primero, luego el que más espera
-    const free = b.espacios - working;
-    const ready = b.items
-      .filter((it) => it.estado === 'esperando')
-      // Los que tienen un gasto ya decidido van primero: la persona está esperando ese resultado
-      .sort((a, c) => Number(!!c.decision) - Number(!!a.decision) || a.pasadas - c.pasadas || (a.ultimoTurno ?? '').localeCompare(c.ultimoTurno ?? ''));
-    for (const it of ready.slice(0, Math.max(0, free))) {
-      it.estado = 'trabajando';
-      it.turnoDesde = new Date().toISOString();
-      actions.push({ kind: it.decision ? 'decision' : it.continuar ? 'continue' : it.pasadas === 0 ? 'first' : 'improve', item: { ...it } });
-      it.decision = undefined;
-    }
-
-    // 4. Preparar videos por delante (copiar + transcribir, de uno en uno en el runner del editor)
-    const queued = b.items.filter((it) => it.estado === 'esperando').length;
-    const want = b.espacios + PREPARE_AHEAD - queued - preparing;
-    for (const it of b.items.filter((x) => x.estado === 'pendiente').slice(0, Math.max(0, Math.min(want, 2)))) {
-      it.estado = 'preparando';
-      actions.push({ kind: 'prepare', item: { ...it } });
-    }
-
-    // 5. ¿Terminado?
-    if (b.items.every((it) => FINAL.includes(it.estado))) {
-      b.estado = 'terminado';
-      b.terminado = new Date().toISOString();
-      const listos = b.items.filter((it) => it.estado === 'listo');
-      const validos = b.items.filter((it) => !it.error?.startsWith('Se omite')).length;
-      const notas = listos.map((it) => it.nota).filter((n): n is number => n != null);
-      log(b, `Lote terminado: ${listos.length}/${validos} listos${notas.length ? `, nota media ${Math.round(notas.reduce((s, n) => s + n, 0) / notas.length)}` : ''}.`);
-    }
+    scheduleTurns(b, working, actions);
+    schedulePrepares(b, preparing, actions);
+    finishIfDone(b);
     return actions;
   });
 
-  const b = todo.batch;
   for (const a of todo.result) {
     try {
-      if (a.kind === 'prepare') {
-        const editId = await prepareItem(b, a.item);
-        await updateBatch(id, (x) => {
-          const it = x.items.find((i) => i.id === a.item.id);
-          if (it) it.editId = editId;
-        });
-      } else if (a.kind === 'first') {
-        await startClaudeFirstPass(a.item.editId!);
-      } else if (a.kind === 'decision') {
-        await sendToClaude(a.item.editId!, `${a.item.decision!.texto}\n\n${unattended(b)}`, defaultAppUrl(), { mostrar: a.item.decision!.mostrar });
-      } else {
-        const msg = a.kind === 'continue' ? continueMessage(b) : await improveMessage(b, a.item);
-        await sendToClaude(a.item.editId!, msg, defaultAppUrl(), {
-          mostrar: a.kind === 'continue' ? '↻ Lote: continúa donde iba.' : `↻ Lote: pasada ${a.item.pasadas + 1} — mejorar la nota.`,
-        });
-      }
-      if (a.item.editId && a.kind !== 'prepare') {
-        await updateEdit(a.item.editId, (x) => logActivity(x, `Lote «${b.titulo}»: turno de Claude (${a.kind === 'first' ? 'primer pase' : a.kind === 'continue' ? 'continúa' : `pasada ${a.item.pasadas + 1}`}).`)).catch(() => undefined);
-      }
+      await runBatchAction(id, todo.batch, a);
     } catch (err) {
-      const msg = errorMessage(err);
-      const conflict = err instanceof EditError && err.status === 409;
-      await updateBatch(id, (x) => {
-        const it = x.items.find((i) => i.id === a.item.id);
-        if (!it) return;
-        if (a.kind === 'prepare') {
-          it.estado = 'error';
-          it.error = msg;
-        } else if (conflict) {
-          // Ya había un turno (la persona escribió en el chat): se espera a que termine
-          it.estado = 'trabajando';
-          return;
-        } else {
-          it.fallos++;
-          it.estado = it.fallos >= MAX_FALLOS ? 'error' : 'esperando';
-          it.error = it.estado === 'error' ? msg : undefined;
-        }
-        log(x, `${a.item.nombre}: ${msg}`);
-      }).catch(() => undefined);
+      await onBatchActionError(id, a, err);
     }
   }
 }
