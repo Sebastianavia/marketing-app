@@ -210,4 +210,15 @@ comparación de Archify contra el inicio de la iteración: `comparable: true`, 1
 
 **Queda (opcional):** `executeActions` del store de UGC (70), `AudioLibraryPanel` (64), `ImageStudioView` (57) y
 seis paneles en torno a 51 (`DirectorStudio`, `NewBatch`, `BrandsPanel`, `NewEdit`, `ToolsPanel`, `SceneNode`).
-Activar D1 en `video-feedback` sigue pendiente: lo publica el dueño a mano.
+### Pendientes
+
+1. **Medir el ahorro de tokens en una edición real:** hacer la misma edición en `master` y en esta rama y comparar
+   tokens de entrada/salida y cupo. Estimación sin medir: ~15–40 % menos tokens de entrada por edición (casi todo por
+   la hoja de contacto 4×3 en vez de fotogramas sueltos) y ~28 000 tokens menos al abrir cada sesión de desarrollo
+   (`CLAUDE.md` de 111 000 a 5 200 caracteres). Comprobar también qué modelo hay guardado en el selector (si está
+   Opus, el cambio de modelo por defecto a Sonnet no aplica) y si `ENABLE_TOOL_SEARCH=auto` cambia algo frente al
+   comportamiento por defecto de Claude Code.
+2. **Activar D1 en `video-feedback`** (somos dueños; la publicación en Cloudflare se hace a mano). Antes de enlazar
+   `DB`: copiar los datos de `_feedback/store.json` a D1 (si no, la app arranca vacía) y cambiar `writeD1Store`, que hoy
+   borra y reescribe todas las tablas sin control de concurrencia (dos comentarios a la vez pueden perder uno).
+   Probar en local con `wrangler dev`. Con el volumen actual no es urgente.
