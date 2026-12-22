@@ -2,9 +2,7 @@
 
 import { apimartPerSecond, apimartVideoCostUSD } from '@/config/seedance-pricing';
 import React, { useMemo, useState } from 'react';
-import { UploadZone } from '../ui/UploadZone';
-import { ShimmerLoader } from '../ui/ShimmerLoader';
-import { VideoPlayer } from '../ui/VideoPlayer';
+import { UploadZone, ShimmerLoader, VideoPlayer } from '../ui';
 import {
   SEEDANCE_MODELS,
   SEEDANCE_PROMPT_TEMPLATE,
