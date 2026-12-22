@@ -85,6 +85,251 @@ function readAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function AvatarPickerSection({
+  avatars,
+  avatarId,
+  avatar,
+  avatarUsed,
+  onSelect,
+  onOpenAvatars,
+}: {
+  avatars: AvatarDto[] | null;
+  avatarId: string | null;
+  avatar: AvatarDto | null;
+  avatarUsed: number;
+  onSelect: (id: string | null) => void;
+  onOpenAvatars: () => void;
+}) {
+  return (
+    <section className="space-y-3 rounded-xl border border-line bg-surface p-5">
+      <div className="flex items-center justify-between">
+        <h2 className="text-[13px] font-semibold text-fg">
+          1. Avatar <span className="font-normal text-fg-subtle">(opcional)</span>
+        </h2>
+        <button type="button" onClick={onOpenAvatars} className="btn-secondary h-8 px-3 text-[12px]">
+          <Plus className="h-3.5 w-3.5" /> Crear o editar avatares
+        </button>
+      </div>
+      {avatars === null ? (
+        <p className="flex items-center gap-2 text-[12px] text-fg-subtle">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Cargando avatares…
+        </p>
+      ) : avatars.length === 0 ? (
+        <p className="text-[12px] text-fg-subtle">
+          Aún no tienes avatares con fotos. Créalos en «Creación de avatar» para generar siempre a la misma persona.
+        </p>
+      ) : (
+        <div className="flex gap-3 overflow-x-auto pb-1">
+          {avatars.map((a) => {
+            const on = a.id === avatarId;
+            return (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => onSelect(on ? null : a.id)}
+                className={`relative w-24 shrink-0 overflow-hidden rounded-lg border text-left cursor-pointer ${on ? 'border-accent ring-2 ring-accent/40' : 'border-line hover:border-fg-subtle'}`}
+              >
+                <div className="aspect-square bg-surface-2">
+                  {a.coverUrl ? (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img src={a.coverUrl} alt={a.name} className="h-full w-full object-cover" />
+                  ) : (
+                    <UserRound className="m-auto mt-8 h-6 w-6 text-fg-subtle" />
+                  )}
+                </div>
+                <p className="truncate px-2 py-1 text-[11px] text-fg">{a.name}</p>
+                {on && (
+                  <span className="absolute right-1 top-1 rounded-full bg-accent p-0.5 text-accent-fg">
+                    <Check className="h-3 w-3" />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {avatar && (
+        <p className="text-[11px] text-fg-subtle">
+          Se enviarán {avatarUsed} de sus {avatar.photos.length} fotos ({avatarUsed === 1 ? 'imagen 1' : `imágenes 1–${avatarUsed}`}) para mantener su cara
+          {avatarUsed < avatar.photos.length ? ' (las referencias extra ocupan el resto de huecos)' : ''}. En el texto puedes decir simplemente «ella» o «él».
+        </p>
+      )}
+    </section>
+  );
+}
+
+function ReferenceImagesSection({
+  refs,
+  hasAvatar,
+  avatarUsed,
+  maxExtra,
+  maxFileMB,
+  inputRef,
+  onAddFiles,
+  onRemove,
+}: {
+  refs: RefImage[];
+  hasAvatar: boolean;
+  avatarUsed: number;
+  maxExtra: number;
+  maxFileMB: number;
+  inputRef: React.RefObject<HTMLInputElement | null>;
+  onAddFiles: (files: FileList | null) => void;
+  onRemove: (id: string) => void;
+}) {
+  return (
+    <section className="space-y-3 rounded-xl border border-line bg-surface p-5">
+      <div className="flex items-center justify-between">
+        <h2 className="text-[13px] font-semibold text-fg">
+          2. {hasAvatar ? 'Referencias extra' : 'Imágenes de referencia'}{' '}
+          <span className="font-normal text-fg-subtle">
+            ({refs.length}/{maxExtra}, opcional · máx. {maxFileMB} MB c/u)
+          </span>
+        </h2>
+        <input ref={inputRef} type="file" accept="image/*" multiple className="hidden" onChange={(e) => onAddFiles(e.target.files)} />
+        <button type="button" onClick={() => inputRef.current?.click()} className="btn-secondary h-8 px-3 text-[12px]">
+          <ImagePlus className="h-3.5 w-3.5" /> Subir
+        </button>
+      </div>
+      <p className="text-[11px] text-fg-subtle">
+        {hasAvatar
+          ? `Producto, ropa, lugar o estilo. Empiezan en la imagen ${avatarUsed + 1}, p. ej. “ella sosteniendo el producto de la imagen ${avatarUsed + 1}”.`
+          : 'Producto, persona, lugar, estilo… En el texto puedes referirte a ellas, p. ej. “la persona de la imagen 1 sosteniendo el producto de la imagen 2”.'}
+      </p>
+      {refs.length > 0 ? (
+        <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
+          {refs.map((r, i) => (
+            <div key={r.id} className="relative aspect-square overflow-hidden rounded-lg border border-line bg-surface-2">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={r.dataUrl} alt={r.name} className="h-full w-full object-cover" />
+              <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[10px] tabular-nums text-white">{i + 1 + avatarUsed}</span>
+              <button
+                type="button"
+                onClick={() => onRemove(r.id)}
+                className="absolute right-1 top-1 rounded bg-black/50 p-0.5 text-white"
+                aria-label="Quitar referencia"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => inputRef.current?.click()}
+          className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-line p-6 text-[12px] text-fg-subtle hover:text-fg cursor-pointer"
+        >
+          <Plus className="h-4 w-4" /> Sube varias imágenes a la vez (hasta {maxExtra})
+        </button>
+      )}
+    </section>
+  );
+}
+
+function ImagePricingCard({
+  specName,
+  provider,
+  maxRefs,
+  res,
+  count,
+  unit,
+  unitCredits,
+  effectiveAspect,
+  pixelDims,
+}: {
+  specName: string;
+  provider: string;
+  maxRefs: number;
+  res: string;
+  count: number;
+  unit: number;
+  unitCredits?: number;
+  effectiveAspect: string;
+  pixelDims: string | null;
+}) {
+  return (
+    <div className="rounded-lg border border-line bg-surface-2/60 p-3 text-[12px]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-fg">
+          <Coins className="h-4 w-4 text-accent" />
+          <span className="font-medium">Desglose de tarifa ({specName})</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 tabular-nums">
+          <span className="text-fg-muted">
+            Unitario ({res}): <strong className="text-fg">{usd(unit)}</strong>
+            {typeof unitCredits === 'number' && <span className="text-fg-subtle"> ({creditsFmt(unitCredits)})</span>}
+          </span>
+          <span className="text-fg-muted">
+            Total ({count} {count === 1 ? 'imagen' : 'imágenes'}): <strong className="text-fg">{usd(unit * count)}</strong>
+            {typeof unitCredits === 'number' && <span className="text-fg-subtle"> ({creditsFmt(unitCredits * count)})</span>}
+          </span>
+        </div>
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-subtle">
+        <span>
+          Formato seleccionado: <strong className="text-fg-muted">{effectiveAspect}</strong>
+          {pixelDims ? ` → salida ${pixelDims} px` : ''} · Referencias: hasta {maxRefs}
+        </span>
+        {provider === 'apimart' && (
+          <span>
+            Se liquida y registra el costo exacto devuelto por Apimart (<code>cost</code> / <code>credits_cost</code>) al completar la tarea.
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ImageResultsGrid({
+  results,
+  onOpenFolder,
+  onAddAsReference,
+}: {
+  results: Result[];
+  onOpenFolder: (path: string) => void;
+  onAddAsReference: (r: Result) => void;
+}) {
+  return (
+    <section className="space-y-3">
+      <h2 className="text-[13px] font-semibold text-fg">Resultados (guardados en tu carpeta Generados)</h2>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {results.map((r) => (
+          <figure key={r.path} className="overflow-hidden rounded-xl border border-line bg-surface">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={r.url} alt={r.prompt} className="w-full bg-surface-2 object-contain" />
+            <figcaption className="flex flex-wrap items-center gap-2 p-3 text-[11px] text-fg-muted">
+              <span className="font-medium tabular-nums text-fg" title={r.estimated ? 'Costo estimado de catálogo' : 'Costo real liquidado por la API'}>
+                {usd(r.costUSD)}
+              </span>
+              {typeof r.creditsCost === 'number' && (
+                <span className="tabular-nums text-fg-subtle">({creditsFmt(r.creditsCost)})</span>
+              )}
+              {r.aspectRatio && r.resolution && (
+                <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg-subtle">
+                  {r.aspectRatio} · {r.resolution}
+                  {r.pixelDimensions ? ` (${r.pixelDimensions})` : ''}
+                </span>
+              )}
+              {typeof r.actualTimeSec === 'number' && <span className="text-fg-subtle">· {r.actualTimeSec}s</span>}
+              {r.sent && <span>· {r.sent}</span>}
+              <a href={r.url} download className="ml-auto flex items-center gap-1 hover:text-fg">
+                <Download className="h-3.5 w-3.5" /> Descargar
+              </a>
+              <button type="button" onClick={() => onOpenFolder(r.path)} className="flex items-center gap-1 hover:text-fg cursor-pointer">
+                <FolderOpen className="h-3.5 w-3.5" /> Carpeta
+              </button>
+              <button type="button" onClick={() => onAddAsReference(r)} className="flex items-center gap-1 hover:text-fg cursor-pointer">
+                <Plus className="h-3.5 w-3.5" /> Usar como referencia
+              </button>
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export function ImageStudioView() {
   const initialSpec = getImageModel(DEFAULT_IMAGE_MODEL);
   const [refs, setRefs] = useState<RefImage[]>([]);
@@ -234,111 +479,40 @@ export function ImageStudioView() {
       body: JSON.stringify({ path: p.replace(/[\\/][^\\/]*$/, '') }),
     }).catch(() => {});
 
+  const summaryLabel = avatar
+    ? `Con ${avatar.name} (${avatarUsed} fotos)${refs.length ? ` + ${refs.length} ref.` : ''}`
+    : refs.length
+      ? `${refs.length} referencias, sin avatar`
+      : 'Sin avatar ni referencias: el modelo inventará a la persona';
+  const generateLabel = busy
+    ? spec.provider === 'apimart'
+      ? 'Procesando tarea en Apimart…'
+      : 'Generando…'
+    : count > 1
+      ? `Generar ${count} imágenes`
+      : 'Generar imagen';
+
   return (
     <div className="w-full max-w-4xl space-y-6">
-      {/* Avatar */}
-      <section className="space-y-3 rounded-xl border border-line bg-surface p-5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[13px] font-semibold text-fg">
-            1. Avatar <span className="font-normal text-fg-subtle">(opcional)</span>
-          </h2>
-          <button type="button" onClick={() => openTool('avatars')} className="btn-secondary h-8 px-3 text-[12px]">
-            <Plus className="h-3.5 w-3.5" /> Crear o editar avatares
-          </button>
-        </div>
-        {avatars === null ? (
-          <p className="flex items-center gap-2 text-[12px] text-fg-subtle">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Cargando avatares…
-          </p>
-        ) : avatars.length === 0 ? (
-          <p className="text-[12px] text-fg-subtle">
-            Aún no tienes avatares con fotos. Créalos en «Creación de avatar» para generar siempre a la misma persona.
-          </p>
-        ) : (
-          <div className="flex gap-3 overflow-x-auto pb-1">
-            {avatars.map((a) => {
-              const on = a.id === avatarId;
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  onClick={() => setAvatarId(on ? null : a.id)}
-                  className={`relative w-24 shrink-0 overflow-hidden rounded-lg border text-left cursor-pointer ${on ? 'border-accent ring-2 ring-accent/40' : 'border-line hover:border-fg-subtle'}`}
-                >
-                  <div className="aspect-square bg-surface-2">
-                    {a.coverUrl ? (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img src={a.coverUrl} alt={a.name} className="h-full w-full object-cover" />
-                    ) : (
-                      <UserRound className="m-auto mt-8 h-6 w-6 text-fg-subtle" />
-                    )}
-                  </div>
-                  <p className="truncate px-2 py-1 text-[11px] text-fg">{a.name}</p>
-                  {on && (
-                    <span className="absolute right-1 top-1 rounded-full bg-accent p-0.5 text-accent-fg">
-                      <Check className="h-3 w-3" />
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        {avatar && (
-          <p className="text-[11px] text-fg-subtle">
-            Se enviarán {avatarUsed} de sus {avatar.photos.length} fotos ({avatarUsed === 1 ? 'imagen 1' : `imágenes 1–${avatarUsed}`}) para mantener su cara
-            {avatarUsed < avatar.photos.length ? ' (las referencias extra ocupan el resto de huecos)' : ''}. En el texto puedes decir simplemente «ella» o «él».
-          </p>
-        )}
-      </section>
+      <AvatarPickerSection
+        avatars={avatars}
+        avatarId={avatarId}
+        avatar={avatar}
+        avatarUsed={avatarUsed}
+        onSelect={setAvatarId}
+        onOpenAvatars={() => openTool('avatars')}
+      />
 
-      {/* Referencias */}
-      <section className="space-y-3 rounded-xl border border-line bg-surface p-5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[13px] font-semibold text-fg">
-            2. {avatar ? 'Referencias extra' : 'Imágenes de referencia'}{' '}
-            <span className="font-normal text-fg-subtle">
-              ({refs.length}/{maxExtra}, opcional · máx. {maxFileMB} MB c/u)
-            </span>
-          </h2>
-          <input ref={input} type="file" accept="image/*" multiple className="hidden" onChange={(e) => addFiles(e.target.files)} />
-          <button type="button" onClick={() => input.current?.click()} className="btn-secondary h-8 px-3 text-[12px]">
-            <ImagePlus className="h-3.5 w-3.5" /> Subir
-          </button>
-        </div>
-        <p className="text-[11px] text-fg-subtle">
-          {avatar
-            ? `Producto, ropa, lugar o estilo. Empiezan en la imagen ${avatarUsed + 1}, p. ej. “ella sosteniendo el producto de la imagen ${avatarUsed + 1}”.`
-            : 'Producto, persona, lugar, estilo… En el texto puedes referirte a ellas, p. ej. “la persona de la imagen 1 sosteniendo el producto de la imagen 2”.'}
-        </p>
-        {refs.length > 0 ? (
-          <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
-            {refs.map((r, i) => (
-              <div key={r.id} className="relative aspect-square overflow-hidden rounded-lg border border-line bg-surface-2">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={r.dataUrl} alt={r.name} className="h-full w-full object-cover" />
-                <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[10px] tabular-nums text-white">{i + 1 + avatarUsed}</span>
-                <button
-                  type="button"
-                  onClick={() => setRefs((cur) => cur.filter((x) => x.id !== r.id))}
-                  className="absolute right-1 top-1 rounded bg-black/50 p-0.5 text-white"
-                  aria-label="Quitar referencia"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => input.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-line p-6 text-[12px] text-fg-subtle hover:text-fg cursor-pointer"
-          >
-            <Plus className="h-4 w-4" /> Sube varias imágenes a la vez (hasta {maxExtra})
-          </button>
-        )}
-      </section>
+      <ReferenceImagesSection
+        refs={refs}
+        hasAvatar={Boolean(avatar)}
+        avatarUsed={avatarUsed}
+        maxExtra={maxExtra}
+        maxFileMB={maxFileMB}
+        inputRef={input}
+        onAddFiles={(files) => void addFiles(files)}
+        onRemove={(id) => setRefs((cur) => cur.filter((x) => x.id !== id))}
+      />
 
       {/* Prompt y ajustes */}
       <section className="space-y-4 rounded-xl border border-line bg-surface p-5">
@@ -404,36 +578,17 @@ export function ImageStudioView() {
 
         <p className="text-[11px] text-fg-subtle">{spec.note}</p>
 
-        {/* Desglose transparente de tarifas y resolución */}
-        <div className="rounded-lg border border-line bg-surface-2/60 p-3 text-[12px]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-fg">
-              <Coins className="h-4 w-4 text-accent" />
-              <span className="font-medium">Desglose de tarifa ({spec.name})</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-3 tabular-nums">
-              <span className="text-fg-muted">
-                Unitario ({res}): <strong className="text-fg">{usd(unit)}</strong>
-                {typeof unitCredits === 'number' && <span className="text-fg-subtle"> ({creditsFmt(unitCredits)})</span>}
-              </span>
-              <span className="text-fg-muted">
-                Total ({count} {count === 1 ? 'imagen' : 'imágenes'}): <strong className="text-fg">{usd(unit * count)}</strong>
-                {typeof unitCredits === 'number' && <span className="text-fg-subtle"> ({creditsFmt(unitCredits * count)})</span>}
-              </span>
-            </div>
-          </div>
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-subtle">
-            <span>
-              Formato seleccionado: <strong className="text-fg-muted">{effectiveAspect}</strong>
-              {pixelDims ? ` → salida ${pixelDims} px` : ''} · Referencias: hasta {spec.maxRefs}
-            </span>
-            {spec.provider === 'apimart' && (
-              <span>
-                Se liquida y registra el costo exacto devuelto por Apimart (<code>cost</code> / <code>credits_cost</code>) al completar la tarea.
-              </span>
-            )}
-          </div>
-        </div>
+        <ImagePricingCard
+          specName={spec.name}
+          provider={spec.provider}
+          maxRefs={spec.maxRefs}
+          res={res}
+          count={count}
+          unit={unit}
+          unitCredits={unitCredits}
+          effectiveAspect={effectiveAspect}
+          pixelDims={pixelDims}
+        />
 
         <div className="flex flex-wrap items-center gap-3 border-t border-line pt-3">
           <label className="flex items-center gap-2 text-[12px] text-fg-muted">
@@ -451,21 +606,11 @@ export function ImageStudioView() {
             {typeof unitCredits === 'number' ? ` (${creditsFmt(unitCredits * count)})` : ''}
           </span>
           <span className={`text-[12px] ${avatar || refs.length ? 'text-fg-muted' : 'text-amber-600 dark:text-amber-400'}`}>
-            {avatar
-              ? `Con ${avatar.name} (${avatarUsed} fotos)${refs.length ? ` + ${refs.length} ref.` : ''}`
-              : refs.length
-                ? `${refs.length} referencias, sin avatar`
-                : 'Sin avatar ni referencias: el modelo inventará a la persona'}
+            {summaryLabel}
           </span>
           <button type="button" onClick={generate} disabled={busy} className="btn-primary ml-auto h-10 px-5 text-[13px]">
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-            {busy
-              ? spec.provider === 'apimart'
-                ? 'Procesando tarea en Apimart…'
-                : 'Generando…'
-              : count > 1
-                ? `Generar ${count} imágenes`
-                : 'Generar imagen'}
+            {generateLabel}
           </button>
         </div>
       </section>
@@ -477,46 +622,12 @@ export function ImageStudioView() {
         </div>
       )}
 
-      {/* Resultados */}
       {results.length > 0 && (
-        <section className="space-y-3">
-          <h2 className="text-[13px] font-semibold text-fg">Resultados (guardados en tu carpeta Generados)</h2>
-          <div className="grid gap-4 sm:grid-cols-2">
-            {results.map((r) => (
-              <figure key={r.path} className="overflow-hidden rounded-xl border border-line bg-surface">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={r.url} alt={r.prompt} className="w-full bg-surface-2 object-contain" />
-                <figcaption className="flex flex-wrap items-center gap-2 p-3 text-[11px] text-fg-muted">
-                  <span className="font-medium tabular-nums text-fg" title={r.estimated ? 'Costo estimado de catálogo' : 'Costo real liquidado por la API'}>
-                    {usd(r.costUSD)}
-                  </span>
-                  {typeof r.creditsCost === 'number' && (
-                    <span className="tabular-nums text-fg-subtle">({creditsFmt(r.creditsCost)})</span>
-                  )}
-                  {r.aspectRatio && r.resolution && (
-                    <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg-subtle">
-                      {r.aspectRatio} · {r.resolution}
-                      {r.pixelDimensions ? ` (${r.pixelDimensions})` : ''}
-                    </span>
-                  )}
-                  {typeof r.actualTimeSec === 'number' && (
-                    <span className="text-fg-subtle">· {r.actualTimeSec}s</span>
-                  )}
-                  {r.sent && <span>· {r.sent}</span>}
-                  <a href={r.url} download className="ml-auto flex items-center gap-1 hover:text-fg">
-                    <Download className="h-3.5 w-3.5" /> Descargar
-                  </a>
-                  <button type="button" onClick={() => openFolder(r.path)} className="flex items-center gap-1 hover:text-fg cursor-pointer">
-                    <FolderOpen className="h-3.5 w-3.5" /> Carpeta
-                  </button>
-                  <button type="button" onClick={() => addAsReference(r)} className="flex items-center gap-1 hover:text-fg cursor-pointer">
-                    <Plus className="h-3.5 w-3.5" /> Usar como referencia
-                  </button>
-                </figcaption>
-              </figure>
-            ))}
-          </div>
-        </section>
+        <ImageResultsGrid
+          results={results}
+          onOpenFolder={openFolder}
+          onAddAsReference={(r) => void addAsReference(r)}
+        />
       )}
     </div>
   );

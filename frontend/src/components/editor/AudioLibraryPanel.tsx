@@ -67,6 +67,167 @@ interface Draft {
 }
 const emptyDraft = (): Draft => ({ file: null, nombre: '', tipo: 'efecto', etiquetas: '', licencia: '', fuente: '', nota: '' });
 
+const JOB_STATUS_LABEL: Record<ImportJob['estado'], string> = {
+  buscando: 'Buscando audios',
+  importando: 'Importando',
+  cancelado: 'Importación detenida',
+  error: 'Error al importar',
+  terminado: 'Importación terminada',
+};
+
+const isJobRunning = (job: ImportJob | null): boolean => !!job && (job.estado === 'buscando' || job.estado === 'importando');
+
+function AudioImportJobCard({ job, onCancel, onDismiss }: { job: ImportJob; onCancel: () => void; onDismiss: () => void }) {
+  const running = isJobRunning(job);
+  const pct = job.total ? Math.round((job.hechos / job.total) * 100) : 0;
+  return (
+    <div className="space-y-2 rounded-xl border border-line bg-surface p-4 text-[12px]">
+      <div className="flex flex-wrap items-center gap-2">
+        {running ? <Loader2 className="h-4 w-4 animate-spin text-accent" /> : <Check className="h-4 w-4 text-accent" />}
+        <span className="font-medium text-fg">
+          {JOB_STATUS_LABEL[job.estado]} · «{job.pack}»
+        </span>
+        <span className="text-fg-subtle">
+          {job.hechos}/{job.total} · {job.nuevos} nuevos · {job.duplicados} repetidos{job.errores.length ? ` · ${job.errores.length} con error` : ''}
+        </span>
+        <span className="ml-auto flex gap-2">
+          {running ? (
+            <button type="button" onClick={onCancel} className="btn-secondary h-7 px-2.5 text-[11px]">
+              Detener
+            </button>
+          ) : (
+            <button type="button" onClick={onDismiss} className="btn-secondary h-7 px-2.5 text-[11px]">
+              Cerrar
+            </button>
+          )}
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-surface-2">
+        <div className="h-full bg-accent transition-all" style={{ width: `${pct}%` }} />
+      </div>
+      {job.actual && <p className="truncate text-fg-subtle">{job.actual}</p>}
+      {job.error && <p className="text-fg-muted">{job.error}</p>}
+      {job.errores.length > 0 && !running && (
+        <details className="text-fg-subtle">
+          <summary className="cursor-pointer">Ver los que no se pudieron importar</summary>
+          <ul className="mt-1 space-y-0.5">
+            {job.errores.slice(0, 50).map((e) => (
+              <li key={e.archivo} className="truncate">
+                {e.archivo}: {e.error}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function AudioUploadForm({
+  draft,
+  busy,
+  onChange,
+  onCancel,
+  onUpload,
+}: {
+  draft: Draft;
+  busy: boolean;
+  onChange: React.Dispatch<React.SetStateAction<Draft | null>>;
+  onCancel: () => void;
+  onUpload: () => void;
+}) {
+  const canUpload = !!draft.file && draft.nombre.trim().length >= 2;
+  return (
+    <div className="space-y-3 rounded-xl border border-accent/40 bg-surface p-4">
+      <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-dashed border-line px-3 py-3 text-[12px] text-fg-muted hover:border-accent/60">
+        <Upload className="h-4 w-4" />
+        <span className="min-w-0 flex-1 truncate">{draft.file ? draft.file.name : 'Elige un archivo (.mp3, .wav, .m4a, .aac, .ogg, .flac · máx. 60 MB)'}</span>
+        <input
+          type="file"
+          accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*"
+          className="sr-only"
+          onChange={(e) => {
+            const f = e.target.files?.[0] ?? null;
+            onChange((d) => d && { ...d, file: f, nombre: d.nombre || (f ? f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ') : '') });
+          }}
+        />
+      </label>
+      <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
+        <input value={draft.nombre} onChange={(e) => onChange({ ...draft, nombre: e.target.value })} maxLength={80} placeholder="Nombre (p. ej. «Whoosh largo cinematográfico»)" className="input-clean h-9 px-3 text-[13px]" />
+        <div className="flex rounded-lg border border-line p-0.5 text-[12px]" role="radiogroup" aria-label="Tipo de audio">
+          {KINDS.map(([k, label]) => (
+            <button key={k} type="button" role="radio" aria-checked={draft.tipo === k} onClick={() => onChange({ ...draft, tipo: k })} className={`rounded-md px-3 py-1.5 ${draft.tipo === k ? 'bg-surface-2 font-medium text-fg' : 'text-fg-muted hover:text-fg'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <input value={draft.licencia} onChange={(e) => onChange({ ...draft, licencia: e.target.value })} maxLength={200} placeholder="Origen o licencia (opcional)" className="input-clean h-9 w-full px-3 text-[12px]" />
+      <div className="grid gap-2 sm:grid-cols-2">
+        <input value={draft.etiquetas} onChange={(e) => onChange({ ...draft, etiquetas: e.target.value })} placeholder="Etiquetas separadas por comas: transición, épico, gym" className="input-clean h-9 px-3 text-[12px]" />
+        <input value={draft.fuente} onChange={(e) => onChange({ ...draft, fuente: e.target.value })} maxLength={300} placeholder="Fuente (URL o sitio, opcional)" className="input-clean h-9 px-3 text-[12px]" />
+      </div>
+      <input value={draft.nota} onChange={(e) => onChange({ ...draft, nota: e.target.value })} maxLength={300} placeholder="Cuándo usarlo (lo lee Claude): «para revelar una cifra», «intro de tutoriales»…" className="input-clean h-9 w-full px-3 text-[12px]" />
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={onCancel} className="btn-secondary h-8 px-3 text-[12px]">
+          Cancelar
+        </button>
+        <button type="button" onClick={onUpload} disabled={!canUpload || busy} className="btn-primary h-8 px-3 text-[12px]">
+          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />} Subir
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function AudioLibraryItemRow({
+  item,
+  isPlaying,
+  isBusy,
+  onTogglePlay,
+  onChangeState,
+}: {
+  item: Item;
+  isPlaying: boolean;
+  isBusy: boolean;
+  onTogglePlay: () => void;
+  onChangeState: (accion: 'retirar' | 'reactivar') => void;
+}) {
+  const kindLabel = KINDS.find(([k]) => k === item.tipo)![1].replace(/s$/, '');
+  return (
+    <li className={`flex items-start gap-3 rounded-lg border border-line bg-surface px-3 py-2.5 ${item.estado === 'retirada' ? 'opacity-60' : ''}`}>
+      <button type="button" onClick={onTogglePlay} className="mt-0.5 rounded-full border border-line p-1.5 text-fg-muted hover:text-fg" aria-label={isPlaying ? `Pausar ${item.nombre}` : `Escuchar ${item.nombre}`}>
+        {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+      </button>
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <p className="flex flex-wrap items-center gap-x-2 text-[13px] text-fg">
+          <span className="font-medium">{item.nombre}</span>
+          <span className="text-[11px] text-fg-subtle">
+            {kindLabel} · {fmtDur(item.duracion)}
+            {item.bpm ? ` · ${item.bpm} BPM` : ''}
+          </span>
+        </p>
+        {item.nota && <p className="text-[12px] text-fg-muted">{item.nota}</p>}
+        <p className="text-[11px] text-fg-subtle">
+          {item.etiquetas.length ? `${item.etiquetas.join(', ')} · ` : ''}
+          {item.licencia ? `Origen: ${item.licencia} · ` : ''}
+          {item.fuente ? `${item.fuente} · ` : ''}
+          {item.subidoPor}, {new Date(item.fecha).toLocaleDateString('es')}
+        </p>
+      </div>
+      {item.estado === 'activa' ? (
+        <button type="button" disabled={isBusy} onClick={() => onChangeState('retirar')} className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg" aria-label={`Retirar ${item.nombre}`} title="Retirar (Claude dejará de usarlo)">
+          {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+        </button>
+      ) : (
+        <button type="button" disabled={isBusy} onClick={() => onChangeState('reactivar')} className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg" aria-label={`Reactivar ${item.nombre}`}>
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </li>
+  );
+}
+
 /**
  * Biblioteca de audio del equipo: efectos, música, ambientes y audios virales que Claude puede usar
  * en sus ediciones. Cualquier audio vale (el uso es responsabilidad del cliente). Compartida en R2;
@@ -193,7 +354,6 @@ export function AudioLibraryPanel() {
   const items = data?.biblioteca.items ?? [];
   const visible = items.filter((it) => (showRetired ? it.estado === 'retirada' : it.estado === 'activa')).filter((it) => filter === 'todo' || it.tipo === filter);
   const count = (k: Kind) => items.filter((it) => it.estado === 'activa' && it.tipo === k).length;
-  const canUpload = !!draft?.file && draft.nombre.trim().length >= 2;
   const syncNow = async () => {
     setBusy('sync');
     try {
@@ -253,47 +413,7 @@ export function AudioLibraryPanel() {
         </p>
       )}
 
-      {job && (
-        <div className="space-y-2 rounded-xl border border-line bg-surface p-4 text-[12px]">
-          <div className="flex flex-wrap items-center gap-2">
-            {['buscando', 'importando'].includes(job.estado) ? <Loader2 className="h-4 w-4 animate-spin text-accent" /> : <Check className="h-4 w-4 text-accent" />}
-            <span className="font-medium text-fg">
-              {job.estado === 'buscando' ? 'Buscando audios' : job.estado === 'importando' ? 'Importando' : job.estado === 'cancelado' ? 'Importación detenida' : job.estado === 'error' ? 'Error al importar' : 'Importación terminada'} · «{job.pack}»
-            </span>
-            <span className="text-fg-subtle">
-              {job.hechos}/{job.total} · {job.nuevos} nuevos · {job.duplicados} repetidos{job.errores.length ? ` · ${job.errores.length} con error` : ''}
-            </span>
-            <span className="ml-auto flex gap-2">
-              {['buscando', 'importando'].includes(job.estado) ? (
-                <button type="button" onClick={() => void cancelJob()} className="btn-secondary h-7 px-2.5 text-[11px]">
-                  Detener
-                </button>
-              ) : (
-                <button type="button" onClick={() => setJob(null)} className="btn-secondary h-7 px-2.5 text-[11px]">
-                  Cerrar
-                </button>
-              )}
-            </span>
-          </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-surface-2">
-            <div className="h-full bg-accent transition-all" style={{ width: `${job.total ? Math.round((job.hechos / job.total) * 100) : 0}%` }} />
-          </div>
-          {job.actual && <p className="truncate text-fg-subtle">{job.actual}</p>}
-          {job.error && <p className="text-fg-muted">{job.error}</p>}
-          {job.errores.length > 0 && !['buscando', 'importando'].includes(job.estado) && (
-            <details className="text-fg-subtle">
-              <summary className="cursor-pointer">Ver los que no se pudieron importar</summary>
-              <ul className="mt-1 space-y-0.5">
-                {job.errores.slice(0, 50).map((e) => (
-                  <li key={e.archivo} className="truncate">
-                    {e.archivo}: {e.error}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </div>
-      )}
+      {job && <AudioImportJobCard job={job} onCancel={() => void cancelJob()} onDismiss={() => setJob(null)} />}
 
       {organizing && <AudioOrganizer onClose={() => setOrganizing(false)} onSaved={() => void load()} />}
 
@@ -306,45 +426,13 @@ export function AudioLibraryPanel() {
       />
 
       {draft && (
-        <div className="space-y-3 rounded-xl border border-accent/40 bg-surface p-4">
-          <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-dashed border-line px-3 py-3 text-[12px] text-fg-muted hover:border-accent/60">
-            <Upload className="h-4 w-4" />
-            <span className="min-w-0 flex-1 truncate">{draft.file ? draft.file.name : 'Elige un archivo (.mp3, .wav, .m4a, .aac, .ogg, .flac · máx. 60 MB)'}</span>
-            <input
-              type="file"
-              accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*"
-              className="sr-only"
-              onChange={(e) => {
-                const f = e.target.files?.[0] ?? null;
-                setDraft((d) => d && { ...d, file: f, nombre: d.nombre || (f ? f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ') : '') });
-              }}
-            />
-          </label>
-          <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
-            <input value={draft.nombre} onChange={(e) => setDraft({ ...draft, nombre: e.target.value })} maxLength={80} placeholder="Nombre (p. ej. «Whoosh largo cinematográfico»)" className="input-clean h-9 px-3 text-[13px]" />
-            <div className="flex rounded-lg border border-line p-0.5 text-[12px]" role="radiogroup" aria-label="Tipo de audio">
-              {KINDS.map(([k, label]) => (
-                <button key={k} type="button" role="radio" aria-checked={draft.tipo === k} onClick={() => setDraft({ ...draft, tipo: k })} className={`rounded-md px-3 py-1.5 ${draft.tipo === k ? 'bg-surface-2 font-medium text-fg' : 'text-fg-muted hover:text-fg'}`}>
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <input value={draft.licencia} onChange={(e) => setDraft({ ...draft, licencia: e.target.value })} maxLength={200} placeholder="Origen o licencia (opcional)" className="input-clean h-9 w-full px-3 text-[12px]" />
-          <div className="grid gap-2 sm:grid-cols-2">
-            <input value={draft.etiquetas} onChange={(e) => setDraft({ ...draft, etiquetas: e.target.value })} placeholder="Etiquetas separadas por comas: transición, épico, gym" className="input-clean h-9 px-3 text-[12px]" />
-            <input value={draft.fuente} onChange={(e) => setDraft({ ...draft, fuente: e.target.value })} maxLength={300} placeholder="Fuente (URL o sitio, opcional)" className="input-clean h-9 px-3 text-[12px]" />
-          </div>
-          <input value={draft.nota} onChange={(e) => setDraft({ ...draft, nota: e.target.value })} maxLength={300} placeholder="Cuándo usarlo (lo lee Claude): «para revelar una cifra», «intro de tutoriales»…" className="input-clean h-9 w-full px-3 text-[12px]" />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setDraft(null)} className="btn-secondary h-8 px-3 text-[12px]">
-              Cancelar
-            </button>
-            <button type="button" onClick={() => void upload()} disabled={!canUpload || busy === 'subir'} className="btn-primary h-8 px-3 text-[12px]">
-              {busy === 'subir' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />} Subir
-            </button>
-          </div>
-        </div>
+        <AudioUploadForm
+          draft={draft}
+          busy={busy === 'subir'}
+          onChange={setDraft}
+          onCancel={() => setDraft(null)}
+          onUpload={() => void upload()}
+        />
       )}
 
       <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -365,36 +453,14 @@ export function AudioLibraryPanel() {
       ) : (
         <ul className="space-y-2">
           {visible.map((it) => (
-            <li key={it.id} className={`flex items-start gap-3 rounded-lg border border-line bg-surface px-3 py-2.5 ${it.estado === 'retirada' ? 'opacity-60' : ''}`}>
-              <button type="button" onClick={() => toggle(it.id)} className="mt-0.5 rounded-full border border-line p-1.5 text-fg-muted hover:text-fg" aria-label={playing === it.id ? `Pausar ${it.nombre}` : `Escuchar ${it.nombre}`}>
-                {playing === it.id ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              </button>
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <p className="flex flex-wrap items-center gap-x-2 text-[13px] text-fg">
-                  <span className="font-medium">{it.nombre}</span>
-                  <span className="text-[11px] text-fg-subtle">
-                    {KINDS.find(([k]) => k === it.tipo)![1].replace(/s$/, '')} · {fmtDur(it.duracion)}
-                    {it.bpm ? ` · ${it.bpm} BPM` : ''}
-                  </span>
-                </p>
-                {it.nota && <p className="text-[12px] text-fg-muted">{it.nota}</p>}
-                <p className="text-[11px] text-fg-subtle">
-                  {it.etiquetas.length ? `${it.etiquetas.join(', ')} · ` : ''}
-                  {it.licencia ? `Origen: ${it.licencia} · ` : ''}
-                  {it.fuente ? `${it.fuente} · ` : ''}
-                  {it.subidoPor}, {new Date(it.fecha).toLocaleDateString('es')}
-                </p>
-              </div>
-              {it.estado === 'activa' ? (
-                <button type="button" disabled={busy === it.id} onClick={() => void setState(it.id, 'retirar')} className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg" aria-label={`Retirar ${it.nombre}`} title="Retirar (Claude dejará de usarlo)">
-                  {busy === it.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
-                </button>
-              ) : (
-                <button type="button" disabled={busy === it.id} onClick={() => void setState(it.id, 'reactivar')} className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg" aria-label={`Reactivar ${it.nombre}`}>
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </li>
+            <AudioLibraryItemRow
+              key={it.id}
+              item={it}
+              isPlaying={playing === it.id}
+              isBusy={busy === it.id}
+              onTogglePlay={() => toggle(it.id)}
+              onChangeState={(accion) => void setState(it.id, accion)}
+            />
           ))}
         </ul>
       )}
