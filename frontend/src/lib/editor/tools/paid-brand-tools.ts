@@ -101,8 +101,7 @@ const puntuarBorrador = tool({
 
 const pedirAprobacion = tool({
   name: 'pedir_aprobacion',
-  description:
-    'Pide a la persona que apruebe un gasto (imágenes IA, avatar, clips IA, clonación Seedance, locuciones, escenas UGC, doblaje o palabras corregidas). Estima el costo primero con `*_costo` y pide el total del lote de una vez. Después TERMINA tu turno.',
+  description: 'Pide aprobación de gasto (imágenes, avatar, clips IA, clonación, voz, UGC, doblaje). Estima primero con `*_costo`, pide el total y termina el turno.',
   schema: z.object({ concepto: z.string().min(3).max(200), montoUSD: z.number().positive().max(20) }),
   run: async (editId, input) => {
     const ap = await requestApproval(editId, input.concepto, input.montoUSD);
@@ -295,8 +294,7 @@ const usarMarca = tool({
 
 const cortarPalabras = tool({
   name: 'cortar_palabras',
-  description:
-    'Corte POR PALABRA dentro de una frase que se conserva: quita (o restaura) la secuencia exacta de palabras «quitar» de la frase. Con detectar: true busca arranques repetidos en todo el guion. $0.',
+  description: 'Corta o restaura palabras exactas dentro de una frase conservada; `detectar: true` busca arranques repetidos en el guion. $0.',
   schema: z.object({
     cortes: z
       .array(z.object({ frase: z.string(), quitar: z.string().min(1).max(200), ocurrencia: z.number().int().min(1).max(10).default(1), restaurar: z.boolean().default(false) }))

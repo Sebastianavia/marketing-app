@@ -10,8 +10,7 @@ import { buildContactSheet, reviewDraftVisually } from '../contact-sheet';
 
 export const hojaContactoBorradorTool = {
   name: 'hoja_contacto_borrador',
-  description:
-    'Genera UNA sola imagen mosaico (Contact Sheet 4×3 con timestamps quemados) del borrador actual o del video original para revisarlo con un único Read (~1,500 tokens en vez de 30,000+ por decenas de fotogramas sueltos). $0.',
+  description: 'Genera UNA imagen mosaico 4×3 con timestamps del borrador/original para revisarla con un único Read. $0.',
   schema: z.object({
     fuente: z.enum(['borrador', 'original']).default('borrador').describe('Qué video inspeccionar'),
     columnas: z.number().int().min(2).max(6).optional().describe('Columnas del mosaico (default 4)'),
@@ -44,8 +43,7 @@ export const hojaContactoBorradorTool = {
 
 export const revisarBorradorVisualTool = {
   name: 'revisar_borrador_visual',
-  description:
-    'Ejecuta control de calidad visual rápido del borrador actual usando un Contact Sheet 4×3 evaluado por un modelo económico (Gemini Flash / Haiku). Devuelve puntajeVisual (0–100) y lista corta de problemas por segundo sin cargar imágenes pesadas en tu historial. $0–$0.001.',
+  description: 'QA visual económico (Flash/Haiku sobre Contact Sheet 4×3): devuelve puntajeVisual (0–100) y problemas por segundo sin cargar imágenes en tu contexto. $0–$0.001.',
   schema: z.object({
     enfoque: z.string().max(240).optional().describe('Aspecto específico a revisar (ej. "subtítulos y cara", "cambios de fondo")'),
   }),

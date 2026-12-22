@@ -393,10 +393,6 @@ export const CAPABILITIES_RADAR: Array<{ titulo: string; items: string[] }> = [
   },
 ];
 
-function radarText(): string {
-  return CAPABILITIES_RADAR.map((g) => `${g.titulo}:\n${g.items.map((i) => `- ${i}`).join('\n')}`).join('\n');
-}
-
 // ── Prompt ───────────────────────────────────────────────────────────────────
 
 /**
@@ -508,7 +504,22 @@ export const LULO_BASE_RULES: Array<{ area: string; reglas: string[] }> = [
   },
 ];
 
-const baseRulesText = () => LULO_BASE_RULES.map((g) => `${g.area}:\n${g.reglas.map((r) => `- ${r}`).join('\n')}`).join('\n');
+/**
+ * Reglas críticas de `LULO_BASE_RULES` que NO están ya cubiertas en `VIRAL_DIRECTION_PRINCIPLES`
+ * (evita duplicar ~14 KB entre el criterio creativo, el manual y `radarText()` en cada turno de Opus).
+ * El listado completo sigue intacto en `LULO_BASE_RULES` / `CAPABILITIES_RADAR` para la pestaña Manual.
+ */
+const COMPACT_BASE_RULES_FOR_PROMPT = `Lo que se muestra:
+- Prohibidas tarjetas de texto que solo repiten lo que dicen la voz y el subtítulo; el gráfico muestra prueba, cifra, objeto o captura real.
+- Si se nombra una app/prueba y falta captura real: cartel discreto «PENDIENTE: captura real» y avisar; nunca inventarla ni usar arte tipo Paint/emojis como iconos.
+- Un solo elemento visual a la vez además del subtítulo; margen ≥ 60 px, texto ≥ 42 px (en 1920), máx. 12 palabras por gráfico.
+- Pantalla dividida solo mientras muestra algo, entrando/saliendo con empuje vertical sincronizado (nunca fade transparente que duplique a la persona).
+Encuadre y cierre:
+- Cabeza completa siempre en cuadro con aire arriba ≥ 4 % del alto (nunca cortar frente/pelo).
+- CTA dura ≥ 4 s desde que se dice y el video cierra ~0,8 s después de la última palabra; si se regala recurso, mostrar portada real o avisar si falta.
+Entrega:
+- Si el crudo trae dos ganchos (A y B), generar dos variantes (nunca ambos en el mismo video).
+- Antes de entregar: revisa con revisar_borrador_visual / hoja_contacto_borrador y escuchar_audio; informa arriba qué comprobaste y qué NO pudiste comprobar. Si una regla no la soporta el motor, avisa con el segundo exacto.`;
 
 export async function manualPrompt(): Promise<string> {
   const { manual } = await loadManual();
@@ -523,20 +534,19 @@ export async function manualPrompt(): Promise<string> {
     const slice = rs.slice(0, Math.min(6, MAX_TOTAL_RULES - totalIncluded));
     lines.push(`${AREA_LABEL[area]}:`);
     for (const r of slice) {
-      lines.push(`- [${r.id}${r.confirmaciones > 1 ? ` · confirmada ${r.confirmaciones}×` : ''}] ${r.regla}${r.porQue ? ` (${r.porQue})` : ''}`);
+      lines.push(`- [${r.id}${r.confirmaciones > 1 ? ` · ${r.confirmaciones}×` : ''}] ${r.regla}${r.porQue ? ` (${r.porQue})` : ''}`);
       totalIncluded++;
     }
   }
   const omitted = Math.max(0, activas.length - totalIncluded);
-  const moreNote = omitted > 0 ? `\n(+${omitted} reglas adicionales en el manual completo: consulta ver_manual si necesitas detalle de un área específica.)` : '';
+  const moreNote = omitted > 0 ? `\n(+${omitted} reglas más: consulta ver_manual si necesitas detalle.)` : '';
   return `
-## CRITERIO BASE DE LULO (para cualquier video; si la edición es de una marca con estándar, su estándar manda)
-${baseRulesText()}
+## CRITERIO BASE DE LULO (si la edición tiene estándar de marca, su estándar manda)
+${COMPACT_BASE_RULES_FOR_PROMPT}
 
-## MANUAL DE EDICIÓN LULO (top ${totalIncluded} reglas aprendidas del equipo; versión ${manual.version})
-Estas reglas salen de lo que el equipo ha pedido en videos anteriores: síguelas por encima de tus preferencias generales (las más confirmadas pesan más). Si el pedido de la persona contradice una regla, manda el pedido.
+## MANUAL DE EDICIÓN LULO (top ${totalIncluded} reglas aprendidas del equipo · v${manual.version})
+Pesan por encima de preferencias generales (las más confirmadas pesan más); el pedido directo del usuario siempre manda.
 ${lines.join('\n')}${moreNote}
 
-## LO QUE PUEDES USAR (radar: recursos disponibles, no obligaciones; elige lo que pida cada video, con equilibrio)
-${radarText()}`;
+(Catálogo completo de recursos y herramientas: \`catalogo_edicion\`, \`biblioteca_audio\`, \`avatares_y_voces\` y herramientas MCP.)`;
 }

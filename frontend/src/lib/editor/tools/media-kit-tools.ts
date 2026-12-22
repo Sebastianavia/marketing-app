@@ -43,8 +43,7 @@ import { AgentToolError, assertIdle, editPlate, planBeats, tool, type AgentTool 
 
 const catalogoEdicion = tool({
   name: 'catalogo_edicion',
-  description:
-    'Todo lo que puedes usar en el plan de dirección (dirigir_edicion): efectos de sonido con cuándo usar cada uno, estilos de música (BPM y para qué), movimientos de cámara, transiciones, modos de elementos visuales, animaciones de subtítulos, efectos de palabra clave, fuentes, música propia de la persona y los archivos (imágenes, videos, audios) que hay en la carpeta de la edición. $0.',
+  description: 'Catálogo completo para dirigir_edicion: SFX, música, cámara, transiciones, elementos, subtítulos, fuentes, kit gráfico y archivos de la carpeta. $0.',
   schema: z.object({}),
   run: async (editId) => {
     const p = await getEdit(editId);
@@ -142,8 +141,7 @@ const catalogoEdicion = tool({
 
 const bibliotecaAudio = tool({
   name: 'biblioteca_audio',
-  description:
-    'Biblioteca de audio DEL EQUIPO (compartida): música, efectos, ambientes y audios virales reales que subió el equipo, con etiquetas de ánimo, colección y categoría y BPM de la música. Sin texto ni etiquetas devuelve el VOCABULARIO. Úsalos en dirigir_edicion con archivo «biblioteca:<id>». $0.',
+  description: 'Biblioteca de audio compartida (música, SFX, ambientes, BPM y etiquetas). Sin filtros devuelve el vocabulario. Usa `biblioteca:<id>` en dirigir_edicion. $0.',
   schema: LibrarySearchSchema,
   run: async (_editId, input) => {
     const { biblioteca, compartida, aviso } = await loadLibrary();
@@ -184,8 +182,7 @@ const guardarEnBiblioteca = tool({
 
 const beatsMusica = tool({
   name: 'beats_musica',
-  description:
-    'Cuadrícula de beats de la música (en segundos del video, línea principal): bpm, cada tiempo (beats), inicio de compás (compases) y golpes fuertes (golpes/«drops»). Úsala para cortar, hacer punch y poner efectos EN el beat. $0.',
+  description: 'Cuadrícula de beats (bpm, beats, compases, golpes) en segundos del video final para sincronizar cortes, punch y efectos. $0.',
   schema: z.object({
     desde: z.number().min(0).optional(),
     hasta: z.number().min(0).optional(),
@@ -236,11 +233,7 @@ const beatsMusica = tool({
 const kitGrafico = tool({
   name: 'kit_grafico',
   description:
-    'Kit de gráficos de Lulo: piezas animadas con la paleta del video, listas en segundos y con calidad constante (HyperFrames por debajo, .mov transparente en kit/). Tipos: ' +
-    Object.entries(KIT_CATALOG)
-      .map(([k, v]) => `${k} — ${v}`)
-      .join(' | ') +
-    ' Devuelve el archivo y el elemento listo para el plan (modo «capa»). Con colocarEn (segundo del video final) y agregar: true se añade solo al plan. La misma pieza no se vuelve a renderizar. $0.',
+    `Crea piezas animadas transparentes (.mov en kit/) con la paleta del video. Tipos: ${Object.keys(KIT_CATALOG).join(', ')} (detalle en catalogo_edicion). Usa colocarEn + agregar:true para añadir al plan. $0.`,
   schema: KitInputSchema,
   run: async (editId, input) => {
     const p = await getEdit(editId);
@@ -290,8 +283,7 @@ const kitGrafico = tool({
 
 const zonasDeCambio = tool({
   name: 'zonas_de_cambio',
-  description:
-    'Analiza una grabación de pantalla (archivo de la carpeta) y devuelve dónde y cuándo cambia algo: tramos con su recuadro (x, y, w, h de 0 a 1) y un zoom sugerido. Úsalo para los enfoques (zoom + cursor + clic) de kit_grafico tipo «pantalla». $0.',
+  description: 'Detecta dónde y cuándo cambia una grabación de pantalla (x, y, w, h y zoom sugerido) para enfoques de kit_grafico tipo «pantalla». $0.',
   schema: z.object({ archivo: z.string().min(1).max(300) }),
   run: async (editId, input) => {
     const p = await getEdit(editId);
@@ -314,8 +306,7 @@ const zonasDeCambio = tool({
 
 const disenarPortada = tool({
   name: 'disenar_portada',
-  description:
-    'Diseña la portada del borrador actual: un fotograma LIMPIO del video base (t = segundo de la línea principal, como en palabras_borrador; sin subtítulos ni gráficos) con la persona recortada (MediaPipe, si está instalado), texto GRANDE detrás de ella con la paleta del video y palabras destacadas. $0.',
+  description: 'Diseña portada sobre fotograma limpio en segundo `t` (línea principal), con recorte de persona y texto grande detrás en la paleta del video. $0.',
   schema: z.object({
     t: z.number().min(0).max(3600),
     texto: z.string().trim().min(2).max(60),

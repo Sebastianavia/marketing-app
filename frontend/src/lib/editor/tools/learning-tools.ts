@@ -22,24 +22,21 @@ import { AgentToolError, tool, type AgentTool } from './shared';
 
 const verFeedback = tool({
   name: 'ver_feedback',
-  description:
-    'Estado y notas de los borradores de esta edición subidos a la app de feedback (En revisión del equipo, Enviado a Claude, Claude trabajando, Claude respondió, Versión anterior). Tiempos [mm:ss] DEL BORRADOR subido: ubícalos con palabras_borrador. $0.',
+  description: 'Estado y notas de los borradores subidos a Feedback. Tiempos [mm:ss] del borrador: ubícalos con palabras_borrador. $0.',
   schema: z.object({}),
   run: async (editId) => originFeedbackForClaude('edicion', editId),
 });
 
 const tomarFeedback = tool({
   name: 'tomar_feedback',
-  description:
-    'Extrae las notas y el feedback que el equipo envió a Claude desde la app de feedback (estado «Enviado a Claude»): las descarga y deja esa versión en «Claude trabajando». Devuelve las notas para ejecutarlas. `key` sale de ver_feedback. $0.',
+  description: 'Descarga las notas enviadas desde Feedback y pasa la versión a «Claude trabajando». `key` sale de ver_feedback. $0.',
   schema: z.object({ key: z.string().min(1).max(400) }),
   run: async (editId, { key }) => takeFeedbackFromAgent(key, 'Claude · editor', { servicio: 'edicion', id: editId }),
 });
 
 const responderFeedback = tool({
   name: 'responder_feedback',
-  description:
-    'Al terminar de aplicar el feedback, deja tu respuesta para el equipo: nota por nota qué cambiaste y qué no se pudo (y por qué). La verán en la app de feedback y el video pasa a «Claude respondió». $0.',
+  description: 'Publica tu respuesta nota por nota en Feedback (qué cambiaste y qué no) y marca «Claude respondió». $0.',
   schema: z.object({ key: z.string().min(1).max(400), resumen: z.string().min(10).max(4000) }),
   run: async (editId, { key, resumen }) => ({
     ...(await respondFromAgent(key, resumen, { servicio: 'edicion', id: editId })),
@@ -49,8 +46,7 @@ const responderFeedback = tool({
 
 const verManual = tool({
   name: 'ver_manual',
-  description:
-    'El MANUAL DE EDICIÓN de Lulo (compartido por el equipo): todas las reglas activas con su id, área, por qué y cuántas veces el feedback las confirmó. Úsalo antes de aprender_del_feedback para confirmar reglas existentes en vez de duplicarlas. $0.',
+  description: 'Manual de edición compartido: reglas activas con id, área y confirmaciones. Consúltalo antes de aprender_del_feedback para no duplicar. $0.',
   schema: z.object({}),
   run: async () => {
     const { manual, compartido, aviso } = await loadManual();
@@ -67,8 +63,7 @@ const verManual = tool({
 
 const aprenderDelFeedback = tool({
   name: 'aprender_del_feedback',
-  description:
-    'Guarda en el MANUAL DE EDICIÓN (compartido por los 4 del equipo) lo aprendido del feedback o de lo que pide la persona: reglas GENERALES y accionables para cualquier video. Cada lección: area, regla, porQue, nota (la del equipo que la originó) y, si repite una regla existente, confirma = su id (ver_manual). Entran activas al momento. $0.',
+  description: 'Guarda reglas generales en el Manual compartido (area, regla, porQue, nota; usa confirma=id si ya existe en ver_manual). $0.',
   schema: z.object({ lecciones: z.array(LessonSchema).min(1).max(12) }),
   run: async (editId, { lecciones }) => {
     const p = await getEdit(editId);
@@ -105,8 +100,7 @@ const guardarSkill = tool({
 
 const verEstilosEdicion = tool({
   name: 'ver_estilos_edicion',
-  description:
-    'Lista todos los Estilos de Edición extraídos de videos de referencia (técnicas de animaciones, cambios de fondo, ritmo, cortes, zooms, transiciones, SFX, hook y mejoras aprendidas en videos previos). Úsala para estudiar cómo replicar una técnica manteniendo siempre los colores y fuentes del cliente. $0.',
+  description: 'Lista Estilos de Edición extraídos (animaciones, fondos, cortes, ritmo, SFX, aprendizajes). Replica técnicas respetando siempre colores/fuentes del cliente. $0.',
   schema: z.object({}),
   run: async () => {
     const { styles } = await listEditingStyles();
@@ -126,8 +120,7 @@ const verEstilosEdicion = tool({
 
 const mejorarEstiloEdicion = tool({
   name: 'mejorar_estilo_edicion',
-  description:
-    'Guarda una mejora técnica aprendida al aplicar un Estilo de Edición (qué animación, cambio de fondo, recorte, transición, timing o ajuste de SFX funcionó bien y qué evitar la próxima vez). Se comparte con el equipo en R2 para que Claude ejecute ese estilo cada vez mejor. Nunca guardes colores ni fuentes de un cliente específico como regla fija. $0.',
+  description: 'Guarda una mejora técnica aprendida de un Estilo de Edición (compartida en R2). Nunca guardes colores/fuentes de un cliente como regla fija. $0.',
   schema: z.object({
     styleId: z.string().min(4).max(60).describe('ID del estilo de edición (de ver_edicion o ver_estilos_edicion)'),
     tecnica: z.string().trim().min(3).max(160).describe('Área o técnica (ej. "Cambio de fondo con cutout", "Animación de subtítulos", "Transición en hook")'),
@@ -158,8 +151,7 @@ const mejorarEstiloEdicion = tool({
 
 const registrarMetricas = tool({
   name: 'registrar_metricas',
-  description:
-    'Registra las métricas reales de este video publicado (de una captura o CSV que la persona adjuntó: léelos tú con Read) y cruza la curva de retención con el plan: en cada caída fuerte te dice qué había en pantalla, cuántos segundos llevaba sin cambio visual y qué se decía. Con eso guarda lecciones con evidencia (aprender_del_feedback). retencion: [{t (segundo del video publicado), pct}] con todos los puntos que puedas leer de la gráfica. Se comparte con el equipo (para comparar y la mejor hora). $0.',
+  description: 'Registra métricas reales del video publicado (captura/CSV leídos con Read) y cruza retención [{t, pct}] contra el plan para detectar caídas y guardar lecciones. $0.',
   schema: MetricInputSchema,
   run: async (editId, input) => {
     const p = await getEdit(editId);
@@ -183,8 +175,7 @@ const mejorHora = tool({
 
 const analizarReferencia = tool({
   name: 'analizar_referencia',
-  description:
-    'Mide un video de referencia viral (url de YouTube/TikTok/Instagram que se baja con yt-dlp, o un archivo de la carpeta o del material): cortes por minuto, duración media y máxima de los planos, primer corte, volumen y BPM, y deja una HOJA de 12 fotogramas (Read) para que veas subtítulos, colores, gráficos y encuadres. Luego guarda tu ficha con guardar_referencia. El video es solo para medir: nunca lo uses dentro de una edición. $0.',
+  description: 'Mide un video de referencia (url o archivo): cortes/min, planos, volumen, BPM y mosaico de 12 fotogramas (Read). Solo análisis; nunca lo insertes en la edición. $0.',
   schema: z.object({ url: z.string().url().optional(), archivo: z.string().max(400).optional(), nombre: z.string().max(80).optional() }),
   run: async (editId, input) => {
     let archivo: string | undefined;
@@ -205,8 +196,7 @@ const analizarReferencia = tool({
 
 const guardarReferencia = tool({
   name: 'guardar_referencia',
-  description:
-    'Guarda (compartida con el equipo) la ficha de una referencia medida con analizar_referencia, con lo que viste: estilo (subtítulos, colores, gráficos, encuadres, ritmo), ideas concretas para imitar y cuándo usarla. Después cualquier Claude puede imitarla (referencias). $0.',
+  description: 'Guarda la ficha compartida de una referencia medida con analizar_referencia (estilo, ideas replicables y cuándo usarla). $0.',
   schema: z.object({
     id: z.string().max(20),
     nombre: z.string().max(80).optional(),

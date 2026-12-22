@@ -139,8 +139,7 @@ function structureNote(p: EditProject) {
 
 const verEdicion = tool({
   name: 'ver_edicion',
-  description:
-    'Estado completo de la edición: perfil de estilo (subtítulos, gancho, ritmo, sonido, gráficos, formato), frases con tiempos del video ORIGINAL y si se cortan, partes, gráficos, borrador actual y carpeta de trabajo. Úsala siempre antes de cambiar algo.',
+  description: 'Estado de la edición: perfil, frases con tiempos del original, partes, gráficos, estilo de edición, borrador y carpeta. Úsala antes de editar.',
   schema: z.object({}),
   run: async (editId) => {
     const p = await getEdit(editId);
@@ -224,8 +223,7 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
 
 const palabrasBorrador = tool({
   name: 'palabras_borrador',
-  description:
-    'Cada palabra que se dice con su inicio y fin EN EL VIDEO DEL BORRADOR (ya con los cortes del motor), y el texto de cada frase. Úsala para sincronizar textos, capturas, zooms o efectos con lo que se va diciendo.',
+  description: 'Palabras y frases con inicio/fin EN EL BORRADOR (ya cortado) para sincronizar gráficos, zooms, capturas y SFX.',
   schema: z.object({}),
   run: async (editId) => {
     const p = await getEdit(editId);
@@ -399,8 +397,7 @@ const renderizarHtmlVideo = tool({
 
 const dirigirEdicion = tool({
   name: 'dirigir_edicion',
-  description:
-    'Guarda TU plan de dirección y el motor lo ejecuta tal cual al renderizar: camara, transiciones, color, subtitulos, palabrasClave, gancho, graficos, estiloGraficos, elementos, sonidos, musica, voz, ambientes y volumenFinal. TIEMPOS EN SEGUNDOS DEL VIDEO FINAL (palabras_borrador). `borrar: true` quita el plan entero. Después, renderizar.',
+  description: 'Guarda el plan de dirección (camara, transiciones, color, subtitulos, graficos, elementos, sonidos, musica, voz, ambientes). Tiempos del video final (palabras_borrador). `borrar: true` limpia el plan.',
   schema: DirectionInputSchema.extend({ borrar: z.boolean().optional() }),
   run: async (editId, input) => {
     const { borrar, ...plan } = input;

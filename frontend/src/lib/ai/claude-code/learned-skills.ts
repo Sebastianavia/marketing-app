@@ -195,10 +195,10 @@ export async function changeLearnedSkill(nombre: string, accion: 'retirar' | 're
 // ── Herramientas para los agentes (editor, Estudio, Director) ────────────────
 
 export const LEARNED_LIST_DESCRIPTION =
-  'Las SKILLS APRENDIDAS del equipo (compartidas por los 4): recetas que escribieron los Claude de Lulo con lo que funcionó (pasos, herramientas, prompts, ajustes, costos). Sin `nombre`: la lista con descripción y versión. Con `nombre`: la skill completa (léela antes de actualizarla con guardar_skill). Las activas ya están cargadas como skills en tu sesión (plugin lulo-video). $0.';
+  'Skills aprendidas del equipo (recetas reutilizables). Sin `nombre`: lista con versión; con `nombre`: contenido completo (léela antes de guardar_skill). $0.';
 
 export const LEARNED_SAVE_DESCRIPTION =
-  'Crea o MEJORA una skill aprendida (SKILL.md compartido por el equipo; la cargan todos los Claude de Lulo desde su siguiente turno). Úsala cuando la persona pida «actualiza/guarda la skill» o cuando descubras una técnica que valga para otros videos: una receta concreta (pasos, herramientas de Lulo, prompts que funcionaron, ajustes, costos reales, errores a evitar). REEMPLAZA la skill entera: para actualizar, lee antes la actual con skills_aprendidas y envíala completa con lo nuevo integrado (no borres lo que sigue valiendo). Una skill por tema; mejor ampliar una existente que crear otra parecida. Las reglas cortas de criterio van al manual de edición; los pasos y recetas, aquí. Las skills del repo (hyperframes, media-use…) no se pueden cambiar. Queda historial para volver atrás. $0.';
+  'Crea o actualiza una skill aprendida (SKILL.md compartida por el equipo, se carga desde el siguiente turno; recetas y pasos concretos, reglas cortas van al manual). Reemplaza la skill entera: lee antes la actual con skills_aprendidas e integra lo nuevo. No edita skills del repo (hyperframes, media-use). $0.';
 
 export const LearnedListSchema = z.object({ nombre: z.string().trim().max(60).optional() });
 

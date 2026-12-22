@@ -83,7 +83,7 @@ async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
 
 const clonacionCosto = bridgeTool({
   name: 'clonacion_costo',
-  description: 'Clonación y reemplazo (Seedance 2.0): cuánto costaría reemplazar la persona (y opcionalmente objeto o voz) de un clip corto (1,8–15 s). No gasta. $0.',
+  description: 'Calcula costo de reemplazar persona/objeto/voz en un clip (Muse Video 2.0 Ext o Seedance 2.0). No gasta. $0.',
   schema: ClonInput,
   run: async (editId, input) => {
     const plan = await clonPlan(await getEdit(editId), input);
@@ -187,10 +187,7 @@ const VideoIaBase = z.object({
   modelo: z
     .enum(VIDEO_IA_MODELS)
     .default(MUSE_MODEL)
-    .describe(
-      'muse-video-2-ext = Muse Video 2.0 Ext (PREFERIDO por precio: ~$0,015/s lista a 720p con audio, 4–30 s, hasta 20 imágenes, video ≤120 s, edición y extensión con continuarTarea). ' +
-        'gemini-omni-flash-preview (~$0,10/s, 720p) o seedance-2.0/-fast/-mini (480p–4k, más caro).'
-    ),
+    .describe('muse-video-2-ext (preferido: ~$0,015/s, 720p+audio, 4–30s, editar/extender), gemini-omni-flash-preview (~$0,10/s) o seedance-2.0/-fast/-mini.'),
   prompt: z.string().trim().min(3).max(4000),
   negativePrompt: z.string().max(1000).optional().describe('Solo Muse: elementos a evitar en el video.'),
   modo: z.enum(['auto', 'edit', 'extend', 'video_to_video', 'reference', 'text_to_video', 'image_to_video']).optional().describe('Solo Muse: modo de generación (omítelo para selección automática).'),
@@ -265,7 +262,7 @@ async function videoIaPlan(p: EditProject, input: VideoIaInput) {
 
 const videoIaCosto = bridgeTool({
   name: 'video_ia_costo',
-  description: 'Edición y generación con IA sobre un video subido (Gemini Omni Flash preview o Seedance 2.0): calcula costo sin gastar. $0.',
+  description: 'Calcula costo de editar/generar/extender video con IA (Muse Video 2.0 Ext, Omni Flash o Seedance). No gasta. $0.',
   schema: VideoIaBase,
   run: async (editId, input) => {
     const plan = await videoIaPlan(await getEdit(editId), input);
@@ -381,7 +378,7 @@ async function trimForUpload(p: EditProject, src: string, tramo: { desde: number
 
 const videoIaEditar = bridgeTool({
   name: 'video_ia_editar',
-  description: 'Edición y generación con IA sobre un video subido (Gemini Omni Flash preview o Seedance 2.0). DE PAGO: requiere aprobacionId aprobado.',
+  description: 'Edita, genera o extiende video con IA (Muse Video 2.0 Ext, Omni Flash o Seedance). DE PAGO: requiere aprobacionId aprobado.',
   schema: VideoIaBase.extend({ aprobacionId: z.string().min(3) }),
   run: async (editId, input) => {
     const p0 = await getEdit(editId);

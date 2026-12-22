@@ -42,7 +42,6 @@ import {
   resolveEditFile,
   sleep,
   verifyBeforeSpend,
-  wrapPaidError,
   type EditorBridgeTool,
 } from './bridge/shared';
 import { BRIDGE_VIDEO_AI_TOOLS } from './bridge/video-ai-tools';
@@ -62,8 +61,7 @@ export { BridgeToolError, type EditorBridgeTool };
 
 const avataresYVoces = tool({
   name: 'avatares_y_voces',
-  description:
-    'Lista todos los avatares guardados en Lulo Studio (personas con sus fotos de referencia) y las voces de ElevenLabs (clonadas y predeterminada). Úsala antes de imagen_crear, avatar_video, clip_ia_generar, clonacion_video o voz_generar. $0.',
+  description: 'Lista avatares guardados y voces de ElevenLabs (clonadas y de catálogo). Úsala antes de generar imagen, avatar, clip, clonación o voz. $0.',
   schema: z.object({}),
   run: async () => {
     const avatars = await listAvatars().catch(() => []);
@@ -89,8 +87,7 @@ const avataresYVoces = tool({
 
 const avatarFotos = tool({
   name: 'avatar_fotos',
-  description:
-    'Copia las fotos de referencia de un avatar guardado (portada primero) dentro de `claude/avatares/<avatarId>/` en la carpeta de tu edición para que puedas verlas con Read o usarlas en FFmpeg, HyperFrames o en pantalla dividida. $0.',
+  description: 'Copia fotos de referencia de un avatar en `claude/avatares/<avatarId>/` (portada primero) para Read, FFmpeg o HyperFrames. $0.',
   schema: z.object({
     avatarId: z.string().min(1),
     max: z.number().int().min(1).max(14).default(6),
@@ -119,10 +116,7 @@ const ImagenBase = z.object({
   modelo: z
     .string()
     .optional()
-    .describe(
-      `Vacío = ${DEFAULT_IMAGE_MODEL}. ` +
-        IMAGE_MODELS.map((m) => `${m.id} (${m.name}; hasta ${m.maxRefs} referencias; resoluciones ${m.resolutions.join('/')}; ≈$${Object.values(m.pricePerImage)[0]}/imagen)`).join(' · ')
-    ),
+    .describe(`Default: ${DEFAULT_IMAGE_MODEL}. IDs: ${IMAGE_MODELS.map((m) => m.id).join(', ')}. Precios en imagen_costo.`),
   resolucion: z.enum(['1K', '1.5K', '2K', '4K']).default('2K'),
   cantidad: z.number().int().min(1).max(4).default(1),
 });
@@ -148,7 +142,7 @@ const imagenCosto = tool({
 const imagenCrear = tool({
   name: 'imagen_crear',
   description:
-    'Creación de imágenes: genera imágenes realistas con un prompt, opcionalmente usando un avatar guardado (`avatarId`: envía automáticamente sus fotos de referencia para mantener su cara) y fotos extra de tu edición o carpeta de material (`referencias`). DE PAGO: necesita aprobacionId aprobado (imagen_costo → pedir_aprobacion). Guarda las imágenes en `claude/` listas para usar en dirigir_edicion, avatar_video o clip_ia_generar.',
+    'Genera imágenes IA con prompt, `avatarId` opcional (mantiene la cara) y `referencias` extra; guarda en `claude/`. DE PAGO: requiere aprobacionId (imagen_costo → pedir_aprobacion).',
   schema: ImagenBase.extend({
     prompt: z.string().trim().min(3).max(4000).describe('Qué se ve: persona, ropa, acción, lugar, luz, encuadre. Concreto.'),
     avatarId: z.string().optional().describe('Avatar guardado (avatares_y_voces): mantiene la cara de esa persona.'),
@@ -239,8 +233,7 @@ const vozCosto = tool({
 
 const vozGenerar = tool({
   name: 'voz_generar',
-  description:
-    'Voice Studio: genera un audio MP3 con ElevenLabs (voz clonada o predeterminada) y lo guarda en `claude/`. DE PAGO: necesita aprobacionId aprobado (voz_costo → pedir_aprobacion). Sirve para avatar_video, clonacion_video o narración.',
+  description: 'Genera audio MP3 con ElevenLabs en `claude/`. DE PAGO: requiere aprobacionId (voz_costo → pedir_aprobacion).',
   schema: VozInput.extend({ aprobacionId: z.string().min(3) }),
   run: async (editId, input) => {
     const est = vozEstimate(input);
@@ -310,7 +303,7 @@ const avatarCosto = tool({
 const avatarVideo = tool({
   name: 'avatar_video',
   description:
-    'Avatar Studio: genera un video de una persona (avatar guardado o foto) hablando un texto o un audio propio (p. ej. el audio limpio cortado del crudo), con labios sincronizados (HeyGen Avatar IV). DE PAGO: necesita aprobacionId aprobado (avatar_costo → pedir_aprobacion). Espera a que termine (unos minutos) y deja el MP4 en `claude/`.',
+    'Genera video de avatar/foto hablando con labios sincronizados (HeyGen Avatar IV, texto o audio) en `claude/`. DE PAGO: requiere aprobacionId (avatar_costo → pedir_aprobacion).',
   schema: AvatarInput.extend({ aprobacionId: z.string().min(3) }),
   run: async (editId, input) => {
     const p0 = await getEdit(editId);
@@ -398,14 +391,11 @@ const ClipIaBase = z.object({
   modelo: z
     .string()
     .optional()
-    .describe(
-      `Vacío = ${DEFAULT_BROLL_MODEL}. Opciones: ` +
-        BROLL_MODELS.map((m) => `${m.id} (${m.name}; ${m.durations[0]}–${m.durations[m.durations.length - 1]}s; ${m.resolutions.join('/')}; ${m.audio ? 'con/sin audio' : 'sin audio'}; hasta ${m.maxImages} imgs; ${m.note})`).join(' · ')
-    ),
+    .describe(`Default: ${DEFAULT_BROLL_MODEL}. IDs: ${BROLL_MODELS.map((m) => m.id).join(', ')}. Detalles/costos en clip_ia_costo.`),
   duracionSeg: z.number().min(2).max(30).default(6),
   formato: z.enum(['9:16', '16:9', '1:1']).default('9:16'),
-  resolucion: z.string().max(12).optional().describe('p. ej. 480p, 720p, 1080p según modelo'),
-  conAudio: z.boolean().default(false).describe('true solo en modelos con audio si quieres diálogo/sonido generado por el modelo'),
+  resolucion: z.string().max(12).optional().describe('Ej. 480p, 720p, 1080p'),
+  conAudio: z.boolean().default(false).describe('true para audio generado en modelos compatibles'),
 });
 
 function planClipIa(input: z.infer<typeof ClipIaBase>) {
@@ -423,8 +413,7 @@ function planClipIa(input: z.infer<typeof ClipIaBase>) {
 
 const clipIaCosto = tool({
   name: 'clip_ia_costo',
-  description:
-    'De Guion a Video (clips de video IA): lista los modelos disponibles (Grok Imagine 1.5, Gemini Omni 1.1 Flash, Veo 3.1 Lite, Hailuo 3 Max, Kling 3.0, Wan 3.0) y calcula el costo exacto de un clip según modelo, duración, resolución y audio. No gasta. $0.',
+  description: 'Lista modelos de clips IA (Muse Video 2.0 Ext, Grok, Omni, Veo, Hailuo, Kling, Wan) y calcula costo exacto. No gasta. $0.',
   schema: ClipIaBase,
   run: async (_editId, input) => {
     const plan = planClipIa(input);
@@ -453,7 +442,7 @@ const clipIaCosto = tool({
 const clipIaGenerar = tool({
   name: 'clip_ia_generar',
   description:
-    'De Guion a Video (clips de video IA): genera una toma o escena en video con IA (texto→video o imagen→video con `imagenInicial` y/o fotos de referencia de un `avatarId` + `referencias`). Consejo: para mantener una cara exacta, primero crea el primer fotograma con `imagen_crear` (usando `avatarId`) y pásalo aquí como `imagenInicial`. DE PAGO: necesita aprobacionId aprobado (clip_ia_costo → pedir_aprobacion). Espera el render y guarda el MP4 en `claude/`.',
+    'Genera un clip de video IA (texto→video o imagen→video con `imagenInicial`/`avatarId`/`referencias`) en `claude/`. Para cara exacta crea primero el fotograma con `imagen_crear`. DE PAGO: requiere aprobacionId (clip_ia_costo → pedir_aprobacion).',
   schema: ClipIaBase.extend({
     prompt: z.string().trim().min(5).max(4000).describe('Descripción cinematográfica de la escena y movimiento (preferiblemente en inglés para mejor resultado).'),
     imagenInicial: z.string().optional().describe('Foto de tu edición/material para usar como primer fotograma (p. ej. una imagen recién creada con imagen_crear).'),
