@@ -645,15 +645,36 @@ async function messagePrefixFor(spec: AgentSpec, material: string | null, materi
 
 type ExecResult = Awaited<ReturnType<typeof execClaude>>;
 
+/** Acumulado previo de `total_cost_usd` por `sessionId` para reportar el delta real en turnos `--resume`. */
+const sessionCostG = globalThis as unknown as { __luloClaudeSessionCost?: Map<string, number> };
+const sessionCostCache = (sessionCostG.__luloClaudeSessionCost ??= new Map<string, number>());
+
+function turnEquivalentCostUSD(sessionId: string, resume: boolean, reportedUSD: number): { deltaUSD: number; cumulativeUSD: number; isDelta: boolean } {
+  const prev = resume ? sessionCostCache.get(sessionId) : undefined;
+  const isDelta = prev !== undefined && reportedUSD >= prev;
+  const deltaUSD = isDelta ? Math.max(0, reportedUSD - prev) : reportedUSD;
+  if (sessionCostCache.size > 200) {
+    const oldest = sessionCostCache.keys().next().value;
+    if (oldest) sessionCostCache.delete(oldest);
+  }
+  sessionCostCache.set(sessionId, reportedUSD);
+  return { deltaUSD, cumulativeUSD: reportedUSD, isDelta };
+}
+
 /** Turno terminado: Costos ($0 con la suscripción), mensaje de Claude en el chat y evento de fin. */
 async function finishTurn(spec: AgentSpec, turn: Turn, st: TurnState, r: ExecResult, useApiKey: boolean) {
+  const finalSession = r.sessionId ?? st.session.id;
   const tokens = r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens;
+  const cost = turnEquivalentCostUSD(finalSession, st.session.resume, r.equivalentCostUSD);
+  const costNote = cost.isDelta
+    ? `≈ $${cost.deltaUSD.toFixed(4)} por API (sesión $${cost.cumulativeUSD.toFixed(4)})`
+    : `≈ $${cost.deltaUSD.toFixed(4)} por API`;
   await recordUsage({
     tool: spec.usage.tool,
     kind: 'script',
     provider: 'claude-code',
     model: r.model,
-    description: `${spec.usage.description} · ${useApiKey ? 'API Key' : 'suscripción'} (≈ $${r.equivalentCostUSD.toFixed(4)} por API)`,
+    description: `${spec.usage.description} · ${useApiKey ? 'API Key' : 'suscripción'} (${costNote})`,
     units: tokens || 1,
     unit: tokens ? 'tokens' : 'texto',
     costUSD: 0,
@@ -671,7 +692,6 @@ async function finishTurn(spec: AgentSpec, turn: Turn, st: TurnState, r: ExecRes
     ),
     duracionSeg: Math.round((Date.now() - st.started) / 1000),
   };
-  const finalSession = r.sessionId ?? st.session.id;
   await spec.saveChat((c) => ({ sessionId: finalSession, mensajes: [...(c?.mensajes ?? []), msg].slice(-60) }));
   emit(turn, { tipo: 'fin', mensaje: msg });
 }
