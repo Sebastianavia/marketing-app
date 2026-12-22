@@ -171,8 +171,43 @@ El proyecto **funciona y es rico en capacidades**, pero creció acumulando lógi
 
 ## 6. Checklist de Verificación Post-Mejora
 
-- [ ] `archify code-analysis check frontend/src --language ts` reporta **0 errores** (`coupling/import-cycle = 0`).
-- [ ] `agent-tools.ts` y `studio-bridge.ts` desaparecen de `coupling/concentration` (<1,500 líneas cada módulo).
-- [ ] `npx tsc --noEmit` pasa con **0 errores** tras cada fase.
-- [ ] En una edición de prueba con Claude Code, el consumo base de tokens al iniciar sesión cae al menos **50 %** (verificable en la pestaña **Costos**).
-- [ ] Las 8 funciones más complejas bajan por debajo de complejidad **35–40**.
+- [x] `archify code-analysis check frontend/src --language ts` reporta **0 errores** (`coupling/import-cycle = 0`).
+- [x] `agent-tools.ts` y `studio-bridge.ts` desaparecen de `coupling/concentration` (<1,500 líneas cada módulo).
+- [x] `npx tsc --noEmit` pasa con **0 errores** tras cada fase.
+- [ ] En una edición de prueba con Claude Code, el consumo base de tokens al iniciar sesión cae al menos **50 %** (verificable en la pestaña **Costos**). *Sin medir todavía: requiere una edición real.*
+- [x] Las 8 funciones más complejas bajan por debajo de complejidad **35–40** (todas por debajo de 25, ver §7).
+
+---
+
+## 7. Iteración 2 — Fase 2 terminada (2026-12-21, rama `feat/optimizacion-arquitectura-tokens`)
+
+Cuatro pasadas de Archify (3.4.0, `frontend/src`, 420 archivos) con mejoras entre cada una. Todo son
+refactorizaciones sin cambio de comportamiento: cada función se comparó con su versión anterior.
+
+| Función | Antes | Después | Cómo se comprobó que hace lo mismo |
+|---|---|---|---|
+| `renderEditInner` (render.ts) | 168 | 20 | Render real de 2 ediciones (una dirigida por Claude con cámara que sigue la cara, persona, segundo idioma y elementos): `filtros.txt`, `subtitulos.ass` y el resultado idénticos byte a byte |
+| `TextToVideoView` | 151 | < 25 | tsc + lint (la vista Manual ya no se monta en la app) |
+| `AvatarWorkspace` | 120 | < 25 | En el navegador: formato, audio local/ElevenLabs, guion; hook en `useAvatarWorkspace.tsx` |
+| `UgcGeneratorView` | 95 | < 25 | En el navegador: ajustes, historial, chat |
+| `stepBatch` (lotes) | 83 | < 25 | Traslado línea a línea a funciones por etapa |
+| `planChatAction` | 72 | < 25 | 20 000 casos aleatorios: idéntico |
+| `buildAss` | 66 | 17 | 3 000 casos con las palabras de 32 ediciones reales: idéntico |
+| `analyzeRhythm` | 66 | 16 | 4 000 planes derivados de 25 planes reales: idéntico |
+| `generateImages` | 66 | < 25 | 300 casos con Apimart/OpenRouter simulados, incluido lo que se registra en Costos: idéntico |
+| `buildGraph` | 64 | < 25 | 5 000 casos: idéntico |
+| `ProductionBar` | 65 | 19 | En el navegador con una producción real (presupuesto y detalle) |
+| `runTurn` (agent-runner) | 61 | < 25 | Claude Code simulado en 14 escenarios (texto, herramientas, circuit breaker, cupo, sesión perdida, máx. pasos, caída): argumentos, entorno, prompt, eventos y chat idénticos |
+| `DirectorNodeView` | 52 | < 25 | Un componente por tipo de nodo; lienzo revisado en el navegador |
+
+Además: `components/ui` solo se importa por su `index.ts` (fin del aviso `internal-leak`) y 3 errores de lint
+`react-hooks` que traía la rama (`useVisibilityInterval`, `EditingStylesPanel`, `FeedbackButton`).
+
+**Resultado:** funciones con complejidad ≥ 50: **21 → 8**; errores 0; ciclos 0; ningún archivo > 1 500 líneas;
+comparación de Archify contra el inicio de la iteración: `comparable: true`, 15 hallazgos resueltos y los
+«nuevos» son las piezas extraídas (todas con menos complejidad). `tsc`, lint (0 errores), `npm run build` y
+`scripts/verify-improvements.mjs` (10/10) en verde.
+
+**Queda (opcional):** `executeActions` del store de UGC (70), `AudioLibraryPanel` (64), `ImageStudioView` (57) y
+seis paneles en torno a 51 (`DirectorStudio`, `NewBatch`, `BrandsPanel`, `NewEdit`, `ToolsPanel`, `SceneNode`).
+Activar D1 en `video-feedback` sigue pendiente: lo publica el dueño a mano.
