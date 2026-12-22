@@ -89,249 +89,274 @@ export function imageUnitPrice(modelId: string, resolution: string) {
   return { spec, resolution: res, unit, credits };
 }
 
-export async function generateImages(body: ImageRequest, opts: ImageOptions = {}): Promise<ImageResult> {
-  const tool = opts.tool ?? 'image-studio';
-  const { spec, resolution, unit, credits: estimatedCredits } = imageUnitPrice(body.model, body.resolution);
+type ImageSpec = ReturnType<typeof imageUnitPrice>['spec'];
+
+/** Proporción que se pide al proveedor: la elegida si el modelo la admite (o tamaño en píxeles en Apimart); si no, la de por defecto. */
+function resolveAspect(spec: ImageSpec, requested: string | undefined): string {
   const allowedAspects = getModelAspectRatios(spec);
-  const requestedAspect = body.aspectRatio?.trim() || spec.defaultAspectRatio || '9:16';
+  const requestedAspect = requested?.trim() || spec.defaultAspectRatio || '9:16';
   const isCustomPixelSize = spec.provider === 'apimart' && /^\d{3,4}x\d{3,4}$/i.test(requestedAspect);
-  const aspectRatio =
-    allowedAspects.includes(requestedAspect) || isCustomPixelSize
-      ? requestedAspect
-      : spec.defaultAspectRatio || allowedAspects[0] || '9:16';
+  return allowedAspects.includes(requestedAspect) || isCustomPixelSize ? requestedAspect : spec.defaultAspectRatio || allowedAspects[0] || '9:16';
+}
+
+/** Avatar: sus fotos ocupan los primeros huecos (portada primero) y el resto queda para las referencias extra. */
+async function withAvatar(body: ImageRequest, spec: ImageSpec): Promise<{ references: string[]; identity: string; avatarLabel: string }> {
+  if (!body.avatarId) return { references: body.references, identity: '', avatarLabel: '' };
+  const free = spec.maxRefs - body.references.length;
+  if (free < 1) {
+    throw new GenerationError(`Con un avatar quedan ${spec.maxRefs - 1} huecos para referencias extra; quita alguna.`);
+  }
+  const { avatar, urls } = await avatarReferenceDataUrls(body.avatarId, free);
+  if (!urls.length) throw new GenerationError(`El avatar "${avatar.name}" no tiene fotos todavía.`);
+  const n = urls.length;
+  const identity =
+    `${n === 1 ? 'La imagen de referencia 1 es una foto' : `Las imágenes de referencia 1 a ${n} son fotos`} de la misma persona, a quien llamamos ${avatar.name}` +
+    `${avatar.description ? ` (${avatar.description})` : ''}. ` +
+    'La persona de la imagen generada debe ser exactamente ella: mismo rostro y rasgos, tono de piel, color y forma del cabello, edad y complexión. ' +
+    'No la cambies, no la embellezcas ni la conviertas en otra persona; no copies el fondo ni la ropa de esas fotos salvo que se pida.' +
+    (body.references.length
+      ? ` Las imágenes ${n + 1} a ${n + body.references.length} son referencias adicionales (producto, ropa, lugar o estilo).`
+      : '') +
+    '\n\nEscena: ';
+  return { references: [...urls, ...body.references], identity, avatarLabel: ` · avatar ${avatar.name}` };
+}
+
+/** Todo lo que necesita una tanda de imágenes, ya resuelto. */
+interface ImageJob {
+  body: ImageRequest;
+  opts: ImageOptions;
+  tool: string;
+  spec: ImageSpec;
+  resolution: string;
+  unit: number;
+  estimatedCredits: number | undefined;
+  aspectRatio: string;
+  pixelDimensions: string | null;
+  references: string[];
+  avatarLabel: string;
+  prompt: string;
+  key: string;
+  out: GeneratedImage[];
+  errors: string[];
+}
+
+/** Descripción de una imagen en Costos. */
+function usageDescription(job: ImageJob, extra = ''): string {
+  const { body } = job;
+  return `Imagen ${job.resolution} ${job.aspectRatio}${extra}${job.avatarLabel}${body.references.length ? ` · ${body.references.length} ref.` : ''} · "${body.prompt.slice(0, 60)}${body.prompt.length > 60 ? '…' : ''}"`;
+}
+
+/** Intento fallido (sin cobro) en Costos. */
+function recordFailedImage(job: ImageJob, provider: 'apimart' | 'openrouter', msg: string) {
+  return recordUsage({
+    tool: job.tool,
+    kind: 'image',
+    provider,
+    model: job.spec.id,
+    description: `Imagen falló: ${String(msg).slice(0, 80)}`,
+    units: 0,
+    unit: 'imágenes',
+    costUSD: 0,
+    estimated: false,
+    status: 'failed',
+    productionId: job.opts.productionId,
+  });
+}
+
+/** Descarga, guarda y registra las imágenes de una tarea de Apimart. */
+async function saveApimartImages(job: ImageJob, taskResult: Awaited<ReturnType<ApiMartClient['generateAndWaitImages']>>) {
+  const perImageRealCost =
+    typeof taskResult.costUSD === 'number' && taskResult.costUSD >= 0 ? taskResult.costUSD / Math.max(1, taskResult.imageUrls.length) : null;
+  const perImageCredits =
+    typeof taskResult.creditsCost === 'number' && taskResult.creditsCost >= 0 ? taskResult.creditsCost / Math.max(1, taskResult.imageUrls.length) : job.estimatedCredits;
+  for (const imgUrl of taskResult.imageUrls) {
+    const imgRes = await fetch(imgUrl);
+    if (!imgRes.ok) {
+      throw new ApiMartError(`No se pudo descargar la imagen generada desde Apimart (HTTP ${imgRes.status}).`, 502);
+    }
+    const contentType = imgRes.headers.get('content-type') || 'image/png';
+    const ext = contentType.includes('jpeg') || imgUrl.toLowerCase().endsWith('.jpg') ? 'jpg' : 'png';
+    const buffer = Buffer.from(await imgRes.arrayBuffer());
+    const savedPath = await saveGenerated('image', buffer, ext, crypto.randomUUID());
+    const costUSD = perImageRealCost ?? job.unit;
+    const creditNote = typeof perImageCredits === 'number' ? ` · ${perImageCredits.toFixed(4)} créd.` : '';
+    await recordUsage({
+      tool: job.tool,
+      kind: 'image',
+      provider: 'apimart',
+      model: job.spec.id,
+      description: usageDescription(job, creditNote),
+      units: 1,
+      unit: 'imagen',
+      costUSD,
+      estimated: perImageRealCost === null,
+      filePath: savedPath,
+      productionId: job.opts.productionId,
+    });
+    job.out.push({
+      url: localMediaUrl(savedPath),
+      path: savedPath,
+      costUSD,
+      creditsCost: perImageCredits,
+      estimated: perImageRealCost === null,
+      taskId: taskResult.taskId,
+      actualTimeSec: taskResult.actualTime,
+      resolution: job.resolution,
+      aspectRatio: job.aspectRatio,
+      pixelDimensions: job.pixelDimensions,
+    });
+  }
+}
+
+/** Apimart: una tarea por imagen, en paralelo. Clave inválida, sin saldo o petición mala cortan la tanda. */
+async function runApimartImages(job: ImageJob) {
+  const { body, spec } = job;
+  const client = new ApiMartClient(job.key);
+  const modelForApi = spec.aliases?.includes(body.model) ? body.model : spec.id;
+  const formattedResolution = spec.resolutionCase === 'upper' ? job.resolution.toUpperCase() : job.resolution.toLowerCase();
+  const tasks = Array.from({ length: body.count }, async () => {
+    try {
+      const taskResult = await client.generateAndWaitImages({
+        model: modelForApi,
+        prompt: job.prompt,
+        n: 1,
+        size: job.aspectRatio,
+        resolution: formattedResolution,
+        imageUrls: job.references.length ? job.references : undefined,
+        nsfwCheck: body.nsfwCheck,
+        officialFallback: body.officialFallback,
+      });
+      await saveApimartImages(job, taskResult);
+    } catch (err) {
+      if (err instanceof ApiMartError && (err.status === 401 || err.status === 402 || err.status === 400)) {
+        throw new GenerationError(err.message, err.status, err.errorType);
+      }
+      const msg = err instanceof Error ? err.message : 'Error generando imagen en Apimart.';
+      job.errors.push(msg);
+      await recordFailedImage(job, 'apimart', msg);
+    }
+  });
+  await Promise.all(tasks);
+}
+
+/** OpenRouter Image API: una imagen por llamada, una tras otra. */
+async function runOpenRouterImages(job: ImageJob) {
+  const { spec } = job;
+  for (let i = 0; i < job.body.count; i++) {
+    const res = await fetch('https://openrouter.ai/api/v1/images', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${job.key}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
+        'X-Title': 'Lulo Studio Desktop - Imágenes',
+      },
+      body: JSON.stringify({
+        model: spec.id,
+        prompt: job.prompt,
+        resolution: job.resolution,
+        aspect_ratio: job.aspectRatio,
+        ...(job.references.length ? { input_references: job.references.map((url) => ({ type: 'image_url', image_url: { url } })) } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data?.error?.message || data?.message || `OpenRouter respondió ${res.status}`;
+      if (res.status === 401 || res.status === 403) {
+        throw new GenerationError(`La clave de OpenRouter no es válida o expiró (${msg}). Cámbiala en OPENROUTER_API_KEY y reinicia la app.`, 401);
+      }
+      job.errors.push(
+        /exceeded your current quota|resource has been exhausted|rate.?limit/i.test(String(msg))
+          ? `${spec.name} está saturado en este momento (el proveedor se quedó sin cupo; no se te cobró). Prueba en unos minutos o usa otro modelo.`
+          : msg
+      );
+      await recordFailedImage(job, 'openrouter', msg);
+      continue;
+    }
+    const item = Array.isArray(data?.data) ? data.data[0] : null;
+    if (!item?.b64_json) {
+      job.errors.push('El proveedor no devolvió la imagen.');
+      continue;
+    }
+    const ext = String(item.media_type || 'image/png').includes('jpeg') ? 'jpg' : 'png';
+    const path = await saveGenerated('image', Buffer.from(item.b64_json, 'base64'), ext, crypto.randomUUID());
+    const realCost = typeof data?.usage?.cost === 'number' ? data.usage.cost : null;
+    const costUSD = realCost ?? job.unit;
+    await recordUsage({
+      tool: job.tool,
+      kind: 'image',
+      provider: 'openrouter',
+      model: spec.id,
+      description: usageDescription(job),
+      units: 1,
+      unit: 'imagen',
+      costUSD,
+      estimated: realCost === null,
+      filePath: path,
+      productionId: job.opts.productionId,
+    });
+    job.out.push({ url: localMediaUrl(path), path, costUSD, estimated: realCost === null, resolution: job.resolution, aspectRatio: job.aspectRatio, pixelDimensions: job.pixelDimensions });
+  }
+}
+
+/** Proyectos → Creación de imágenes: una carpeta por tanda, con las imágenes y el prompt dentro. */
+async function saveImageProject(job: ImageJob) {
+  const { body } = job;
+  await autoSaveProject(
+    'Imagenes',
+    body.prompt.split(/[.,\n]/)[0].slice(0, 40) || 'Imagen',
+    {
+      title: body.prompt.slice(0, 80),
+      prompt: body.prompt,
+      ratio: job.aspectRatio,
+      avatarName: job.avatarLabel ? job.avatarLabel.replace(' · avatar ', '') : undefined,
+      modelUsed: job.spec.id,
+      finalCostUSD: Math.round(job.out.reduce((t, x) => t + x.costUSD, 0) * 10000) / 10000,
+      audioMode: 'local',
+    },
+    { imagePaths: job.out.map((x) => x.path) }
+  );
+}
+
+export async function generateImages(body: ImageRequest, opts: ImageOptions = {}): Promise<ImageResult> {
+  const { spec, resolution, unit, credits: estimatedCredits } = imageUnitPrice(body.model, body.resolution);
+  const aspectRatio = resolveAspect(spec, body.aspectRatio);
   const pixelDimensions = getModelPixelDimensions(spec, aspectRatio, resolution);
 
   if (body.references.length > spec.maxRefs) {
     throw new GenerationError(`${spec.name} acepta hasta ${spec.maxRefs} imágenes de referencia.`);
   }
-
   // Validar clave según el proveedor del modelo seleccionado
-  const openRouterKey = spec.provider === 'openrouter' ? assertOpenRouterKey() : '';
-  const apimartKey = spec.provider === 'apimart' ? assertApimartKey() : '';
+  const key = spec.provider === 'openrouter' ? assertOpenRouterKey() : assertApimartKey();
 
   const settings = await getSettings();
   await assertWithinDailyLimit(unit * body.count, settings.dailyLimitUSD);
 
-  // Avatar: sus fotos ocupan los primeros huecos (portada primero) y el resto queda para las referencias extra.
-  let references = body.references;
-  let identity = '';
-  let avatarLabel = '';
-  if (body.avatarId) {
-    const free = spec.maxRefs - body.references.length;
-    if (free < 1) {
-      throw new GenerationError(`Con un avatar quedan ${spec.maxRefs - 1} huecos para referencias extra; quita alguna.`);
-    }
-    const { avatar, urls } = await avatarReferenceDataUrls(body.avatarId, free);
-    if (!urls.length) throw new GenerationError(`El avatar "${avatar.name}" no tiene fotos todavía.`);
-    references = [...urls, ...body.references];
-    avatarLabel = ` · avatar ${avatar.name}`;
-    const n = urls.length;
-    identity =
-      `${n === 1 ? 'La imagen de referencia 1 es una foto' : `Las imágenes de referencia 1 a ${n} son fotos`} de la misma persona, a quien llamamos ${avatar.name}` +
-      `${avatar.description ? ` (${avatar.description})` : ''}. ` +
-      'La persona de la imagen generada debe ser exactamente ella: mismo rostro y rasgos, tono de piel, color y forma del cabello, edad y complexión. ' +
-      'No la cambies, no la embellezcas ni la conviertas en otra persona; no copies el fondo ni la ropa de esas fotos salvo que se pida.' +
-      (body.references.length
-        ? ` Las imágenes ${n + 1} a ${n + body.references.length} son referencias adicionales (producto, ropa, lugar o estilo).`
-        : '') +
-      '\n\nEscena: ';
-  }
-
+  const { references, identity, avatarLabel } = await withAvatar(body, spec);
   const scene = `${identity}${body.prompt}`;
-  const prompt = body.realism ? `${scene}\n\n${REALISM_SUFFIX}` : scene;
-  const out: GeneratedImage[] = [];
-  const errors: string[] = [];
+  const job: ImageJob = {
+    body,
+    opts,
+    tool: opts.tool ?? 'image-studio',
+    spec,
+    resolution,
+    unit,
+    estimatedCredits,
+    aspectRatio,
+    pixelDimensions,
+    references,
+    avatarLabel,
+    prompt: body.realism ? `${scene}\n\n${REALISM_SUFFIX}` : scene,
+    key,
+    out: [],
+    errors: [],
+  };
 
-  if (spec.provider === 'apimart') {
-    const client = new ApiMartClient(apimartKey);
-    const modelForApi = spec.aliases?.includes(body.model) ? body.model : spec.id;
-    const formattedResolution = spec.resolutionCase === 'upper' ? resolution.toUpperCase() : resolution.toLowerCase();
+  if (spec.provider === 'apimart') await runApimartImages(job);
+  else await runOpenRouterImages(job);
 
-    const tasks = Array.from({ length: body.count }, async () => {
-      try {
-        const taskResult = await client.generateAndWaitImages({
-          model: modelForApi,
-          prompt,
-          n: 1,
-          size: aspectRatio,
-          resolution: formattedResolution,
-          imageUrls: references.length ? references : undefined,
-          nsfwCheck: body.nsfwCheck,
-          officialFallback: body.officialFallback,
-        });
-
-        const perImageRealCost =
-          typeof taskResult.costUSD === 'number' && taskResult.costUSD >= 0
-            ? taskResult.costUSD / Math.max(1, taskResult.imageUrls.length)
-            : null;
-        const perImageCredits =
-          typeof taskResult.creditsCost === 'number' && taskResult.creditsCost >= 0
-            ? taskResult.creditsCost / Math.max(1, taskResult.imageUrls.length)
-            : estimatedCredits;
-
-        for (const imgUrl of taskResult.imageUrls) {
-          const imgRes = await fetch(imgUrl);
-          if (!imgRes.ok) {
-            throw new ApiMartError(`No se pudo descargar la imagen generada desde Apimart (HTTP ${imgRes.status}).`, 502);
-          }
-          const contentType = imgRes.headers.get('content-type') || 'image/png';
-          const ext = contentType.includes('jpeg') || imgUrl.toLowerCase().endsWith('.jpg') ? 'jpg' : 'png';
-          const buffer = Buffer.from(await imgRes.arrayBuffer());
-          const savedPath = await saveGenerated('image', buffer, ext, crypto.randomUUID());
-          const costUSD = perImageRealCost ?? unit;
-          const creditNote = typeof perImageCredits === 'number' ? ` · ${perImageCredits.toFixed(4)} créd.` : '';
-
-          await recordUsage({
-            tool,
-            kind: 'image',
-            provider: 'apimart',
-            model: spec.id,
-            description: `Imagen ${resolution} ${aspectRatio}${creditNote}${avatarLabel}${body.references.length ? ` · ${body.references.length} ref.` : ''} · "${body.prompt.slice(0, 60)}${body.prompt.length > 60 ? '…' : ''}"`,
-            units: 1,
-            unit: 'imagen',
-            costUSD,
-            estimated: perImageRealCost === null,
-            filePath: savedPath,
-            productionId: opts.productionId,
-          });
-
-          out.push({
-            url: localMediaUrl(savedPath),
-            path: savedPath,
-            costUSD,
-            creditsCost: perImageCredits,
-            estimated: perImageRealCost === null,
-            taskId: taskResult.taskId,
-            actualTimeSec: taskResult.actualTime,
-            resolution,
-            aspectRatio,
-            pixelDimensions,
-          });
-        }
-      } catch (err) {
-        if (err instanceof ApiMartError && (err.status === 401 || err.status === 402 || err.status === 400)) {
-          throw new GenerationError(err.message, err.status, err.errorType);
-        }
-        const msg = err instanceof Error ? err.message : 'Error generando imagen en Apimart.';
-        errors.push(msg);
-        await recordUsage({
-          tool,
-          kind: 'image',
-          provider: 'apimart',
-          model: spec.id,
-          description: `Imagen falló: ${String(msg).slice(0, 80)}`,
-          units: 0,
-          unit: 'imágenes',
-          costUSD: 0,
-          estimated: false,
-          status: 'failed',
-          productionId: opts.productionId,
-        });
-      }
-    });
-
-    await Promise.all(tasks);
-  } else {
-    for (let i = 0; i < body.count; i++) {
-      const res = await fetch('https://openrouter.ai/api/v1/images', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openRouterKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
-          'X-Title': 'Lulo Studio Desktop - Imágenes',
-        },
-        body: JSON.stringify({
-          model: spec.id,
-          prompt,
-          resolution,
-          aspect_ratio: aspectRatio,
-          ...(references.length
-            ? { input_references: references.map((url) => ({ type: 'image_url', image_url: { url } })) }
-            : {}),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = data?.error?.message || data?.message || `OpenRouter respondió ${res.status}`;
-        if (res.status === 401 || res.status === 403) {
-          throw new GenerationError(
-            `La clave de OpenRouter no es válida o expiró (${msg}). Cámbiala en OPENROUTER_API_KEY y reinicia la app.`,
-            401
-          );
-        }
-        errors.push(
-          /exceeded your current quota|resource has been exhausted|rate.?limit/i.test(String(msg))
-            ? `${spec.name} está saturado en este momento (el proveedor se quedó sin cupo; no se te cobró). Prueba en unos minutos o usa otro modelo.`
-            : msg
-        );
-        await recordUsage({
-          tool,
-          kind: 'image',
-          provider: 'openrouter',
-          model: spec.id,
-          description: `Imagen falló: ${String(msg).slice(0, 80)}`,
-          units: 0,
-          unit: 'imágenes',
-          costUSD: 0,
-          estimated: false,
-          status: 'failed',
-          productionId: opts.productionId,
-        });
-        continue;
-      }
-      const item = Array.isArray(data?.data) ? data.data[0] : null;
-      if (!item?.b64_json) {
-        errors.push('El proveedor no devolvió la imagen.');
-        continue;
-      }
-      const ext = String(item.media_type || 'image/png').includes('jpeg') ? 'jpg' : 'png';
-      const path = await saveGenerated('image', Buffer.from(item.b64_json, 'base64'), ext, crypto.randomUUID());
-      const realCost = typeof data?.usage?.cost === 'number' ? data.usage.cost : null;
-      const costUSD = realCost ?? unit;
-      await recordUsage({
-        tool,
-        kind: 'image',
-        provider: 'openrouter',
-        model: spec.id,
-        description: `Imagen ${resolution} ${aspectRatio}${avatarLabel}${body.references.length ? ` · ${body.references.length} ref.` : ''} · "${body.prompt.slice(0, 60)}${body.prompt.length > 60 ? '…' : ''}"`,
-        units: 1,
-        unit: 'imagen',
-        costUSD,
-        estimated: realCost === null,
-        filePath: path,
-        productionId: opts.productionId,
-      });
-      out.push({
-        url: localMediaUrl(path),
-        path,
-        costUSD,
-        estimated: realCost === null,
-        resolution,
-        aspectRatio,
-        pixelDimensions,
-      });
-    }
-  }
-
-  // Proyectos → Creación de imágenes: una carpeta por tanda, con las imágenes y el prompt dentro
-  if (out.length && opts.saveProject !== false) {
-    await autoSaveProject(
-      'Imagenes',
-      body.prompt.split(/[.,\n]/)[0].slice(0, 40) || 'Imagen',
-      {
-        title: body.prompt.slice(0, 80),
-        prompt: body.prompt,
-        ratio: aspectRatio,
-        avatarName: avatarLabel ? avatarLabel.replace(' · avatar ', '') : undefined,
-        modelUsed: spec.id,
-        finalCostUSD: Math.round(out.reduce((t, x) => t + x.costUSD, 0) * 10000) / 10000,
-        audioMode: 'local',
-      },
-      { imagePaths: out.map((x) => x.path) }
-    );
-  }
-
+  const { out, errors } = job;
+  if (out.length && opts.saveProject !== false) await saveImageProject(job);
   if (!out.length) {
     throw new GenerationError(errors[0] || 'No se pudo generar la imagen.', 502);
   }
