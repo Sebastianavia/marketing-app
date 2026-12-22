@@ -1,50 +1,56 @@
 # Lulo Studio (`marketing-app`) — Guía Ejecutiva de Desarrollo
 
-> **Referencia histórica completa:** Todo el detalle por subsistema e historial de decisiones se conserva íntegro en [docs/CLAUDE-REFERENCE.md](docs/CLAUDE-REFERENCE.md). El plan arquitectónico y de optimización vive en [docs/plan-maestro-lulo-studio.md](docs/plan-maestro-lulo-studio.md).
+> **Referencia histórica completa:** Todo el detalle por subsistema e historial de decisiones se conserva íntegro en [docs/CLAUDE-REFERENCE.md](docs/CLAUDE-REFERENCE.md). El plan arquitectónico y resultados medidos viven en [docs/plan-maestro-lulo-studio.md](docs/plan-maestro-lulo-studio.md) y [docs/plan-mejora-archify.md](docs/plan-mejora-archify.md).
 
 ---
 
 ## 1. Qué es este proyecto
 **Lulo Studio** es una aplicación local en **Next.js 16 (App Router + TypeScript)** orientada a equipos de marketing para crear, editar y publicar contenido de video corto y anuncios:
-- **Edición de Video con Claude Code + FFmpeg + HyperFrames** (`frontend/src/lib/editor/`, `frontend/src/components/editor/`)
-- **Estilos de Edición reutilizables** (`editing-styles.ts`, `style-extractor.ts`, `EditingStylesPanel.tsx`) — extraen técnica de edición (animaciones, cambios de fondo, cortes, SFX, hooks) preservando siempre colores y fuentes de la marca del cliente.
-- **Lotes de videos, Director Mode, Estudio Claude, Avatar Studio, UGC Studio, Voice Studio, Image Studio y Text-to-Video** (`frontend/src/components/tools/`, `frontend/src/components/director-mode/`)
-- **Integración con Lulo Feedback (`video-feedback`)** vía bucket compartido **Cloudflare R2 (`video-feedback`)**: videos revisables, `.feedback.json`, `.lulo.json` y documentos compartidos `_lulo/*` (`manual`, `audio`, `marcas`, `estilos-edicion`, `skills`).
+- **Edición de Video con Claude Code (Opus 5.5) + FFmpeg + HyperFrames** (`frontend/src/lib/editor/`, `frontend/src/components/editor/`)
+- **Estilos de Edición reutilizables** (`editing-styles.ts`, `style-extractor.ts`, `EditingStylesPanel.tsx`) — extraen técnica de edición (animaciones, cambios de fondo, cortes, SFX, hooks) vía `yt-dlp` / MP4 + Contact Sheet + Gemini Flash, preservando siempre colores y fuentes de la marca del cliente.
+- **Lotes de videos (con selección múltiple *Marcar/Desmarcar todos*), Director Mode, Estudio Claude, Avatar Studio, UGC Studio, Voice Studio, Image Studio, Clonación IA y Text-to-Video (incluyendo Muse Video 2.0 Ext a ~$0.015/s)**.
+- **Integración con Lulo Feedback (`video-feedback`)** vía bucket compartido **Cloudflare R2 (`video-feedback`)**: subida con selector de carpeta, compresión inteligente H.264 (`crf 24 + faststart` para >25 MB), `.feedback.json`, `.lulo.json` y documentos compartidos `_lulo/*`. *(Cloudflare D1 permanece desactivado en producción por decisión del equipo; el almacenamiento activo es R2.)*
 - **Backend auxiliar Python** (`backend/`): utilidades FastAPI/CrewAI/HeyGen aisladas.
 
 ---
 
 ## 2. Comandos esenciales
 ```bash
-# Arrancar app local
+# Arrancar app local (http://localhost:3000)
 cd frontend && npm run dev
 
-# Verificar TypeScript (debe salir en 0 errores)
-cd frontend && npx tsc --noEmit
+# Verificar TypeScript y ESLint (objetivo: 0 errores)
+cd frontend && npx tsc --noEmit && npm run lint
+
+# Suite de verificación rápida (11/11 checks + Contact Sheet real FFmpeg)
+cd frontend && node scripts/verify-improvements.mjs
 
 # Diagnóstico de arquitectura (Archify, si está instalado en local)
-node .agents/skills/archify/bin/archify.mjs code-analysis check . --config .archify/analysis.config.json --language ts --fail-on error --json
+node .agents/skills/archify/bin/archify.mjs code-analysis check . --config .archify/analysis.config.json --language ts --json
 ```
 
-- **Rama principal en GitHub:** `master` (`origin/HEAD -> origin/master`). Haz siempre `git pull --rebase origin master` antes de subir cambios.
-- **Puertos y datos:** la app corre en `http://localhost:3000`; los datos locales se guardan en `<dataDir>` (`lib/data/data-dir.ts`) y los videos compartidos se sincronizan con R2 (`lib/feedback/r2.ts`).
+- **Ramas:** `master` es la rama principal (`origin/HEAD -> origin/master`). Haz siempre `git pull --rebase` antes de subir cambios para convivir sin conflictos con el equipo.
+- **Datos locales:** ajustes y registros viven en `<dataDir>` (`%APPDATA%\LuloStudio` en Windows, ver `lib/data/data-dir.ts`); los proyectos generados viven en `basePath` (`settings.json`, configurable desde **Proyectos → ⚙️**).
 
 ---
 
 ## 3. Reglas de Arquitectura y Seguridad (No negociables)
-1. **Aprobación obligatoria de gastos IA:** ninguna herramienta de pago (Runway, Seedance, ElevenLabs, Apimart, Avatar, UGC, Doblaje) se ejecuta sin aprobación explícita del usuario validada por `assertAppUiRequest` (`lib/director/local-guard.ts`).
-2. **Aislamiento de agentes Claude Code (`lib/ai/claude-code/agent-runner.ts`):**
-   - `ENABLE_TOOL_SEARCH=auto` para carga perezosa de herramientas MCP.
+1. **Aprobación obligatoria de gastos IA:** ninguna herramienta de pago (Runway, Muse, Seedance, ElevenLabs, Apimart, Avatar, UGC, Doblaje) se ejecuta sin aprobación explícita del usuario validada por `assertAppUiRequest` (`lib/director/local-guard.ts`).
+2. **Eficiencia y aislamiento de agentes Claude Code (`lib/ai/claude-code/agent-runner.ts`):**
+   - `ENABLE_TOOL_SEARCH=auto` para carga perezosa de herramientas MCP, descripciones MCP compactas y catálogos no duplicados.
    - `--max-turns` y *circuit breaker* de 3 errores consecutivos iguales para proteger el cupo.
-   - System prompt ordenado **estático → semi-estático → dinámico** al final para maximizar el hit rate del Prompt Cache.
+   - System prompt deduplicado y ordenado **estático → semi-estático → dinámico** (`creative-direction.ts` + `COMPACT_BASE_RULES_FOR_PROMPT` en `manual.ts` + `claude-agent.ts`) para maximizar hits del Prompt Cache.
+   - Registro de costos en sesiones `--resume` reportando el **delta real del turno** (`turnEquivalentCostUSD`).
    - Para revisión visual usar `hoja_contacto_borrador` / `revisar_borrador_visual` (1 imagen mosaico 4×3) en vez de leer decenas de frames sueltos.
 3. **Ruteo de modelos (`config/llm-models.ts`, `lib/ai/orchestrator.ts`):**
-   - Edición de video / dirección creativa: **Opus 5.5** por defecto (`CLAUDE_SUBSCRIPTION_MODEL = 'opus'`), manteniendo el resto de ahorros de tokens (lazy-loading MCP, Prompt Caching y Contact Sheet 4×3).
+   - Edición de video / dirección creativa: **Opus 5.5** por defecto (`CLAUDE_SUBSCRIPTION_MODEL = 'opus'`).
    - Tareas ligeras (`taskTier: 'fast'`): **Gemini Flash ($0)** o **Haiku (`low`)**.
+   - Video IA económico: **Muse Video 2.0 Ext** (`muse-video-2-ext`, ~\$0.015/s, 720p + audio, `Idempotency-Key`, omitiendo parámetros no soportados `seed`/`width`/`height`/`quality`/`return_last_frame`).
    - OpenRouter Anthropic usa `cacheControl: { type: 'ephemeral' }`.
-4. **Dirección de dependencias (verificada por Archify):**
+4. **Dirección de dependencias y complejidad (verificada por Archify):**
    - `config/` y `types/` → 0 dependencias hacia capas superiores.
-   - `lib/` / `services/` → 0 imports hacia `components/` o `app/api/`, y **0 ciclos** entre archivos (`tools-paths.ts`, `audio-metrics.ts`, `batch-hooks.ts`, `quota-store.ts`).
+   - **0 ciclos de importación entre archivos** (`tools-paths.ts`, `audio-metrics.ts`, `batch-hooks.ts`, `quota-store.ts`, `ugc-action-executor.ts`).
+   - Módulos MCP particionados (`tools/*`, `bridge/*`, todos <700 líneas) y complejidad máxima global ≤51 (bajada desde 168).
    - `components/` → consumen `app/api/` solo por HTTP (`fetch`), nunca importando handlers.
 5. **No dibujar gráficos con Pillow/PIL:** usar el motor de Lulo (`dirigir_edicion` / `kit_grafico`), HyperFrames o FFmpeg.
 6. **Compatibilidad con `video-feedback`:** nunca romper el contrato de claves R2 (`<Proyecto>/<video>.mp4`, `.feedback.json`, `.lulo.json`, `_feedback/store.json`, `_lulo/*`).
@@ -52,12 +58,13 @@ node .agents/skills/archify/bin/archify.mjs code-analysis check . --config .arch
 ---
 
 ## 4. Mapa rápido de carpetas (`frontend/src/`)
-- `app/api/` — Endpoints REST/SSE (`editor/`, `feedback/`, `director/`, `studio/`, `ai/`, `storage/`)
-- `config/` — Catálogos de modelos, costos, looks de edición, redes (núcleo compartido sin dependencias salientes)
-- `lib/ai/` — `orchestrator.ts`, `gemini-pool.ts`, `openrouter.ts`, `claude-code/` (`agent-runner.ts`, `bridge.ts`, `quota-store.ts`, `creative-direction.ts`)
-- `lib/editor/` — Motor de edición (`actions.ts`, `render.ts`, `audio.ts`, `ass.ts`, `batch.ts`, `edit-store.ts`, `editing-styles.ts`, `style-extractor.ts`, `contact-sheet.ts`, `tools/`)
+- `app/api/` — 114 endpoints REST/SSE (`editor/`, `feedback/`, `director/`, `studio/`, `ai/`, `storage/`)
+- `config/` — Catálogos de modelos (`llm-models.ts`, `broll-models.ts`, `seedance-pricing.ts`, `image-models.ts`, `editor-looks.ts`)
+- `lib/ai/` — `orchestrator.ts`, `apimart.ts`, `apimart-video.ts`, `gemini-pool.ts`, `openrouter.ts`, `claude-code/` (`agent-runner.ts`, `bridge.ts`, `quota-store.ts`, `creative-direction.ts`)
+- `lib/editor/` — Motor de edición (`actions.ts`, `render.ts`, `audio.ts`, `ass.ts`, `batch.ts`, `edit-store.ts`, `editing-styles.ts`, `style-extractor.ts`, `contact-sheet.ts`, `tools/*`, `bridge/*`)
 - `lib/feedback/` — R2 (`r2.ts`) y sincronización con Lulo Feedback (`feedback.ts`)
 - `lib/director/` y `lib/director-mode/` — Aprobaciones de gasto, producciones y Director Mode
-- `services/` — Adaptadores externos (ElevenLabs, Cloudinary, Faceswap/Seedance, HeyGen)
-- `components/` — UI (`editor/`, `tools/`, `director-mode/`, `ui/index.ts`)
+- `services/` — Adaptadores externos (ElevenLabs, Cloudinary, Faceswap/Seedance/Muse, HeyGen, UGC Studio)
+- `store/` — Zustand stores (`useUgcStudioStore.ts`, `ugc-action-executor.ts`, `useNavStore.ts`, `useAuthStore.ts`, `useMiaStore.ts`)
+- `components/` — UI (`editor/`, `tools/`, `director-mode/`, `storage/`, `costs/`, `ui/index.ts`)
 - `hooks/` — Hooks reutilizables (`useVisibilityInterval`, etc.)
