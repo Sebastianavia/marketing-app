@@ -5,6 +5,7 @@
  * - Orquestación de modelos de video como MiniMax-Hailuo-2.3, Kling v3 Omni y Seedance 2.0
  */
 
+import { randomUUID } from 'crypto';
 import type {
   SeedanceImageWithRole,
   SeedanceModelId,
@@ -200,6 +201,12 @@ function mapApiMartHttpError(status: number, rawData: unknown, fallbackContext: 
         `Acceso denegado en Apimart (${rawMessage || 'no tienes permiso para acceder a este recurso'}).`,
         403,
         errType || 'permission_error'
+      );
+    case 409:
+      return new ApiMartError(
+        `Conflicto de idempotencia en Apimart (${errType || '409'}): ${rawMessage || 'espera un momento antes de reintentar.'}`,
+        409,
+        errType || 'idempotency_conflict'
       );
     case 429:
       return new ApiMartError(
@@ -494,40 +501,43 @@ export class ApiMartClient {
       );
     }
 
-    const body: Record<string, unknown> = {
-      model: payload.model || 'seedance-2.0',
-      size: payload.size || '16:9',
-      resolution: payload.resolution || '720p',
-      duration: Math.min(15, Math.max(4, Math.round(Number(payload.duration ?? 5)))),
-      generate_audio: payload.generate_audio ?? true,
-    };
+    const isMuse = payload.model === 'muse-video-2-ext' || payload.model === 'muse-video-ext';
+    let body: Record<string, unknown>;
 
-    if (payload.prompt && payload.prompt.trim()) {
-      body.prompt = payload.prompt.trim();
-    }
-    if (typeof payload.nsfw_check === 'boolean') {
-      body.nsfw_check = payload.nsfw_check;
-    }
-    if (typeof payload.return_last_frame === 'boolean') {
-      body.return_last_frame = payload.return_last_frame;
-    }
-    if (typeof payload.seed === 'number' && Number.isFinite(payload.seed)) {
-      body.seed = Math.floor(payload.seed);
-    }
-    if (payload.image_urls && payload.image_urls.length > 0) {
-      body.image_urls = payload.image_urls;
-    }
-    if (payload.image_with_roles && payload.image_with_roles.length > 0) {
-      body.image_with_roles = payload.image_with_roles;
-    }
-    if (payload.video_urls && payload.video_urls.length > 0) {
-      body.video_urls = payload.video_urls;
-    }
-    if (payload.audio_urls && payload.audio_urls.length > 0) {
-      body.audio_urls = payload.audio_urls;
-    }
-    if (payload.tools && payload.tools.length > 0) {
-      body.tools = payload.tools;
+    if (isMuse) {
+      // Muse Video 2.0 Ext: 720p, duración 4–30s, aspect_ratio (adaptive→auto), SIN seed/return_last_frame/tools
+      const aspectRatio = payload.size === 'adaptive' ? 'auto' : payload.size || '16:9';
+      body = {
+        model: payload.model || 'muse-video-2-ext',
+        prompt: payload.prompt?.trim() || '',
+        aspect_ratio: aspectRatio,
+        resolution: '720p',
+        duration: Math.min(30, Math.max(4, Math.round(Number(payload.duration ?? 10)))),
+        output_format: 'mp4',
+        generate_audio: payload.generate_audio ?? true,
+        nsfw_check: payload.nsfw_check ?? false,
+      };
+      if (payload.image_urls && payload.image_urls.length > 0) body.image_urls = payload.image_urls.slice(0, 20);
+      if (payload.image_with_roles && payload.image_with_roles.length > 0) body.image_with_roles = payload.image_with_roles.slice(0, 20);
+      if (payload.video_urls && payload.video_urls.length > 0) body.video_urls = payload.video_urls.slice(0, 5);
+      if (payload.audio_urls && payload.audio_urls.length > 0) body.audio_urls = payload.audio_urls.slice(0, 5);
+    } else {
+      body = {
+        model: payload.model || 'seedance-2.0',
+        size: payload.size || '16:9',
+        resolution: payload.resolution || '720p',
+        duration: Math.min(15, Math.max(4, Math.round(Number(payload.duration ?? 5)))),
+        generate_audio: payload.generate_audio ?? true,
+      };
+      if (payload.prompt && payload.prompt.trim()) body.prompt = payload.prompt.trim();
+      if (typeof payload.nsfw_check === 'boolean') body.nsfw_check = payload.nsfw_check;
+      if (typeof payload.return_last_frame === 'boolean') body.return_last_frame = payload.return_last_frame;
+      if (typeof payload.seed === 'number' && Number.isFinite(payload.seed)) body.seed = Math.floor(payload.seed);
+      if (payload.image_urls && payload.image_urls.length > 0) body.image_urls = payload.image_urls;
+      if (payload.image_with_roles && payload.image_with_roles.length > 0) body.image_with_roles = payload.image_with_roles;
+      if (payload.video_urls && payload.video_urls.length > 0) body.video_urls = payload.video_urls;
+      if (payload.audio_urls && payload.audio_urls.length > 0) body.audio_urls = payload.audio_urls;
+      if (payload.tools && payload.tools.length > 0) body.tools = payload.tools;
     }
 
     const response = await fetch(`${APIMART_BASE_URL}/videos/generations`, {
@@ -535,6 +545,7 @@ export class ApiMartClient {
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         'Content-Type': 'application/json',
+        ...(isMuse ? { 'Idempotency-Key': randomUUID() } : {}),
       },
       body: JSON.stringify(body),
     });
@@ -560,13 +571,19 @@ export class ApiMartClient {
    * Envía un cuerpo de video ya armado (lib/ai/apimart-video.ts → buildApimartVideoBody) y devuelve el task_id.
    * Endpoint: POST https://api.apimart.ai/v1/videos/generations
    */
-  async createVideoTask(body: Record<string, unknown>): Promise<{ taskId: string }> {
+  async createVideoTask(body: Record<string, unknown>, opts: { idempotencyKey?: string } = {}): Promise<{ taskId: string }> {
     if (!this.isConfigured) {
       throw new ApiMartError('Falta APIMART_API_KEY en frontend/.env.local.', 401, 'missing_api_key');
     }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.apiKey}`,
+      'Content-Type': 'application/json',
+    };
+    const key = opts.idempotencyKey?.trim() || (String(body.model || '').startsWith('muse-video') ? randomUUID() : '');
+    if (key) headers['Idempotency-Key'] = key.slice(0, 191);
     const response = await fetch(`${APIMART_BASE_URL}/videos/generations`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(body),
     });
     const data = await response.json().catch(() => ({}));

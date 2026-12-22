@@ -50,6 +50,21 @@ const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i)
 
 export const BROLL_MODELS: BrollModelSpec[] = [
   {
+    id: 'muse-video-2-ext',
+    name: 'Muse Video 2.0 Ext',
+    provider: 'apimart',
+    durations: range(4, 30),
+    resolution: '720p',
+    resolutions: ['720p'],
+    aspectRatios: ['9:16', '16:9', '1:1'],
+    pricePerSecond: 0.015,
+    audio: true,
+    pricePerSecondAudio: 0.015,
+    maxImages: 20,
+    videoRef: true,
+    note: 'Ultra económico (~$0,015/s lista · ~$0,012/s Apimart). 720p, 4–30 s, audio opcional, hasta 20 imágenes, video, edición y extensión.',
+  },
+  {
     id: 'grok-imagine-1.5-video-ext',
     name: 'Grok Imagine 1.5',
     provider: 'apimart',

@@ -94,8 +94,10 @@ export function DeepSwapView() {
   const [userPrompt, setUserPrompt] = useState('');
   const [includeAutoTemplate, setIncludeAutoTemplate] = useState(true);
 
-  // 3. Parámetros de Seedance 2.0 (valores por defecto según especificación)
-  const [model, setModel] = useState<SeedanceModelId>('seedance-2.0');
+  // 3. Parámetros del modelo multimodal (Muse Video 2.0 Ext / Seedance 2.0)
+  const [model, setModel] = useState<SeedanceModelId>('muse-video-2-ext');
+  const isMuseModel = model === 'muse-video-2-ext';
+  const maxOutputDuration = isMuseModel ? 30 : 15;
   const [size, setSize] = useState<SeedanceSize>('16:9');
   const [resolution, setResolution] = useState<SeedanceResolution>('720p');
   const [duration, setDuration] = useState<number>(5);
@@ -121,12 +123,15 @@ export function DeepSwapView() {
     [model]
   );
 
-  // Si se cambia a un modelo que no soporta 1080p/4k, ajustar automáticamente a 720p (durante el render)
+  // Si se cambia a un modelo que no soporta la resolución o duración actual, ajustar automáticamente
   if (!selectedModelSpec.resolutions.includes(resolution)) {
     setResolution('720p');
   }
+  if (duration > maxOutputDuration) {
+    setDuration(maxOutputDuration);
+  }
 
-  // Validar duración del archivo de video local (regla Seedance: 1.8s a 15.2s)
+  // Validar duración del archivo de video local (Muse: ≤120s; Seedance: 1.8s–15.2s)
   const handleSelectVideoFile = async (file: File | null) => {
     setVideoFile(file);
     setVideoDurationError(null);
@@ -136,7 +141,11 @@ export function DeepSwapView() {
     try {
       const sec = await getMediaDurationSeconds(file, 'video');
       setVideoDurationSec(sec);
-      if (sec < 1.8 || sec > 15.2) {
+      if (isMuseModel) {
+        if (sec > 120) {
+          setVideoDurationError(`El video dura ${sec.toFixed(1)}s. Muse Video 2.0 Ext admite hasta 120s por video.`);
+        }
+      } else if (sec < 1.8 || sec > 15.2) {
         setVideoDurationError(
           `El video dura ${sec.toFixed(1)}s. Seedance 2.0 exige una duración acumulada entre 1.8s y 15.2s.`
         );
@@ -146,7 +155,7 @@ export function DeepSwapView() {
     }
   };
 
-  // Validar duración del archivo de audio local (regla Seedance: <= 15s)
+  // Validar duración del archivo de audio local (Seedance: <= 15s; Muse: sin tope de 15s)
   const handleSelectAudioFile = async (file: File | null) => {
     setAudioFile(file);
     setAudioDurationError(null);
@@ -156,7 +165,7 @@ export function DeepSwapView() {
     try {
       const sec = await getMediaDurationSeconds(file, 'audio');
       setAudioDurationSec(sec);
-      if (sec > 15) {
+      if (!isMuseModel && sec > 15) {
         setAudioDurationError(
           `El audio dura ${sec.toFixed(1)}s. Seedance 2.0 admite hasta 15.0s como máximo.`
         );
@@ -179,10 +188,11 @@ export function DeepSwapView() {
         hasFaceRef: hasFaceProvided,
         hasObjectRef: hasObjectProvided,
         hasAudioRef: hasAudioProvided,
+        model,
       });
     }
     return userPrompt.trim() || SEEDANCE_PROMPT_TEMPLATE;
-  }, [includeAutoTemplate, userPrompt, hasVideoProvided, hasFaceProvided, hasObjectProvided, hasAudioProvided]);
+  }, [includeAutoTemplate, userPrompt, hasVideoProvided, hasFaceProvided, hasObjectProvided, hasAudioProvided, model]);
 
   // Resultado por segundo según resolución + segundos del video subido (Apimart cobra ambos)
   const estimatedCostUSD = useMemo(
@@ -889,14 +899,14 @@ export function DeepSwapView() {
                         return (
                           <option key={res} value={res} disabled={!supported}>
                             {res === '720p' ? '720p (Predeterminado)' : res.toUpperCase()}
-                            {!supported ? ' — Solo en seedance-2.0' : ''}
+                            {!supported ? ' — No disponible en este modelo' : ''}
                           </option>
                         );
                       })}
                     </select>
                   </div>
 
-                  {/* Duración (4 a 15s, por defecto 5s) */}
+                  {/* Duración (4 a 30s en Muse, 4 a 15s en Seedance) */}
                   <div>
                     <div className="flex items-center justify-between text-[11px] text-fg-subtle mb-1">
                       <span>Duración de salida</span>
@@ -905,7 +915,7 @@ export function DeepSwapView() {
                     <input
                       type="range"
                       min={4}
-                      max={15}
+                      max={maxOutputDuration}
                       step={1}
                       value={duration}
                       onChange={(e) => setDuration(Number(e.target.value))}
@@ -913,9 +923,9 @@ export function DeepSwapView() {
                     />
                     <div className="flex justify-between text-[10px] text-fg-subtle">
                       <span>4s</span>
-                      <span>5s (def.)</span>
                       <span>10s</span>
-                      <span>15s</span>
+                      <span>{isMuseModel ? '20s' : '15s'}</span>
+                      {isMuseModel && <span>30s</span>}
                     </div>
                   </div>
                 </div>

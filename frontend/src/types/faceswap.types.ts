@@ -6,7 +6,7 @@
 
 export type CloneReplaceProfile = 'seedance' | 'runway';
 
-export type SeedanceModelId = 'seedance-2.0' | 'seedance-2.0-fast' | 'seedance-2.0-mini';
+export type SeedanceModelId = 'muse-video-2-ext' | 'seedance-2.0' | 'seedance-2.0-fast' | 'seedance-2.0-mini';
 
 export type SeedanceSize = '16:9' | 'adaptive' | '9:16' | '1:1' | '4:3' | '3:4' | '21:9';
 

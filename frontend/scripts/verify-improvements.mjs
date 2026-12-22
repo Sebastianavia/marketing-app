@@ -164,5 +164,14 @@ await test('10. Prueba real FFmpeg: generación de Contact Sheet 4×3 sobre vide
   }
 });
 
+await test('11. Modelo Muse Video 2.0 Ext integrado (B-roll, DeepSwap, Editor MCP, Precios e Idempotency-Key)', () => {
+  assert.match(fs.readFileSync(path.join(src, 'config/broll-models.ts'), 'utf8'), /id:\s*'muse-video-2-ext'/);
+  assert.match(fs.readFileSync(path.join(src, 'config/seedance-pricing.ts'), 'utf8'), /'muse-video-2-ext':/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/ai/apimart-video.ts'), 'utf8'), /case 'muse-video-2-ext':/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/ai/apimart.ts'), 'utf8'), /Idempotency-Key/);
+  assert.match(fs.readFileSync(path.join(src, 'services/faceswap.service.ts'), 'utf8'), /id:\s*'muse-video-2-ext'/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/editor/bridge/video-ai-tools.ts'), 'utf8'), /MUSE_MODEL = 'muse-video-2-ext'/);
+});
+
 console.log(`\nResultado: ${passed} pasadas, ${failed} fallidas.\n`);
 if (failed > 0) process.exit(1);

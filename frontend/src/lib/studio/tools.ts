@@ -741,15 +741,16 @@ const ClonInput = z.object({
   extras: z.array(z.string()).max(6).default([]).describe('Más fotos de referencia (ropa, lugar, estilo).'),
   audio: z.string().optional().describe('Audio opcional de tu carpeta (≤ 15 s) con la voz nueva; sincroniza la boca.'),
   prompt: z.string().max(3000).optional().describe('Indicaciones extra en inglés (lo que debe cambiar o mantenerse).'),
-  modelo: z.enum(['seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('seedance-2.0-fast'),
+  modelo: z.enum(['muse-video-2-ext', 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('muse-video-2-ext'),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
   resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p'),
-  duracion: z.number().int().min(4).max(15).optional().describe('Segundos del resultado (4–15). Vacío = lo que dura el video base (mín. 4).'),
+  duracion: z.number().int().min(4).max(30).optional().describe('Segundos del resultado (4–30 en Muse, 4–15 en Seedance).'),
   generarAudio: z.boolean().default(true),
 });
 
 async function clonPlan(p: StudioProject, input: z.infer<typeof ClonInput>) {
   if (!input.avatarId && !input.cara && !input.video) throw new StudioError('Indica al menos el `video` base y la cara (`avatarId` o `cara`).');
+  const isMuse = input.modelo === 'muse-video-2-ext';
   let face: string | undefined;
   if (input.avatarId) {
     const a = await getAvatar(input.avatarId).catch(() => null);
@@ -763,18 +764,24 @@ async function clonPlan(p: StudioProject, input: z.infer<typeof ClonInput>) {
   if (video) {
     videoSec = (await probeMedia(video)).duration ?? undefined;
     if (!videoSec) throw new StudioError('No pude medir el video base.');
-    if (videoSec < 1.8 || videoSec > 15.2) throw new StudioError(`El video base dura ${videoSec.toFixed(1)} s y Seedance acepta 1,8–15 s: recórtalo antes (editar_video o pídeselo a la persona).`);
+    if (isMuse) {
+      if (videoSec > 120) throw new StudioError(`El video base dura ${videoSec.toFixed(1)} s y Muse Video 2.0 Ext acepta hasta 120 s.`);
+    } else if (videoSec < 1.8 || videoSec > 15.2) {
+      throw new StudioError(`El video base dura ${videoSec.toFixed(1)} s y Seedance acepta 1,8–15 s: recórtalo antes (editar_video o pídeselo a la persona).`);
+    }
   }
   let audioSec: number | undefined;
   if (audio) {
     audioSec = (await probeMedia(audio)).duration ?? undefined;
-    if (audioSec && audioSec > 15) throw new StudioError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
+    if (!isMuse && audioSec && audioSec > 15) throw new StudioError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
   }
-  const duration = input.duracion ?? Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
+  const maxDur = isMuse ? 30 : 15;
+  const duration = input.duracion ? Math.min(maxDur, Math.max(4, input.duracion)) : Math.min(maxDur, Math.max(4, Math.round(videoSec ?? (isMuse ? 6 : 5))));
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
-  if (!spec.resolutions.includes(input.resolucion)) throw new StudioError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
-  const totalUSD = await apimartVideoCostLive(spec.id, input.resolucion, duration, videoSec ?? 0);
-  return { face, video, audio, videoSec, audioSec, duration, spec, totalUSD };
+  const resolution = isMuse ? '720p' : input.resolucion;
+  if (!spec.resolutions.includes(resolution as SeedanceResolution)) throw new StudioError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
+  const totalUSD = await apimartVideoCostLive(spec.id, resolution, duration, isMuse ? 0 : videoSec ?? 0);
+  return { face, video, audio, videoSec, audioSec, duration, resolution, spec, totalUSD };
 }
 
 const clonacionCosto = tool({
@@ -835,7 +842,7 @@ const clonacionVideo = tool({
         options: {
           model: input.modelo as SeedanceModelId,
           size: input.formato as SeedanceSize,
-          resolution: input.resolucion as SeedanceResolution,
+          resolution: plan.resolution as SeedanceResolution,
           duration: plan.duration,
           generateAudio: input.generarAudio,
           videoDurationSec: plan.videoSec,

@@ -116,8 +116,9 @@ async function submitApimartJob(job: RenderJob) {
       resolution: job.input.resolution,
       firstFrameUrl: job.input.imageUrl || undefined,
       referenceImageUrls: job.input.referenceImageUrls,
+      generateAudio: job.input.generateAudio,
     });
-    const { taskId } = await new ApiMartClient().createVideoTask(body);
+    const { taskId } = await new ApiMartClient().createVideoTask(body, { idempotencyKey: `lulo-job-${job.id}` });
     await updateJob(job.id, {
       status: 'processing',
       providerTaskId: taskId,
