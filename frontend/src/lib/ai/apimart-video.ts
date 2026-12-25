@@ -8,7 +8,13 @@ import { getBrollModel, pickBrollDuration, type ClipAspect } from '@/config/brol
  * Seedance, MiniMax y Kling siguen en ApiMartClient (no pasan por aquí).
  */
 
-export const APIMART_CLIP_MODELS = ['muse-video-2-ext', 'grok-imagine-1.5-video-ext', 'gemini-omni-1.1-flash-ext', 'gemini-omni-flash-preview'] as const;
+export const APIMART_CLIP_MODELS = [
+  'muse-video-2-ext',
+  'seedance-2-5-flash',
+  'grok-imagine-1.5-video-ext',
+  'gemini-omni-1.1-flash-ext',
+  'gemini-omni-flash-preview',
+] as const;
 export type ApimartClipModel = (typeof APIMART_CLIP_MODELS)[number];
 
 export function isApimartClipModel(id: string): id is ApimartClipModel {
@@ -101,6 +107,41 @@ export function buildApimartVideoBody(input: ApimartClipInput): Record<string, u
       if (input.extendFromTaskId) body.extend_from_task_id = input.extendFromTaskId;
       if (audios.length) body.audio_urls = audios;
       if (docs.length) body.document_urls = docs;
+      return body;
+    }
+    case 'seedance-2-5-flash': {
+      // Seedance 2.5 Flash: 480p por defecto (reescalable en local) o 720p; 4–30 s (o -1 en edit).
+      // En first_frame/last_frame, edit y extend exige size: 'adaptive'. Nunca enviar draft/draft_task_id.
+      const audios = publicUrls(input.audioUrls ?? []).slice(0, 5);
+      const hasRefs = Boolean(first || refs.length || video || audios.length);
+      const rawType = input.generationType;
+      const taskType =
+        hasRefs && rawType && ['auto', 'reference', 'edit', 'extend'].includes(rawType) ? rawType : undefined;
+      const useFirstFrameRole = Boolean(first && !video && !audios.length);
+      const forceAdaptive = useFirstFrameRole || taskType === 'edit' || taskType === 'extend';
+      const body: Record<string, unknown> = {
+        model: 'seedance-2-5-flash',
+        prompt,
+        resolution: resolution === '720p' ? '720p' : '480p',
+        size: forceAdaptive ? 'adaptive' : input.aspectRatio,
+        duration: taskType === 'edit' ? -1 : duration,
+        output_format: 'mp4',
+        generate_audio: input.generateAudio ?? true,
+        watermark: false,
+        nsfw_check: false,
+      };
+      if (taskType) body.omni_reference_task_type = taskType;
+      if (useFirstFrameRole) {
+        body.image_with_roles = [
+          { url: first!, role: 'first_frame' },
+          ...refs.slice(0, spec.maxImages - 1).map((url) => ({ url, role: 'reference_image' })),
+        ];
+      } else {
+        const images = [first, ...refs].filter(Boolean).slice(0, spec.maxImages) as string[];
+        if (images.length) body.image_urls = images;
+      }
+      if (video) body.video_urls = [video];
+      if (audios.length) body.audio_urls = audios;
       return body;
     }
     case 'grok-imagine-1.5-video-ext': {

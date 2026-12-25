@@ -38,7 +38,11 @@ export interface ApiMartSeedanceVideoPayload {
   resolution?: SeedanceResolution | string;
   generate_audio?: boolean;
   nsfw_check?: boolean;
+  watermark?: boolean;
+  output_format?: 'mp4' | 'mov';
+  omni_reference_task_type?: 'auto' | 'reference' | 'edit' | 'extend';
   return_last_frame?: boolean;
+  web_search?: boolean;
   seed?: number;
   image_urls?: string[];
   image_with_roles?: SeedanceImageWithRole[];
@@ -502,6 +506,7 @@ export class ApiMartClient {
     }
 
     const isMuse = payload.model === 'muse-video-2-ext' || payload.model === 'muse-video-ext';
+    const isSeedance25Flash = payload.model === 'seedance-2-5-flash' || payload.model === 'doubao-seedance-2-5-flash';
     let body: Record<string, unknown>;
 
     if (isMuse) {
@@ -521,6 +526,47 @@ export class ApiMartClient {
       if (payload.image_with_roles && payload.image_with_roles.length > 0) body.image_with_roles = payload.image_with_roles.slice(0, 20);
       if (payload.video_urls && payload.video_urls.length > 0) body.video_urls = payload.video_urls.slice(0, 5);
       if (payload.audio_urls && payload.audio_urls.length > 0) body.audio_urls = payload.audio_urls.slice(0, 5);
+    } else if (isSeedance25Flash) {
+      // Seedance 2.5 Flash: solo 480p/720p (default 480p para reescalar gratis en local), 4–30 s o -1.
+      // En first_frame/last_frame, edit y extend exige size: 'adaptive'; en edit duration solo -1 u omitido.
+      // Nunca enviar draft ni draft_task_id (HTTP 400).
+      const hasRefs = Boolean(
+        payload.image_urls?.length ||
+          payload.image_with_roles?.length ||
+          payload.video_urls?.length ||
+          payload.audio_urls?.length
+      );
+      const taskType = hasRefs ? payload.omni_reference_task_type : undefined;
+      const hasFrameRole = Boolean(payload.image_with_roles?.some((r) => r.role === 'first_frame' || r.role === 'last_frame'));
+      const forceAdaptive = taskType === 'edit' || taskType === 'extend' || hasFrameRole;
+      const rawRes = String(payload.resolution || '480p').toLowerCase();
+      const rawDur = payload.duration;
+      const dur =
+        taskType === 'edit'
+          ? -1
+          : rawDur === -1
+            ? -1
+            : Math.min(30, Math.max(4, Math.round(Number(rawDur ?? 5))));
+      body = {
+        model: payload.model === 'doubao-seedance-2-5-flash' ? 'doubao-seedance-2-5-flash' : 'seedance-2-5-flash',
+        prompt: payload.prompt?.trim() || '',
+        resolution: rawRes === '720p' ? '720p' : '480p',
+        size: forceAdaptive ? 'adaptive' : payload.size || 'adaptive',
+        duration: dur,
+        generate_audio: payload.generate_audio ?? true,
+        output_format: payload.output_format || 'mp4',
+        watermark: payload.watermark ?? false,
+        nsfw_check: payload.nsfw_check ?? false,
+      };
+      if (taskType) body.omni_reference_task_type = taskType;
+      if (typeof payload.return_last_frame === 'boolean') body.return_last_frame = payload.return_last_frame;
+      if (typeof payload.web_search === 'boolean') body.web_search = payload.web_search;
+      if (typeof payload.seed === 'number' && Number.isFinite(payload.seed)) body.seed = Math.floor(payload.seed);
+      if (payload.image_urls && payload.image_urls.length > 0) body.image_urls = payload.image_urls.slice(0, 10);
+      if (payload.image_with_roles && payload.image_with_roles.length > 0) body.image_with_roles = payload.image_with_roles.slice(0, 10);
+      if (payload.video_urls && payload.video_urls.length > 0) body.video_urls = payload.video_urls.slice(0, 5);
+      if (payload.audio_urls && payload.audio_urls.length > 0) body.audio_urls = payload.audio_urls.slice(0, 5);
+      if (payload.tools && payload.tools.length > 0) body.tools = payload.tools;
     } else {
       body = {
         model: payload.model || 'seedance-2.0',
@@ -649,7 +695,12 @@ export class ApiMartClient {
         (Array.isArray(taskData?.result?.url) ? taskData.result.url[0] : taskData?.result?.url);
     }
 
+    const firstVideoLastFrame =
+      Array.isArray(rawVideos) && rawVideos[0] && typeof rawVideos[0] === 'object'
+        ? (rawVideos[0] as { last_frame_url?: string }).last_frame_url
+        : undefined;
     const lastFrameUrl =
+      firstVideoLastFrame ||
       taskData?.result?.last_frame_url ||
       taskData?.result?.last_frame ||
       (Array.isArray(taskData?.result?.images)

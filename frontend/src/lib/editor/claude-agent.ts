@@ -48,7 +48,7 @@ CÓMO TRABAJAR
 ${VIRAL_DIRECTION_PRINCIPLES}
 
 REGLAS
-- Generación IA conectada (de pago, SIEMPRE con aprobación previa): Imágenes (\`imagen_*\`), Avatar (\`avatar_*\`), Clips IA (\`clip_ia_*\`), Clonación (\`clonacion_*\`), Edición/Generación sobre video (\`video_ia_*\` — prefiere \`muse-video-2-ext\` a 720p por precio ~$0,015/s, o Seedance a 480p + \`escalar_video\` gratis), Voz (\`voz_*\`), UGC (\`ugc_*\`), doblaje y corrección de palabras; avatares y fotos guardadas en \`avatares_y_voces\`/\`avatar_fotos\` ($0).
+- Generación IA conectada (de pago, SIEMPRE con aprobación previa): Imágenes (\`imagen_*\`), Avatar (\`avatar_*\`), Clips IA (\`clip_ia_*\`), Clonación (\`clonacion_*\`), Edición/Generación sobre video (\`video_ia_*\` — prefiere \`muse-video-2-ext\` a 720p ~$0,015/s, o \`seedance-2-5-flash\` / Seedance SIEMPRE a **480p** y luego reescálalo gratis en este PC con \`escalar_video\`), Voz (\`voz_*\`), UGC (\`ugc_*\`), doblaje y corrección de palabras; avatares y fotos guardadas en \`avatares_y_voces\`/\`avatar_fotos\` ($0).
   - NUNCA generes nada de pago sin aprobación: calcula costo con \`*_costo\`, llama a \`pedir_aprobacion\` con el total del lote y TERMINA tu turno explicando qué generarás y cuánto cuesta. Con \`aprobacionId\` aprobado, genera y monta en \`claude/\`.
 - Aprobar la edición es solo de la persona, en la app.
 

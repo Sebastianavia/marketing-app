@@ -173,5 +173,17 @@ await test('11. Modelo Muse Video 2.0 Ext integrado (B-roll, DeepSwap, Editor MC
   assert.match(fs.readFileSync(path.join(src, 'lib/editor/bridge/video-ai-tools.ts'), 'utf8'), /MUSE_MODEL = 'muse-video-2-ext'/);
 });
 
+await test('12. Modelo Seedance 2.5 Flash integrado en 480p por defecto para reescalado local con escalar_video', () => {
+  const broll = fs.readFileSync(path.join(src, 'config/broll-models.ts'), 'utf8');
+  assert.match(broll, /id:\s*'seedance-2-5-flash'[\s\S]*?resolution:\s*'480p'/);
+  assert.match(fs.readFileSync(path.join(src, 'config/seedance-pricing.ts'), 'utf8'), /'seedance-2-5-flash':/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/ai/apimart-video.ts'), 'utf8'), /case 'seedance-2-5-flash':/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/ai/apimart.ts'), 'utf8'), /isSeedance25Flash/);
+  assert.match(fs.readFileSync(path.join(src, 'services/faceswap.service.ts'), 'utf8'), /id:\s*'seedance-2-5-flash'/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/editor/bridge/video-ai-tools.ts'), 'utf8'), /SEEDANCE_25_FLASH = 'seedance-2-5-flash'/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/studio/tools.ts'), 'utf8'), /'seedance-2-5-flash'/);
+  assert.match(fs.readFileSync(path.join(src, 'lib/editor/claude-agent.ts'), 'utf8'), /seedance-2-5-flash/);
+});
+
 console.log(`\nResultado: ${passed} pasadas, ${failed} fallidas.\n`);
 if (failed > 0) process.exit(1);

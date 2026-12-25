@@ -6,7 +6,7 @@
 
 export type CloneReplaceProfile = 'seedance' | 'runway';
 
-export type SeedanceModelId = 'muse-video-2-ext' | 'seedance-2.0' | 'seedance-2.0-fast' | 'seedance-2.0-mini';
+export type SeedanceModelId = 'muse-video-2-ext' | 'seedance-2-5-flash' | 'seedance-2.0' | 'seedance-2.0-fast' | 'seedance-2.0-mini';
 
 export type SeedanceSize = '16:9' | 'adaptive' | '9:16' | '1:1' | '4:3' | '3:4' | '21:9';
 
@@ -38,6 +38,12 @@ export interface SeedanceTransformOptions {
   videoDurationSec?: number;
   /** Duración acumulada medida de los audios de referencia (<= 15s). */
   audioDurationSec?: number;
+  /** Modo explícito de Seedance 2.5 Flash: auto | reference | edit | extend (solo con referencias). */
+  omniReferenceTaskType?: 'auto' | 'reference' | 'edit' | 'extend';
+  /** Contenedor de salida en Seedance 2.5 Flash: mp4 (predeterminado) o mov. */
+  outputFormat?: 'mp4' | 'mov';
+  /** Marca de agua IA en Seedance 2.5 Flash (predeterminado false). */
+  watermark?: boolean;
   /** Imágenes con rol (prohibido combinar con image_urls, video_urls o audio_urls de first/last frame). */
   imageWithRoles?: SeedanceImageWithRole[];
   /** Si es true, espera el polling completo en la misma llamada; si es false, devuelve el taskId de inmediato. */

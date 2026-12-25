@@ -94,10 +94,11 @@ export function DeepSwapView() {
   const [userPrompt, setUserPrompt] = useState('');
   const [includeAutoTemplate, setIncludeAutoTemplate] = useState(true);
 
-  // 3. Parámetros del modelo multimodal (Muse Video 2.0 Ext / Seedance 2.0)
+  // 3. Parámetros del modelo multimodal (Muse Video 2.0 Ext / Seedance 2.5 Flash / Seedance 2.0)
   const [model, setModel] = useState<SeedanceModelId>('muse-video-2-ext');
   const isMuseModel = model === 'muse-video-2-ext';
-  const maxOutputDuration = isMuseModel ? 30 : 15;
+  const is25FlashModel = model === 'seedance-2-5-flash';
+  const maxOutputDuration = isMuseModel || is25FlashModel ? 30 : 15;
   const [size, setSize] = useState<SeedanceSize>('16:9');
   const [resolution, setResolution] = useState<SeedanceResolution>('720p');
   const [duration, setDuration] = useState<number>(5);
@@ -125,13 +126,13 @@ export function DeepSwapView() {
 
   // Si se cambia a un modelo que no soporta la resolución o duración actual, ajustar automáticamente
   if (!selectedModelSpec.resolutions.includes(resolution)) {
-    setResolution('720p');
+    setResolution(is25FlashModel ? '480p' : '720p');
   }
   if (duration > maxOutputDuration) {
     setDuration(maxOutputDuration);
   }
 
-  // Validar duración del archivo de video local (Muse: ≤120s; Seedance: 1.8s–15.2s)
+  // Validar duración del archivo de video local (Muse: ≤120s; Seedance 2.5 Flash: 2–30s; Seedance 2.0: 1.8–15.2s)
   const handleSelectVideoFile = async (file: File | null) => {
     setVideoFile(file);
     setVideoDurationError(null);
@@ -145,6 +146,10 @@ export function DeepSwapView() {
         if (sec > 120) {
           setVideoDurationError(`El video dura ${sec.toFixed(1)}s. Muse Video 2.0 Ext admite hasta 120s por video.`);
         }
+      } else if (is25FlashModel) {
+        if (sec < 2 || sec > 30.2) {
+          setVideoDurationError(`El video dura ${sec.toFixed(1)}s. Seedance 2.5 Flash admite entre 2s y 30s.`);
+        }
       } else if (sec < 1.8 || sec > 15.2) {
         setVideoDurationError(
           `El video dura ${sec.toFixed(1)}s. Seedance 2.0 exige una duración acumulada entre 1.8s y 15.2s.`
@@ -155,7 +160,7 @@ export function DeepSwapView() {
     }
   };
 
-  // Validar duración del archivo de audio local (Seedance: <= 15s; Muse: sin tope de 15s)
+  // Validar duración del archivo de audio local (Seedance 2.0: <= 15s; 2.5 Flash: 2–30s; Muse: sin tope de 15s)
   const handleSelectAudioFile = async (file: File | null) => {
     setAudioFile(file);
     setAudioDurationError(null);
@@ -165,7 +170,9 @@ export function DeepSwapView() {
     try {
       const sec = await getMediaDurationSeconds(file, 'audio');
       setAudioDurationSec(sec);
-      if (!isMuseModel && sec > 15) {
+      if (is25FlashModel && (sec < 2 || sec > 30)) {
+        setAudioDurationError(`El audio dura ${sec.toFixed(1)}s. Seedance 2.5 Flash admite entre 2s y 30s.`);
+      } else if (!isMuseModel && !is25FlashModel && sec > 15) {
         setAudioDurationError(
           `El audio dura ${sec.toFixed(1)}s. Seedance 2.0 admite hasta 15.0s como máximo.`
         );

@@ -38,10 +38,10 @@ const ClonInput = z.object({
   extras: z.array(z.string()).max(6).default([]).describe('Más fotos de referencia (ropa, lugar, estilo).'),
   audio: z.string().optional().describe('Audio opcional (≤ 15 s) con la voz nueva; sincroniza la boca.'),
   prompt: z.string().max(3000).optional().describe('Indicaciones extra en inglés (lo que debe cambiar o mantenerse).'),
-  modelo: z.enum(['muse-video-2-ext', 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('muse-video-2-ext'),
+  modelo: z.enum(['muse-video-2-ext', 'seedance-2-5-flash', 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('muse-video-2-ext'),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
-  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p').describe('Muse Video 2.0 Ext usa 720p (~$0,015/s, el más barato). En Seedance usa 480p y luego escalar_video gratis.'),
-  duracion: z.number().int().min(4).max(30).optional().describe('Segundos del resultado (4–30 en Muse, 4–15 en Seedance).'),
+  resolucion: z.enum(['480p', '720p', '1080p', '4k']).optional().describe('Muse usa 720p (~$0,015/s). En seedance-2-5-flash y Seedance usa 480p (default) y reescala gratis en local con escalar_video.'),
+  duracion: z.number().int().min(4).max(30).optional().describe('Segundos del resultado (4–30 en Muse y Seedance 2.5 Flash, 4–15 en Seedance 2.0).'),
   generarAudio: z.boolean().default(true),
 });
 
@@ -57,12 +57,17 @@ async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
   const video = input.video ? await resolveEditFile(p, input.video) : undefined;
   const audio = input.audio ? await resolveEditFile(p, input.audio) : undefined;
   const isMuse = input.modelo === 'muse-video-2-ext';
+  const is25Flash = input.modelo === 'seedance-2-5-flash';
   let videoSec: number | undefined;
   if (video) {
     videoSec = (await probeMedia(video)).duration ?? undefined;
     if (!videoSec) throw new BridgeToolError('No pude medir el video base.');
     if (isMuse) {
       if (videoSec > 120) throw new BridgeToolError(`El video base dura ${videoSec.toFixed(1)} s y Muse Video 2.0 Ext acepta hasta 120 s.`);
+    } else if (is25Flash) {
+      if (videoSec < 2 || videoSec > 30.2) {
+        throw new BridgeToolError(`El video base dura ${videoSec.toFixed(1)} s y Seedance 2.5 Flash acepta 2–30 s: recórtalo primero con FFmpeg en claude/.`);
+      }
     } else if (videoSec < 1.8 || videoSec > 15.2) {
       throw new BridgeToolError(`El video base dura ${videoSec.toFixed(1)} s y Seedance acepta 1,8–15 s: recórtalo primero con FFmpeg en claude/.`);
     }
@@ -70,12 +75,13 @@ async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
   let audioSec: number | undefined;
   if (audio) {
     audioSec = (await probeMedia(audio)).duration ?? undefined;
-    if (!isMuse && audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
+    if (is25Flash && audioSec && (audioSec < 2 || audioSec > 30)) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance 2.5 Flash acepta 2–30 s.`);
+    if (!isMuse && !is25Flash && audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
   }
-  const maxDur = isMuse ? 30 : 15;
+  const maxDur = isMuse || is25Flash ? 30 : 15;
   const duration = input.duracion ? Math.min(maxDur, Math.max(4, input.duracion)) : Math.min(maxDur, Math.max(4, Math.round(videoSec ?? (isMuse ? 6 : 5))));
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
-  const resolution = isMuse ? '720p' : input.resolucion;
+  const resolution = isMuse ? '720p' : input.resolucion ?? '480p';
   if (!spec.resolutions.includes(resolution as SeedanceResolution)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
   const totalUSD = await apimartVideoCostLive(spec.id, resolution, duration, isMuse ? 0 : videoSec ?? 0);
   return { face, video, audio, videoSec, audioSec, duration, resolution, spec, totalUSD };
@@ -83,11 +89,18 @@ async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
 
 const clonacionCosto = bridgeTool({
   name: 'clonacion_costo',
-  description: 'Calcula costo de reemplazar persona/objeto/voz en un clip (Muse Video 2.0 Ext o Seedance 2.0). No gasta. $0.',
+  description: 'Calcula costo de reemplazar persona/objeto/voz en un clip (Muse Video 2.0 Ext, Seedance 2.5 Flash a 480p o Seedance 2.0). No gasta. $0.',
   schema: ClonInput,
   run: async (editId, input) => {
     const plan = await clonPlan(await getEdit(editId), input);
-    return { modelo: plan.spec.id, segundos: plan.duration, videoBaseSegundos: plan.videoSec, totalUSD: plan.totalUSD };
+    return {
+      modelo: plan.spec.id,
+      resolucion: plan.resolution,
+      segundos: plan.duration,
+      videoBaseSegundos: plan.videoSec,
+      totalUSD: plan.totalUSD,
+      ...(plan.resolution === '480p' ? { nota: 'Presupuestado a 480p para reescalarlo gratis en local con escalar_video.' } : {}),
+    };
   },
 });
 
@@ -169,9 +182,15 @@ const clonacionVideo = bridgeTool({
       await chargeApproval(editId, input.aprobacionId, cost);
       const rel = await copyIntoClaude(p, saved.path, `clonacion-${Date.now()}.mp4`);
       await updateEdit(editId, (q) => {
-        logActivity(q, `Claude generó clonación con ${plan.spec.name} (${plan.duration} s, ~$${cost.toFixed(3)}).`);
+        logActivity(q, `Claude generó clonación con ${plan.spec.name} (${plan.resolution}, ${plan.duration} s, ~$${cost.toFixed(3)}).`);
       });
-      return { video: rel, segundos: plan.duration, costoUSD: cost };
+      return {
+        video: rel,
+        resolucion: plan.resolution,
+        segundos: plan.duration,
+        costoUSD: cost,
+        ...(plan.resolution === '480p' ? { siguiente: 'Generado en 480p: reescálalo gratis en local con escalar_video antes de montarlo.' } : {}),
+      };
     } finally {
       void cleanup();
     }
@@ -180,17 +199,18 @@ const clonacionVideo = bridgeTool({
 
 const OMNI_MODEL = 'gemini-omni-flash-preview';
 const MUSE_MODEL = 'muse-video-2-ext';
+const SEEDANCE_25_FLASH = 'seedance-2-5-flash';
 const OMNI_MAX_VIDEO_SEC = 10;
-const VIDEO_IA_MODELS = [MUSE_MODEL, OMNI_MODEL, 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini'] as const;
+const VIDEO_IA_MODELS = [MUSE_MODEL, SEEDANCE_25_FLASH, OMNI_MODEL, 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini'] as const;
 
 const VideoIaBase = z.object({
   modelo: z
     .enum(VIDEO_IA_MODELS)
     .default(MUSE_MODEL)
-    .describe('muse-video-2-ext (preferido: ~$0,015/s, 720p+audio, 4–30s, editar/extender), gemini-omni-flash-preview (~$0,10/s) o seedance-2.0/-fast/-mini.'),
+    .describe('muse-video-2-ext (~$0,015/s 720p), seedance-2-5-flash (480p por defecto para reescalar gratis en local con escalar_video, 4–30s, editar/extender), gemini-omni-flash-preview o seedance-2.0.'),
   prompt: z.string().trim().min(3).max(4000),
   negativePrompt: z.string().max(1000).optional().describe('Solo Muse: elementos a evitar en el video.'),
-  modo: z.enum(['auto', 'edit', 'extend', 'video_to_video', 'reference', 'text_to_video', 'image_to_video']).optional().describe('Solo Muse: modo de generación (omítelo para selección automática).'),
+  modo: z.enum(['auto', 'edit', 'extend', 'video_to_video', 'reference', 'text_to_video', 'image_to_video']).optional().describe('Muse (generation_type) o Seedance 2.5 Flash (omni_reference_task_type: auto/reference/edit/extend).'),
   video: z.string().optional(),
   desde: z.number().min(0).optional(),
   hasta: z.number().min(0).optional(),
@@ -199,7 +219,7 @@ const VideoIaBase = z.object({
   audio: z.string().optional(),
   duracion: z.number().int().min(4).max(30).optional(),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
-  resolucion: z.enum(['480p', '720p', '1080p', '4k']).default('720p'),
+  resolucion: z.enum(['480p', '720p', '1080p', '4k']).optional().describe('Vacío = 480p en seedance-2-5-flash/Seedance (escalar luego gratis en local) o 720p en Muse/Omni.'),
   generarAudio: z.boolean().default(true),
   continuarTarea: z.string().optional().describe('taskId previo para extender/editar en Muse Video 2.0 Ext o Gemini Omni Flash.'),
 });
@@ -208,12 +228,13 @@ type VideoIaInput = z.infer<typeof VideoIaBase>;
 async function videoIaPlan(p: EditProject, input: VideoIaInput) {
   const omni = input.modelo === OMNI_MODEL;
   const muse = input.modelo === MUSE_MODEL;
-  if (!input.video && !input.imagenes.length && !input.avatarId && !input.continuarTarea && !omni && !muse) {
-    throw new BridgeToolError('Seedance necesita un `video` o fotos de referencia (`imagenes`/`avatarId`).');
+  const flash25 = input.modelo === SEEDANCE_25_FLASH;
+  if (!input.video && !input.imagenes.length && !input.avatarId && !input.audio && !input.continuarTarea && !omni && !muse && !flash25) {
+    throw new BridgeToolError('Seedance 2.0 necesita un `video` o fotos de referencia (`imagenes`/`avatarId`).');
   }
   if (input.continuarTarea && !omni && !muse) throw new BridgeToolError('`continuarTarea` solo existe en muse-video-2-ext y gemini-omni-flash-preview.');
   if (input.continuarTarea && input.video) throw new BridgeToolError('No se acepta `video` y `continuarTarea` a la vez: elige uno.');
-  if (omni && input.audio) throw new BridgeToolError('Omni no acepta audio de referencia: usa Muse Video 2.0 Ext o Seedance.');
+  if (omni && input.audio) throw new BridgeToolError('Omni no acepta audio de referencia: usa Muse Video 2.0 Ext o Seedance 2.5 Flash.');
 
   const video = input.video ? await resolveEditFile(p, input.video) : undefined;
   let videoSec: number | undefined;
@@ -226,56 +247,59 @@ async function videoIaPlan(p: EditProject, input: VideoIaInput) {
     if (b - a < 1) throw new BridgeToolError(`El tramo ${a.toFixed(2)}–${b.toFixed(2)} s es demasiado corto (mínimo 1 s).`);
     videoSec = b - a;
     if (a > 0.01 || b < total - 0.01) tramo = { desde: a, hasta: b };
-    const max = muse ? 120 : omni ? OMNI_MAX_VIDEO_SEC : 15.2;
-    const min = muse || omni ? 1 : 1.8;
+    const max = muse ? 120 : flash25 ? 30.2 : omni ? OMNI_MAX_VIDEO_SEC : 15.2;
+    const min = muse || omni ? 1 : flash25 ? (input.modo === 'edit' ? 4 : 2) : 1.8;
+    const label = muse ? 'Muse Video 2.0 Ext' : flash25 ? 'Seedance 2.5 Flash' : omni ? 'Omni Flash' : 'Seedance';
     if (videoSec > max || videoSec < min) {
-      throw new BridgeToolError(
-        `El tramo dura ${videoSec.toFixed(1)} s y ${muse ? 'Muse Video 2.0 Ext' : omni ? 'Omni Flash' : 'Seedance'} acepta ${min}–${max} s: indica \`desde\`/\`hasta\`.`
-      );
+      throw new BridgeToolError(`El tramo dura ${videoSec.toFixed(1)} s y ${label} acepta ${min}–${max} s: indica \`desde\`/\`hasta\`.`);
     }
   }
   const audio = input.audio ? await resolveEditFile(p, input.audio) : undefined;
   let audioSec: number | undefined;
   if (audio) {
     audioSec = (await probeMedia(audio)).duration ?? undefined;
-    if (!muse && audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
+    if (flash25 && audioSec && (audioSec < 2 || audioSec > 30)) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance 2.5 Flash acepta 2–30 s.`);
+    if (!muse && !flash25 && audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
   }
-  const maxImgs = muse ? 20 : omni ? 16 : 9;
-  if (input.imagenes.length > maxImgs) throw new BridgeToolError(`${muse ? 'Muse Video 2.0 Ext' : omni ? 'Omni' : 'Seedance'} acepta hasta ${maxImgs} imágenes.`);
+  const maxImgs = muse ? 20 : omni ? 16 : flash25 ? 10 : 9;
+  if (input.imagenes.length > maxImgs) throw new BridgeToolError(`Este modelo acepta hasta ${maxImgs} imágenes.`);
 
   if (muse) {
     const duration = input.duracion ? Math.min(30, Math.max(4, input.duracion)) : Math.min(30, Math.max(4, Math.round(videoSec ?? 8)));
     const totalUSD = await apimartVideoCostLive(MUSE_MODEL, '720p', duration, 0);
-    return { muse, omni, video, videoSec, tramo, audio, audioSec, duration, resolution: '720p', totalUSD, maxImgs, spec: null };
+    return { muse, omni, flash25, video, videoSec, tramo, audio, audioSec, duration, resolution: '720p', totalUSD, maxImgs, spec: null };
   }
   if (omni) {
     const seconds = 10;
     const totalUSD = await apimartVideoCostLive(OMNI_MODEL, '720p', seconds, videoSec ?? 0);
-    return { muse, omni, video, videoSec, tramo, audio, audioSec, duration: seconds, resolution: '720p', totalUSD, maxImgs, spec: null };
+    return { muse, omni, flash25, video, videoSec, tramo, audio, audioSec, duration: seconds, resolution: '720p', totalUSD, maxImgs, spec: null };
   }
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
-  if (!spec.resolutions.includes(input.resolucion)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
-  const duration = input.duracion ? Math.min(15, Math.max(4, input.duracion)) : Math.min(15, Math.max(4, Math.round(videoSec ?? 5)));
-  const totalUSD = await apimartVideoCostLive(spec.id, input.resolucion, duration, videoSec ?? 0);
-  return { muse, omni, video, videoSec, tramo, audio, audioSec, duration, resolution: input.resolucion as string, totalUSD, maxImgs, spec };
+  const resolution = input.resolucion ?? '480p';
+  if (!spec.resolutions.includes(resolution)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
+  const maxDur = flash25 ? 30 : 15;
+  const duration = input.duracion ? Math.min(maxDur, Math.max(4, input.duracion)) : Math.min(maxDur, Math.max(4, Math.round(videoSec ?? 5)));
+  const totalUSD = await apimartVideoCostLive(spec.id, resolution, duration, videoSec ?? 0);
+  return { muse, omni, flash25, video, videoSec, tramo, audio, audioSec, duration, resolution: resolution as string, totalUSD, maxImgs, spec };
 }
 
 const videoIaCosto = bridgeTool({
   name: 'video_ia_costo',
-  description: 'Calcula costo de editar/generar/extender video con IA (Muse Video 2.0 Ext, Omni Flash o Seedance). No gasta. $0.',
+  description: 'Calcula costo de editar/generar/extender video con IA (Muse Video 2.0 Ext, Seedance 2.5 Flash a 480p, Omni Flash o Seedance 2.0). No gasta. $0.',
   schema: VideoIaBase,
   run: async (editId, input) => {
     const plan = await videoIaPlan(await getEdit(editId), input);
     return {
       modelo: input.modelo,
+      resolucion: plan.resolution,
       tramoSegundos: plan.videoSec ? Number(plan.videoSec.toFixed(2)) : null,
       segundosPresupuestados: plan.duration,
       totalUSD: plan.totalUSD,
       nota: plan.muse
-        ? `Muse Video 2.0 Ext a 720p (~$0,015/s lista · ~$0,012/s Apimart): ${plan.duration} s con audio=${input.generarAudio}. Mucho más barato que Seedance 2.0.`
+        ? `Muse Video 2.0 Ext a 720p (~$0,015/s lista · ~$0,012/s Apimart): ${plan.duration} s con audio=${input.generarAudio}.`
         : plan.omni
           ? 'Omni decide la duración (3–10 s) y solo hace 720p: se presupuesta el peor caso (10 s + el video subido) y se cobra el costo real que da Apimart.'
-          : `Seedance a ${input.resolucion}: resultado (${plan.duration} s) + video subido (${(plan.videoSec ?? 0).toFixed(1)} s). ${input.resolucion === '480p' ? 'Después súbelo con escalar_video (gratis).' : 'A 480p costaría bastante menos y escalar_video lo sube gratis.'}`,
+          : `${plan.spec?.name ?? 'Seedance'} a ${plan.resolution}: resultado (${plan.duration} s) + video subido (${(plan.videoSec ?? 0).toFixed(1)} s). ${plan.resolution === '480p' ? 'Después súbelo gratis en local con escalar_video.' : 'En 480p cuesta bastante menos y escalar_video lo sube gratis en local.'}`,
     };
   },
 });
@@ -323,7 +347,16 @@ async function finishVideoIa(
   await updateEdit(editId, (q) => {
     logActivity(q, `Claude editó/generó video con ${modelName} (${realSec.toFixed(1)} s, ~$${cost.toFixed(3)}).`);
   });
-  return { video: rel, taskId, modelo, segundos: Number(realSec.toFixed(2)), costoUSD: cost, costoEstimado: !hasReal };
+  return {
+    video: rel,
+    taskId,
+    modelo,
+    resolucion: fallback.resolution,
+    segundos: Number(realSec.toFixed(2)),
+    costoUSD: cost,
+    costoEstimado: !hasReal,
+    ...(fallback.resolution === '480p' ? { siguiente: 'Generado en 480p: reescálalo gratis en local con escalar_video antes de montarlo en el borrador.' } : {}),
+  };
 }
 
 const videoIaEstado = bridgeTool({
@@ -464,13 +497,18 @@ const videoIaEditar = bridgeTool({
         };
         ({ taskId } = await client.createVideoTask(body));
       } else {
+        const flash25TaskType =
+          plan.flash25 && input.modo && ['auto', 'reference', 'edit', 'extend'].includes(input.modo)
+            ? (input.modo as 'auto' | 'reference' | 'edit' | 'extend')
+            : undefined;
         ({ taskId } = await client.createSeedanceVideoTask({
           model: input.modelo as SeedanceModelId,
           prompt: input.prompt,
           size: input.formato as SeedanceSize,
-          resolution: input.resolucion as SeedanceResolution,
-          duration: plan.duration,
+          resolution: plan.resolution as SeedanceResolution,
+          duration: flash25TaskType === 'edit' ? -1 : plan.duration,
           generate_audio: input.generarAudio,
+          ...(flash25TaskType ? { omni_reference_task_type: flash25TaskType } : {}),
           ...(imageUrls.length ? { image_urls: imageUrls } : {}),
           ...(videoUrl ? { video_urls: [videoUrl] } : {}),
           ...(audioUrl ? { audio_urls: [audioUrl] } : {}),

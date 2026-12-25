@@ -34,6 +34,14 @@ export const SEEDANCE_MODELS: Array<{
     description: 'Mucho más barato que Seedance 2.0 (~$0.015/s lista). 720p con audio opcional, 4–30 s, hasta 20 imágenes, 5 videos (≤120 s) y edición/extensión.',
   },
   {
+    id: 'seedance-2-5-flash',
+    name: 'Seedance 2.5 Flash',
+    resolutions: ['480p', '720p'],
+    costPerSecondUSD: 0.04398, // lista 480p con video ref (~$0.037/s con descuento; 480p → escalar gratis en local)
+    badge: 'Nuevo · 480p → Escalar local · 4–30s',
+    description: 'Seedance 2.5 Flash rápido (4–30 s, 480p por defecto para reescalar gratis en local con escalar_video). Hasta 10 imágenes, 5 videos (2–30 s) y 5 audios (2–30 s), edición y extensión.',
+  },
+  {
     id: 'seedance-2.0',
     name: 'Seedance 2.0 (Estándar)',
     resolutions: ['480p', '720p', '1080p', '4k'],
@@ -75,6 +83,9 @@ export const SEEDANCE_PROMPT_TEMPLATE =
 export const MUSE_PROMPT_TEMPLATE =
   'Using the motion, camera tracking, and pose from @Video1, replace the main character with the person depicted in @Image1. If @Image2 is provided, replace the held object with the item shown in @Image2. Synchronize mouth movements and timing with @Audio1. Cinematic, coherent lighting, realistic physics.';
 
+export const SEEDANCE_25_PROMPT_TEMPLATE =
+  'Using the motion, camera tracking, and pose from @视频1, replace the main character with the person depicted in @图片1. If @图片2 is provided, replace the held object with the item shown in @图片2. Synchronize mouth movements and timing with @音频1. Cinematic, coherent lighting, realistic physics.';
+
 export class SeedanceValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -106,7 +117,8 @@ export function buildSeedanceMultimodalPrompt(params: {
 }): string {
   const custom = params.userPrompt?.trim() || '';
   const isMuse = params.model === 'muse-video-2-ext';
-  const tpl = isMuse ? MUSE_PROMPT_TEMPLATE : SEEDANCE_PROMPT_TEMPLATE;
+  const is25Flash = params.model === 'seedance-2-5-flash';
+  const tpl = isMuse ? MUSE_PROMPT_TEMPLATE : is25Flash ? SEEDANCE_25_PROMPT_TEMPLATE : SEEDANCE_PROMPT_TEMPLATE;
   if (custom.includes('Using the motion, camera tracking, and pose from')) {
     return custom;
   }
@@ -116,26 +128,28 @@ export function buildSeedanceMultimodalPrompt(params: {
 function validateSeedanceModelOptions(opts: NonNullable<SeedanceTransformInput['options']>) {
   const model: SeedanceModelId = opts.model ?? 'seedance-2.0';
   const isMuse = model === 'muse-video-2-ext';
+  const is25Flash = model === 'seedance-2-5-flash';
   const modelSpec = SEEDANCE_MODELS.find((m) => m.id === model);
   if (!modelSpec) {
-    throw new SeedanceValidationError(`Modelo no soportado: "${model}". Usa muse-video-2-ext, seedance-2.0, seedance-2.0-fast o seedance-2.0-mini.`);
+    throw new SeedanceValidationError(`Modelo no soportado: "${model}". Usa muse-video-2-ext, seedance-2-5-flash, seedance-2.0, seedance-2.0-fast o seedance-2.0-mini.`);
   }
-  const size: SeedanceSize = opts.size ?? '16:9';
+  const size: SeedanceSize = opts.size ?? (is25Flash ? 'adaptive' : '16:9');
   if (!SEEDANCE_SIZES.some((s) => s.value === size)) {
     throw new SeedanceValidationError(`Proporción (size) no válida: "${size}".`);
   }
-  const resolution: SeedanceResolution = opts.resolution ?? '720p';
+  const resolution: SeedanceResolution = opts.resolution ?? (is25Flash ? '480p' : '720p');
   if (!modelSpec.resolutions.includes(resolution)) {
     throw new SeedanceValidationError(
       `La resolución "${resolution}" no es compatible con ${modelSpec.name}. Admite: ${modelSpec.resolutions.join(', ')}.`
     );
   }
-  const maxDur = isMuse ? 30 : 15;
-  const duration = opts.duration ?? (isMuse ? 10 : 5);
-  if (!Number.isInteger(duration) || duration < 4 || duration > maxDur) {
+  const maxDur = isMuse || is25Flash ? 30 : 15;
+  const isEdit25 = is25Flash && opts.omniReferenceTaskType === 'edit';
+  const duration = isEdit25 ? -1 : opts.duration ?? (isMuse ? 10 : 5);
+  if (!(is25Flash && duration === -1) && (!Number.isInteger(duration) || duration < 4 || duration > maxDur)) {
     throw new SeedanceValidationError(`La duración del video a generar debe ser un número entero entre 4 y ${maxDur} segundos.`);
   }
-  return { model, isMuse, size, resolution, duration };
+  return { model, isMuse, is25Flash, size, resolution, duration };
 }
 
 function validateUrlList(urls: string[], max: number, label: string, maxMsg: string): void {
@@ -168,15 +182,23 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
   estimatedCostUSD: number;
 } {
   const opts = input.options ?? {};
-  const { model, isMuse, size, resolution, duration } = validateSeedanceModelOptions(opts);
+  const { model, isMuse, is25Flash, size, resolution, duration } = validateSeedanceModelOptions(opts);
+  const modelLabel = isMuse ? 'Muse Video 2.0 Ext' : is25Flash ? 'Seedance 2.5 Flash' : 'Seedance 2.0';
 
   const videoUrls = normalizeUrlArray(input.videoUrl);
-  const maxVideos = isMuse ? 5 : 3;
-  validateUrlList(videoUrls, maxVideos, 'video', `${isMuse ? 'Muse Video 2.0 Ext' : 'Seedance 2.0'} admite como máximo ${maxVideos} videos de referencia en video_urls.`);
+  const maxVideos = isMuse || is25Flash ? 5 : 3;
+  validateUrlList(videoUrls, maxVideos, 'video', `${modelLabel} admite como máximo ${maxVideos} videos de referencia en video_urls.`);
   if (typeof opts.videoDurationSec === 'number' && videoUrls.length > 0) {
     if (isMuse) {
       if (opts.videoDurationSec > 120) {
         throw new SeedanceValidationError(`El video base (${opts.videoDurationSec.toFixed(1)}s) supera el máximo de 120s de Muse Video 2.0 Ext.`);
+      }
+    } else if (is25Flash) {
+      const minV = opts.omniReferenceTaskType === 'edit' ? 4 : 2;
+      if (opts.videoDurationSec < minV || opts.videoDurationSec > 30.2) {
+        throw new SeedanceValidationError(
+          `El video base (${opts.videoDurationSec.toFixed(1)}s) debe durar entre ${minV}s y 30s para Seedance 2.5 Flash.`
+        );
       }
     } else if (opts.videoDurationSec < 1.8 || opts.videoDurationSec > 15.2) {
       throw new SeedanceValidationError(
@@ -186,28 +208,33 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
   }
 
   const imageUrls = collectSeedanceImages(input);
-  const maxImages = isMuse ? 20 : 9;
-  validateUrlList(imageUrls, maxImages, 'imagen de referencia', `${isMuse ? 'Muse Video 2.0 Ext' : 'Seedance 2.0'} admite como máximo ${maxImages} imágenes de referencia en image_urls.`);
-
   const imageWithRoles = opts.imageWithRoles ?? [];
-  if (imageUrls.length > 0 && imageWithRoles.length > 0) {
+  const maxImages = isMuse ? 20 : is25Flash ? 10 : 9;
+  validateUrlList(imageUrls, maxImages, 'imagen de referencia', `${modelLabel} admite como máximo ${maxImages} imágenes de referencia en image_urls.`);
+  if (!is25Flash && imageUrls.length > 0 && imageWithRoles.length > 0) {
     throw new SeedanceValidationError('No se puede combinar image_urls con image_with_roles simultáneamente.');
+  }
+  if (is25Flash && imageUrls.length + imageWithRoles.length > maxImages) {
+    throw new SeedanceValidationError(`Seedance 2.5 Flash admite como máximo ${maxImages} imágenes combinadas entre image_urls e image_with_roles.`);
   }
 
   const audioUrls = normalizeUrlArray(input.audioUrl);
-  const maxAudios = isMuse ? 5 : 3;
-  validateUrlList(audioUrls, maxAudios, 'audio de referencia', `${isMuse ? 'Muse Video 2.0 Ext' : 'Seedance 2.0'} admite como máximo ${maxAudios} archivos de audio de referencia en audio_urls.`);
-  if (!isMuse && typeof opts.audioDurationSec === 'number' && audioUrls.length > 0 && opts.audioDurationSec > 15) {
-    throw new SeedanceValidationError(
-      `La duración acumulada del audio de referencia (${opts.audioDurationSec.toFixed(1)}s) no puede superar los 15 segundos.`
-    );
+  const maxAudios = isMuse || is25Flash ? 5 : 3;
+  validateUrlList(audioUrls, maxAudios, 'audio de referencia', `${modelLabel} admite como máximo ${maxAudios} archivos de audio de referencia en audio_urls.`);
+  if (!isMuse && typeof opts.audioDurationSec === 'number' && audioUrls.length > 0) {
+    const maxAudio = is25Flash ? 30 : 15;
+    if (opts.audioDurationSec > maxAudio || (is25Flash && opts.audioDurationSec < 2)) {
+      throw new SeedanceValidationError(
+        `La duración acumulada del audio de referencia (${opts.audioDurationSec.toFixed(1)}s) debe estar dentro de ${is25Flash ? '2s–30s' : '≤15s'}.`
+      );
+    }
   }
-  if (!isMuse && audioUrls.length > 0 && videoUrls.length === 0 && imageUrls.length === 0) {
+  if (!isMuse && !is25Flash && audioUrls.length > 0 && videoUrls.length === 0 && imageUrls.length === 0) {
     throw new SeedanceValidationError(
       'Regla multimodal Seedance: El audio de referencia (audio_urls) solo puede enviarse junto con un video (video_urls) o imagen de referencia (image_urls).'
     );
   }
-  if (!isMuse && imageWithRoles.some((r) => r.role === 'first_frame' || r.role === 'last_frame') && (videoUrls.length > 0 || audioUrls.length > 0)) {
+  if (!isMuse && !is25Flash && imageWithRoles.some((r) => r.role === 'first_frame' || r.role === 'last_frame') && (videoUrls.length > 0 || audioUrls.length > 0)) {
     throw new SeedanceValidationError(
       'Regla multimodal Seedance: Al usar first_frame / last_frame en image_with_roles, no están disponibles video_urls ni audio_urls.'
     );
@@ -221,18 +248,26 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
     hasAudioRef: audioUrls.length > 0,
     model,
   });
-  if (model !== 'seedance-2.0-mini' && !isMuse && finalPrompt.length > 4000) {
+  if (model !== 'seedance-2.0-mini' && !isMuse && !is25Flash && finalPrompt.length > 4000) {
     throw new SeedanceValidationError(`El prompt supera el límite de 4000 caracteres para ${model} (${finalPrompt.length} caracteres).`);
   }
+
+  const effectiveSize: SeedanceSize =
+    is25Flash && (opts.omniReferenceTaskType === 'edit' || opts.omniReferenceTaskType === 'extend' || imageWithRoles.some((r) => r.role === 'first_frame' || r.role === 'last_frame'))
+      ? 'adaptive'
+      : size;
 
   const payload: ApiMartSeedanceVideoPayload = {
     model,
     prompt: finalPrompt,
-    size,
+    size: effectiveSize,
     resolution,
     duration,
     generate_audio: opts.generateAudio ?? true,
     nsfw_check: opts.nsfwCheck ?? false,
+    ...(is25Flash && opts.omniReferenceTaskType ? { omni_reference_task_type: opts.omniReferenceTaskType } : {}),
+    ...(is25Flash && opts.outputFormat ? { output_format: opts.outputFormat } : {}),
+    ...(is25Flash ? { watermark: opts.watermark ?? false } : {}),
     ...(!isMuse && typeof opts.returnLastFrame === 'boolean' ? { return_last_frame: opts.returnLastFrame } : {}),
     ...(!isMuse && typeof opts.seed === 'number' ? { seed: opts.seed } : {}),
     ...(videoUrls.length > 0 ? { video_urls: videoUrls } : {}),
@@ -241,8 +276,9 @@ export function validateAndBuildSeedancePayload(input: SeedanceTransformInput): 
     ...(audioUrls.length > 0 ? { audio_urls: audioUrls } : {}),
   };
 
-  const inputSec = !isMuse && videoUrls.length > 0 ? (typeof opts.videoDurationSec === 'number' ? opts.videoDurationSec : duration) : 0;
-  return { payload, estimatedCostUSD: apimartVideoCostUSD(model, resolution, duration, inputSec) };
+  const estOutSec = duration === -1 ? Math.max(4, Math.min(30, Math.round(opts.videoDurationSec ?? 10))) : duration;
+  const inputSec = !isMuse && videoUrls.length > 0 ? (typeof opts.videoDurationSec === 'number' ? opts.videoDurationSec : estOutSec) : 0;
+  return { payload, estimatedCostUSD: apimartVideoCostUSD(model, resolution, estOutSec, inputSec) };
 }
 
 /**

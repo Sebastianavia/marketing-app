@@ -12,6 +12,8 @@ export type VideoPriceTable = Record<string, number>;
 export const APIMART_VIDEO_PRICES: Record<string, VideoPriceTable> = {
   'muse-video-2-ext': { '720p': 0.015, '720p-input': 0 },
   'muse-video-ext': { '720p': 0.015, '720p-input': 0 },
+  'seedance-2-5-flash': { '480p': 0.07227, '720p': 0.16249, '480p-input': 0.04398, '720p-input': 0.09887 },
+  'doubao-seedance-2-5-flash': { '480p': 0.07227, '720p': 0.16249, '480p-input': 0.04398, '720p-input': 0.09887 },
   'seedance-2.0': { '480p': 0.17, '720p': 0.37, '1080p': 0.37, '4k': 0.78, '480p-input': 0.0432, '720p-input': 0.0929, '1080p-input': 0.2284, '4k-input': 0.4666 },
   'seedance-2.0-fast': { '480p': 0.0562, '720p': 0.1, '480p-input': 0.0331, '720p-input': 0.0713 },
   'seedance-2.0-mini': { '480p': 0.022689, '720p': 0.0694, '480p-input': 0.01381, '720p-input': 0.0297 },

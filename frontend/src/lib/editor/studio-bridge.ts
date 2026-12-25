@@ -413,7 +413,7 @@ function planClipIa(input: z.infer<typeof ClipIaBase>) {
 
 const clipIaCosto = tool({
   name: 'clip_ia_costo',
-  description: 'Lista modelos de clips IA (Muse Video 2.0 Ext, Grok, Omni, Veo, Hailuo, Kling, Wan) y calcula costo exacto. No gasta. $0.',
+  description: 'Lista modelos de clips IA (Muse Video 2.0 Ext, Seedance 2.5 Flash a 480p → escalar local, Grok, Omni, Veo, Hailuo, Kling, Wan) y calcula costo exacto. No gasta. $0.',
   schema: ClipIaBase,
   run: async (_editId, input) => {
     const plan = planClipIa(input);
@@ -522,7 +522,14 @@ const clipIaGenerar = tool({
       await updateEdit(editId, (q) => {
         logActivity(q, `Claude generó clip IA con ${plan.model.name} (${plan.duration} s, ~$${cost.toFixed(3)}).`);
       });
-      return { video: rel, modelo: plan.model.id, duracionSeg: plan.duration, resolucion: plan.resolution, costoUSD: cost };
+      return {
+        video: rel,
+        modelo: plan.model.id,
+        duracionSeg: plan.duration,
+        resolucion: plan.resolution,
+        costoUSD: cost,
+        ...(plan.resolution === '480p' ? { siguiente: 'Clip generado en 480p: reescálalo gratis en local con escalar_video antes de montarlo.' } : {}),
+      };
     } finally {
       void cleanup();
     }
