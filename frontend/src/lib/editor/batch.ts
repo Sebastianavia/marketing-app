@@ -14,7 +14,7 @@ import { EditError, getEdit, logActivity, updateEdit } from '@/lib/editor/edit-s
 import { getProfile } from './profile-store';
 import { probeVideo } from './media';
 import { MAX_PARTS } from './parts';
-import { approvalDecisionMessage } from './paid';
+import { approvalDecisionMessage, autoApprovePending } from './paid';
 import { registerBatchApprovalHook } from './batch-hooks';
 import { getEnvSettings } from './python-env';
 import { isTurnActive, sendToClaude, startClaudeFirstPass } from '@/lib/editor/claude-agent';
@@ -97,7 +97,7 @@ export interface Batch {
   fuentes?: Array<{ carpeta: string; modo: BatchMode }>;
   /** Carpetas con etiqueta (uso condicional por tema) para todos los proyectos. */
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
-  /** Claude puede pedir gastos de IA; cada uno espera la aprobación de la persona en la lista de lotes. */
+  /** Claude puede pedir gastos de IA; cada uno se aprueba solo si cabe en el presupuesto automático (Costos) o espera a la persona en la lista de lotes. */
   gastosIA?: boolean;
   estado: BatchState;
   /** Con estado 'sin_cupo': cuándo se sigue. */
@@ -678,7 +678,7 @@ function syncApproval(b: Batch, it: BatchItem, p: EditSnapshot) {
     it.decision = approvalDecisionMessage(ap);
     it.aprobacion = undefined;
     it.estado = 'esperando';
-    log(b, `${it.nombre}: gasto de $${ap.montoUSD.toFixed(2)} ${ap.estado === 'aprobada' ? 'aprobado' : 'rechazado'}; sigue en su próximo turno.`);
+    log(b, `${it.nombre}: gasto de $${ap.montoUSD.toFixed(2)} ${ap.estado === 'aprobada' ? (ap.automatica ? 'aprobado automáticamente (presupuesto diario)' : 'aprobado') : 'rechazado'}; sigue en su próximo turno.`);
   } else if (!ap) {
     const pend = pendingApproval(p);
     if (pend) it.aprobacion = pend;
@@ -770,7 +770,11 @@ async function syncItem(b: Batch, it: BatchItem, now: number) {
     return;
   }
   if (it.estado === 'preparando') syncPreparing(b, it, p);
-  else if (it.estado === 'aprobacion') syncApproval(b, it, p);
+  else if (it.estado === 'aprobacion') {
+    // Si ahora hay presupuesto automático (o se subió), el gasto que esperaba se aprueba solo
+    if (it.aprobacion && (await autoApprovePending(it.editId, it.aprobacion.id).catch(() => false))) p = await getEdit(it.editId);
+    syncApproval(b, it, p);
+  }
   else if (it.estado === 'trabajando' && !isTurnActive(it.editId)) await syncFinishedTurn(b, it);
   else if (it.estado === 'trabajando' && it.turnoDesde && now - Date.parse(it.turnoDesde) > 3 * 3600_000) {
     // Turno colgado (no debería pasar: el agente tiene sus propios límites)

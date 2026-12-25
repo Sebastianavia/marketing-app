@@ -145,3 +145,16 @@ export function tryAutoApprove(editId: string, aprobacionId: string, concepto: s
     }
   });
 }
+
+/** Devuelve al presupuesto una reserva que al final no se usó (p. ej. la persona decidió justo antes). */
+export function releaseAutoApproval(aprobacionId: string): Promise<void> {
+  return serialized(async () => {
+    try {
+      const ledger = await readLedger();
+      const entries = ledger.entries.filter((e) => e.aprobacionId !== aprobacionId);
+      if (entries.length !== ledger.entries.length) await writeJsonAtomic(await ledgerPath(), { entries });
+    } catch {
+      // Si no se puede escribir, la reserva queda contada: lo seguro es gastar de menos.
+    }
+  });
+}

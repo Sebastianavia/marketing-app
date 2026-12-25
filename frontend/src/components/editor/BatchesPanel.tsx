@@ -186,7 +186,7 @@ function BatchCard({ b, onAction, onOpenEdit, onDecided }: { b: Batch; onAction:
             {porAprobar.length} gasto{porAprobar.length > 1 ? 's' : ''} por aprobar · ${totalPorAprobar.toFixed(2)}
           </span>
         )}
-        {b.gastosIA && !porAprobar.length && <span className="text-[11px] text-fg-subtle">· con gastos de IA aprobados por ti</span>}
+        {b.gastosIA && !porAprobar.length && <span className="text-[11px] text-fg-subtle">· con gastos de IA (tu aprobación o presupuesto diario)</span>}
         <span className="text-[12px] text-fg-subtle">
           {listos}/{validos} listos{media != null ? ` · nota media ${media}` : ''} · {b.espacios} a la vez · hasta {b.pasadasMax} pasadas · objetivo {b.notaObjetivo}
           {b.horaLimite ? ` · hasta las ${hhmm(b.horaLimite)}` : ''}
@@ -543,9 +543,9 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
           <label className="col-span-2 flex cursor-pointer items-start gap-2 rounded-lg border border-line p-2.5">
             <input type="checkbox" checked={gastosIA} onChange={(e) => setGastosIA(e.target.checked)} className="mt-0.5 h-4 w-4 accent-[var(--accent)]" />
             <span className="space-y-0.5">
-              <span className="block font-medium text-fg">Permitir generación con IA (con tu aprobación)</span>
+              <span className="block font-medium text-fg">Permitir generación con IA (con tu aprobación o tu presupuesto diario)</span>
               <span className="block text-[11px] text-fg-subtle">
-                Si un video necesita clips, imágenes, avatar o voces de pago, Claude calcula el costo y te lo pide: el video queda «esperando tu aprobación» en la lista de lotes mientras siguen los demás. Sin marcar, Claude usa solo lo gratis.
+                Si un video necesita clips, imágenes, avatar o voces de pago, Claude calcula el costo y lo pide. Si cabe en la aprobación automática de Costos, se aprueba solo y sigue; si no, el video queda «esperando tu aprobación» en la lista de lotes mientras siguen los demás (y se aprueba solo en cuanto haya presupuesto). Sin marcar, Claude usa solo lo gratis.
               </span>
             </span>
           </label>

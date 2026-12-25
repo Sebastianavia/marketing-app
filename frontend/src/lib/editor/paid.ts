@@ -13,7 +13,7 @@ import { directedProfile } from './direction';
 import { normalizeProfile } from './profile-store';
 import { renderCopy } from './outputs';
 import { getEdit, updateEdit, logActivity } from './edit-store';
-import { batchAllowsSpending, tryAutoApprove } from './auto-approval';
+import { batchAllowsSpending, releaseAutoApproval, tryAutoApprove, type AutoApprovalDecision } from './auto-approval';
 import type { SubWord } from './timeline';
 import type { EditProject } from './types';
 
@@ -37,9 +37,11 @@ export interface EditApproval {
 }
 
 /** Mensaje para Claude cuando la persona decide (lo usan la pantalla de la edición y los lotes). */
-export function approvalDecisionMessage(ap: Pick<EditApproval, 'id' | 'estado' | 'montoUSD' | 'concepto'>): { texto: string; mostrar: string } {
+export function approvalDecisionMessage(ap: Pick<EditApproval, 'id' | 'estado' | 'montoUSD' | 'concepto' | 'automatica'>): { texto: string; mostrar: string } {
   return ap.estado === 'aprobada'
-    ? { texto: `La persona APROBÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). aprobacionId: ${ap.id}. Sigue con lo que ibas a hacer.`, mostrar: `Aprobé $${ap.montoUSD.toFixed(2)}` }
+    ? ap.automatica
+      ? { texto: `Se APROBÓ automáticamente (presupuesto diario de la persona) el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). aprobacionId: ${ap.id}. Sigue con lo que ibas a hacer.`, mostrar: `Aprobado automáticamente: $${ap.montoUSD.toFixed(2)}` }
+      : { texto: `La persona APROBÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). aprobacionId: ${ap.id}. Sigue con lo que ibas a hacer.`, mostrar: `Aprobé $${ap.montoUSD.toFixed(2)}` }
     : { texto: `La persona RECHAZÓ el gasto de $${ap.montoUSD.toFixed(2)} (${ap.concepto}). No lo hagas; sigue con una alternativa gratis si la hay.`, mostrar: 'Rechacé el gasto' };
 }
 
@@ -58,11 +60,7 @@ export class PaidError extends Error {
 export async function requestApproval(editId: string, concepto: string, montoUSD: number): Promise<EditApproval & { motivoPendiente?: string }> {
   const now = new Date().toISOString();
   const ap: EditApproval = { id: `ap${randomUUID().slice(0, 8)}`, concepto, montoUSD: Number(montoUSD.toFixed(4)), usadoUSD: 0, estado: 'pendiente', pedida: now };
-  const edit = await getEdit(editId); // falla antes de reservar presupuesto si la edición no existe
-  const auto =
-    edit.loteId && !(await batchAllowsSpending(edit.loteId))
-      ? ({ aprobada: false, motivo: 'Este lote no admite gastos de IA.' } as const)
-      : await tryAutoApprove(editId, ap.id, concepto, ap.montoUSD);
+  const auto = await autoDecision(await getEdit(editId), ap); // getEdit falla antes de reservar si la edición no existe
   if (auto.aprobada) Object.assign(ap, { estado: 'aprobada', resuelta: now, automatica: true });
   await updateEdit(editId, (p) => {
     p.aprobaciones = [...(p.aprobaciones ?? []).filter((x) => x.estado !== 'pendiente'), ap];
@@ -72,8 +70,38 @@ export async function requestApproval(editId: string, concepto: string, montoUSD
         ? `Gasto de $${ap.montoUSD.toFixed(2)} aprobado automáticamente (presupuesto diario): ${concepto}.`
         : `Claude pide aprobar $${ap.montoUSD.toFixed(2)}: ${concepto}.`
     );
+  }).catch(async (err) => {
+    if (auto.aprobada) await releaseAutoApproval(ap.id);
+    throw err;
   });
   return auto.aprobada ? ap : { ...ap, motivoPendiente: auto.motivo };
+}
+
+/** Un lote sin «gastos de IA» nunca aprueba solo; si no, decide el presupuesto automático. */
+async function autoDecision(edit: EditProject, ap: Pick<EditApproval, 'id' | 'concepto' | 'montoUSD'>): Promise<AutoApprovalDecision> {
+  if (edit.loteId && !(await batchAllowsSpending(edit.loteId))) return { aprobada: false, motivo: 'Este lote no admite gastos de IA.' };
+  return tryAutoApprove(edit.id, ap.id, ap.concepto, ap.montoUSD);
+}
+
+/**
+ * Gasto que quedó esperando (p. ej. en un lote) y ahora cabe en el presupuesto automático:
+ * lo aprueba. Devuelve true si cambió algo. Si la persona decidió justo antes, devuelve la reserva.
+ */
+export async function autoApprovePending(editId: string, aprobacionId: string): Promise<boolean> {
+  const edit = await getEdit(editId);
+  const ap = (edit.aprobaciones ?? []).find((x) => x.id === aprobacionId && x.estado === 'pendiente');
+  if (!ap) return false;
+  const auto = await autoDecision(edit, ap);
+  if (!auto.aprobada) return false;
+  const { result: applied } = await updateEdit(editId, (p) => {
+    const x = (p.aprobaciones ?? []).find((y) => y.id === aprobacionId);
+    if (!x || x.estado !== 'pendiente' || Math.abs(x.montoUSD - ap.montoUSD) > 1e-4) return false;
+    Object.assign(x, { estado: 'aprobada', resuelta: new Date().toISOString(), automatica: true });
+    logActivity(p, `Gasto de $${x.montoUSD.toFixed(2)} aprobado automáticamente (presupuesto diario): ${x.concepto}.`);
+    return true;
+  }).catch(() => ({ result: false }));
+  if (!applied) await releaseAutoApproval(aprobacionId);
+  return applied;
 }
 
 /** Comprueba que la aprobación existe, está aprobada y tiene saldo suficiente (con 10 % de margen), sin descontar todavía. */
