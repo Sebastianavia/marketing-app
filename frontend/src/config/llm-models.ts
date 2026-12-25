@@ -89,12 +89,18 @@ export function isClaudeEffortLevel(v: unknown): v is ClaudeEffortLevel {
   return v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max';
 }
 
+/** Nivel de complejidad de una tarea para ruteo inteligente de modelos. */
+export type TaskTier = 'fast' | 'standard' | 'pro';
+
 /**
- * Modelo y esfuerzo de Claude Code por defecto: Opus 5.5 con Esfuerzo Medio.
- * Se pueden cambiar en el selector superior o vía .env.local.
+ * Modelo y esfuerzo de Claude Code por defecto: Opus 5.5 con Esfuerzo Medio para edición de video
+ * y dirección creativa (máxima calidad). Las tareas ligeras (`taskTier: 'fast'`) siguen usando
+ * Haiku 5.5 / Gemini Flash ($0) junto con lazy-loading MCP, Prompt Caching y Contact Sheet 4×3.
  */
 export const CLAUDE_SUBSCRIPTION_MODEL: ClaudeModelTier = 'opus';
+export const CLAUDE_FAST_MODEL: ClaudeModelTier = 'haiku';
 export const CLAUDE_DEFAULT_EFFORT: ClaudeEffortLevel = 'medium';
+export const CLAUDE_FAST_EFFORT: ClaudeEffortLevel = 'low';
 
 export interface OrchestratorOption {
   mode: OrchestratorMode;

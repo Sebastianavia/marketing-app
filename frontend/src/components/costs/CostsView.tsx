@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { AlertCircle, Check, Download, Pencil, X } from 'lucide-react';
 import { errorMessage } from '@/lib/errors';
 import {
@@ -61,14 +62,13 @@ export function CostsView() {
 
   useEffect(() => {
     const first = setTimeout(load, 0);
-    const t = setInterval(load, 15_000);
     window.addEventListener('focus', load);
     return () => {
       clearTimeout(first);
-      clearInterval(t);
       window.removeEventListener('focus', load);
     };
   }, [load]);
+  useVisibilityInterval(load, 15_000, { refreshOnVisible: false });
 
   const currentMonth = data?.month ?? month ?? `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
   const rows = useMemo(() => data?.rows ?? [], [data]);

@@ -378,9 +378,9 @@ export const CAPABILITIES_RADAR: Array<{ titulo: string; items: string[] }> = [
       'Avatares y fotos de referencia (avatares_y_voces, avatar_fotos, $0): lista las personas guardadas en Lulo con sus fotos de referencia y voces de ElevenLabs; copia sus fotos a claude/ si hace falta verlas o usarlas.',
       'Creación de imágenes (imagen_costo → pedir_aprobacion → imagen_crear): GPT-Image-2, Seedream y Nano Banana con avatarId (mantiene la cara real) + fotos extra de referencia. Guarda directo en claude/.',
       'Avatar Studio (avatar_costo → pedir_aprobacion → avatar_video): HeyGen Avatar IV (foto o avatarId + texto con ElevenLabs o audio propio cortado del crudo) → MP4 en claude/.',
-      'Clips de video IA · De Guion a Video (clip_ia_costo → pedir_aprobacion → clip_ia_generar): Grok Imagine 1.5, Gemini Omni 1.1 Flash, Veo 3.1 Lite, Hailuo 3 Max, Kling 3.0 y Wan 3.0 (texto→video o imagen→video con imagenInicial + avatarId) → MP4 en claude/.',
-      'Clonación y reemplazo (clonacion_costo → pedir_aprobacion → clonacion_video): Seedance 2.0 reemplaza cara, objeto o voz sobre un clip corto (1,8–15 s) → MP4 en claude/.',
-      'Edición con IA sobre el video (video_ia_costo → pedir_aprobacion → video_ia_editar): Gemini Omni Flash preview (cambia cosas dentro de un tramo de 1–10 s, mejor ≤ 3 s, y mantiene el resto; 3–10 s con audio, 720p; puede seguir editando su resultado con continuarTarea) o Seedance 2.0 (4–15 s guiado por el movimiento y la cámara del tramo, con fotos y audio de referencia). AHORRO (Apimart cobra el resultado por segundo según resolución + los segundos del video subido): genera a 480p con seedance-2.0-mini o -fast y súbelo gratis con escalar_video en este PC (personas reales: metodo rapido/auto, lo más natural; ia = Real-ESRGAN de animación solo para animación, gráficos o productos porque deja la piel plástica; ia_maxima = Real-ESRGAN de fotos, muy lento, solo tomas de 1–2 s; si dudas, comparar: true y mira la hoja); recorta el tramo al mínimo útil; 720p+ o seedance-2.0 estándar ($0,37/s a 720p) solo si la persona lo pide o el 480p escalado no alcanza; Omni solo hace 720p. Recorta solo con desde/hasta. Úsalo para momentos concretos (un objeto que aparece, un cambio de fondo, una transformación), no para todo el video; el resultado trae audio generado: conserva la voz original mezclándola con FFmpeg y pégalo en el plan como elemento o tramo.',
+      'Clips de video IA · De Guion a Video (clip_ia_costo → pedir_aprobacion → clip_ia_generar): Muse Video 2.0 Ext, Seedance 2.5 Flash (480p por defecto para reescalar gratis con escalar_video), Grok Imagine 1.5, Gemini Omni 1.1 Flash, Veo 3.1 Lite, Hailuo 3 Max, Kling 3.0 y Wan 3.0 (texto→video o imagen→video con imagenInicial + avatarId) → MP4 en claude/.',
+      'Clonación y reemplazo (clonacion_costo → pedir_aprobacion → clonacion_video): Muse Video 2.0 Ext, Seedance 2.5 Flash (480p + escalar_video local) o Seedance 2.0 reemplaza cara, objeto o voz sobre un clip → MP4 en claude/.',
+      'Edición con IA sobre el video (video_ia_costo → pedir_aprobacion → video_ia_editar): Muse Video 2.0 Ext (720p ~$0,015/s), Seedance 2.5 Flash (4–30 s, edición/extensión/referencias; genera SIEMPRE a 480p y súbelo gratis con escalar_video en este PC), Gemini Omni Flash preview (cambia cosas dentro de un tramo de 1–10 s, mejor ≤ 3 s, y mantiene el resto; 3–10 s con audio, 720p; puede seguir editando su resultado con continuarTarea) o Seedance 2.0 (4–15 s guiado por el movimiento y la cámara del tramo, con fotos y audio de referencia). AHORRO (Apimart cobra el resultado por segundo según resolución + los segundos del video subido): genera a 480p con seedance-2-5-flash / seedance-2.0-mini / -fast y súbelo gratis con escalar_video en este PC (personas reales: metodo rapido/auto, lo más natural; ia = Real-ESRGAN de animación solo para animación, gráficos o productos porque deja la piel plástica; ia_maxima = Real-ESRGAN de fotos, muy lento, solo tomas de 1–2 s; si dudas, comparar: true y mira la hoja); recorta el tramo al mínimo útil; 720p+ o seedance-2.0 estándar ($0,37/s a 720p) solo si la persona lo pide o el 480p escalado no alcanza; Omni solo hace 720p. Recorta solo con desde/hasta. Úsalo para momentos concretos (un objeto que aparece, un cambio de fondo, una transformación), no para todo el video; el resultado trae audio generado: conserva la voz original mezclándola con FFmpeg y pégalo en el plan como elemento o tramo.',
       'Voice Studio (voz_costo → pedir_aprobacion → voz_generar) y UGC Studio (ugc_storyboard → ugc_costo → pedir_aprobacion → ugc_renderizar → ugc_montar) → archivos en claude/.',
     ],
   },
@@ -392,10 +392,6 @@ export const CAPABILITIES_RADAR: Array<{ titulo: string; items: string[] }> = [
     ],
   },
 ];
-
-function radarText(): string {
-  return CAPABILITIES_RADAR.map((g) => `${g.titulo}:\n${g.items.map((i) => `- ${i}`).join('\n')}`).join('\n');
-}
 
 // ── Prompt ───────────────────────────────────────────────────────────────────
 
@@ -502,32 +498,55 @@ export const LULO_BASE_RULES: Array<{ area: string; reglas: string[] }> = [
     area: 'Entrega',
     reglas: [
       'Si el crudo trae dos ganchos (A y B), salen dos archivos (variantes): nunca los dos ganchos en el mismo video.',
-      'Antes de entregar: hoja de fotogramas de TODO el video (≈2 por segundo) y escucha alrededor de cada corte. En la respuesta, di qué comprobaste, cómo y qué NO pudiste comprobar (arriba, no al final).',
+      'Antes de entregar: revisa visualmente con revisar_borrador_visual o hoja_contacto_borrador (1 imagen mosaico 4×3 con timestamps) y escucha alrededor de cada corte. En la respuesta, di qué comprobaste, cómo y qué NO pudiste comprobar (arriba, no al final).',
       'Si una regla no se puede cumplir con el motor, dilo antes de entregar, con el segundo exacto.',
     ],
   },
 ];
 
-const baseRulesText = () => LULO_BASE_RULES.map((g) => `${g.area}:\n${g.reglas.map((r) => `- ${r}`).join('\n')}`).join('\n');
+/**
+ * Reglas críticas de `LULO_BASE_RULES` que NO están ya cubiertas en `VIRAL_DIRECTION_PRINCIPLES`
+ * (evita duplicar ~14 KB entre el criterio creativo, el manual y `radarText()` en cada turno de Opus).
+ * El listado completo sigue intacto en `LULO_BASE_RULES` / `CAPABILITIES_RADAR` para la pestaña Manual.
+ */
+const COMPACT_BASE_RULES_FOR_PROMPT = `Lo que se muestra:
+- Prohibidas tarjetas de texto que solo repiten lo que dicen la voz y el subtítulo; el gráfico muestra prueba, cifra, objeto o captura real.
+- Si se nombra una app/prueba y falta captura real: cartel discreto «PENDIENTE: captura real» y avisar; nunca inventarla ni usar arte tipo Paint/emojis como iconos.
+- Un solo elemento visual a la vez además del subtítulo; margen ≥ 60 px, texto ≥ 42 px (en 1920), máx. 12 palabras por gráfico.
+- Pantalla dividida solo mientras muestra algo, entrando/saliendo con empuje vertical sincronizado (nunca fade transparente que duplique a la persona).
+Encuadre y cierre:
+- Cabeza completa siempre en cuadro con aire arriba ≥ 4 % del alto (nunca cortar frente/pelo).
+- CTA dura ≥ 4 s desde que se dice y el video cierra ~0,8 s después de la última palabra; si se regala recurso, mostrar portada real o avisar si falta.
+Entrega:
+- Si el crudo trae dos ganchos (A y B), generar dos variantes (nunca ambos en el mismo video).
+- Antes de entregar: revisa con revisar_borrador_visual / hoja_contacto_borrador y escuchar_audio; informa arriba qué comprobaste y qué NO pudiste comprobar. Si una regla no la soporta el motor, avisa con el segundo exacto.`;
 
 export async function manualPrompt(): Promise<string> {
   const { manual } = await loadManual();
   const activas = manual.reglas.filter((r) => r.estado === 'activa');
   const lines: string[] = [];
+  let totalIncluded = 0;
+  const MAX_TOTAL_RULES = 30;
   for (const area of MANUAL_AREAS) {
+    if (totalIncluded >= MAX_TOTAL_RULES) break;
     const rs = activas.filter((r) => r.area === area).sort((a, b) => b.confirmaciones - a.confirmaciones);
     if (!rs.length) continue;
+    const slice = rs.slice(0, Math.min(6, MAX_TOTAL_RULES - totalIncluded));
     lines.push(`${AREA_LABEL[area]}:`);
-    for (const r of rs.slice(0, 12)) lines.push(`- [${r.id}${r.confirmaciones > 1 ? ` · confirmada ${r.confirmaciones}×` : ''}] ${r.regla}${r.porQue ? ` (${r.porQue})` : ''}`);
+    for (const r of slice) {
+      lines.push(`- [${r.id}${r.confirmaciones > 1 ? ` · ${r.confirmaciones}×` : ''}] ${r.regla}${r.porQue ? ` (${r.porQue})` : ''}`);
+      totalIncluded++;
+    }
   }
+  const omitted = Math.max(0, activas.length - totalIncluded);
+  const moreNote = omitted > 0 ? `\n(+${omitted} reglas más: consulta ver_manual si necesitas detalle.)` : '';
   return `
-## CRITERIO BASE DE LULO (para cualquier video; si la edición es de una marca con estándar, su estándar manda)
-${baseRulesText()}
+## CRITERIO BASE DE LULO (si la edición tiene estándar de marca, su estándar manda)
+${COMPACT_BASE_RULES_FOR_PROMPT}
 
-## MANUAL DE EDICIÓN LULO (aprendido del feedback del equipo; versión ${manual.version})
-Estas reglas salen de lo que el equipo ha pedido en videos anteriores: síguelas por encima de tus preferencias generales (las más confirmadas pesan más). Si el pedido de la persona contradice una regla, manda el pedido.
-${lines.join('\n')}
+## MANUAL DE EDICIÓN LULO (top ${totalIncluded} reglas aprendidas del equipo · v${manual.version})
+Pesan por encima de preferencias generales (las más confirmadas pesan más); el pedido directo del usuario siempre manda.
+${lines.join('\n')}${moreNote}
 
-## LO QUE PUEDES USAR (radar: recursos disponibles, no obligaciones; elige lo que pida cada video, con equilibrio)
-${radarText()}`;
+(Catálogo completo de recursos y herramientas: \`catalogo_edicion\`, \`biblioteca_audio\`, \`avatares_y_voces\` y herramientas MCP.)`;
 }

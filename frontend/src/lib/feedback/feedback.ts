@@ -6,6 +6,7 @@ import { getSettings } from '@/lib/data/settings';
 import { getStorageBasePath } from '@/lib/storage/project-storage';
 import { isInside } from '@/lib/fs/inside';
 import { errorMessage } from '@/lib/errors';
+import { makeTempDir, runFfmpeg } from '@/lib/video/ffmpeg';
 import { FEEDBACK_SUFFIX, FeedbackError, LULO_SUFFIX, VIDEO_EXT, feedbackAppUrl, feedbackConfigured, getJson, listAll, objectExists, putJson, putVideo, reviewUrl } from './r2';
 
 /**
@@ -340,6 +341,62 @@ export interface UploadToFeedbackOptions {
   raw_assets_url?: string;
   file_size_bytes?: number;
   status?: FeedbackWorkflowStatus;
+  /** Comprimir borradores > 25 MB a H.264 crf 24 + faststart antes de subir a R2 (5× más videos en la cuota gratis). Default true. */
+  compressForReview?: boolean;
+}
+
+const REVIEW_COMPRESS_THRESHOLD_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Crea una copia ligera de revisión (H.264 crf 24 + faststart) sin tocar el master local cuando
+ * el archivo supera 25 MB. Si FFmpeg falla o no reduce tamaño, sube el archivo original intacto.
+ */
+async function prepareReviewUploadFile(
+  srcPath: string,
+  ext: string,
+  enabled: boolean
+): Promise<{ uploadPath: string; sizeBytes: number; cleanup?: () => Promise<void> }> {
+  const origSize = fs.statSync(srcPath).size;
+  if (!enabled || process.env.FEEDBACK_COMPRESS_REVIEW === '0' || origSize < REVIEW_COMPRESS_THRESHOLD_BYTES || !['.mp4', '.mov', '.m4v'].includes(ext)) {
+    return { uploadPath: srcPath, sizeBytes: origSize };
+  }
+  const tmpDir = await makeTempDir('lulo-fb-opt-').catch(() => null);
+  if (!tmpDir) return { uploadPath: srcPath, sizeBytes: origSize };
+  const outPath = path.join(/*turbopackIgnore: true*/ tmpDir, 'review.mp4');
+  const cleanup = () => fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  try {
+    await runFfmpeg(
+      [
+        '-y',
+        '-i',
+        srcPath,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '24',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        outPath,
+      ],
+      8 * 60_000
+    );
+    const compressedSize = fs.existsSync(outPath) ? fs.statSync(outPath).size : 0;
+    if (compressedSize > 0 && compressedSize < origSize * 0.9) {
+      return { uploadPath: outPath, sizeBytes: compressedSize, cleanup };
+    }
+  } catch {
+    // Fallback transparente al archivo original
+  }
+  await cleanup();
+  return { uploadPath: srcPath, sizeBytes: origSize };
 }
 
 export async function uploadToFeedback(source: FeedbackSource, opts: UploadToFeedbackOptions = {}): Promise<FeedbackEntry> {
@@ -353,21 +410,27 @@ export async function uploadToFeedback(source: FeedbackSource, opts: UploadToFee
   const proyecto = segment(opts.proyecto ?? r.proyecto, 'Lulo Studio');
   const { key, nombre } = await freeKey(proyecto, videoName(opts.nombre ?? r.nombre, ext), r.fuente);
   const persona = (await getSettings()).personName?.trim() || '';
-  const size = opts.file_size_bytes ?? fs.statSync(r.ruta).size;
   const status: FeedbackWorkflowStatus = opts.status ?? 'editado';
 
-  const bytes = await putVideo(key, r.ruta, {
-    lulo: '1',
-    origen: SERVICE_LABEL[r.origen.servicio],
-    titulo: r.origen.titulo,
-    status,
-    file_size_bytes: String(size),
-    ...(r.origen.version ? { version: String(r.origen.version) } : {}),
-    ...(persona ? { persona } : {}),
-    ...(opts.folder_id?.trim() ? { folder_id: opts.folder_id.trim() } : {}),
-    ...(opts.code?.trim() ? { code: opts.code.trim().toUpperCase() } : {}),
-    ...(opts.raw_assets_url?.trim() ? { raw_assets_url: opts.raw_assets_url.trim() } : {}),
-  });
+  const prepared = await prepareReviewUploadFile(r.ruta, ext, opts.compressForReview !== false);
+  const size = opts.file_size_bytes ?? prepared.sizeBytes;
+  let bytes: number;
+  try {
+    bytes = await putVideo(key, prepared.uploadPath, {
+      lulo: '1',
+      origen: SERVICE_LABEL[r.origen.servicio],
+      titulo: r.origen.titulo,
+      status,
+      file_size_bytes: String(size),
+      ...(r.origen.version ? { version: String(r.origen.version) } : {}),
+      ...(persona ? { persona } : {}),
+      ...(opts.folder_id?.trim() ? { folder_id: opts.folder_id.trim() } : {}),
+      ...(opts.code?.trim() ? { code: opts.code.trim().toUpperCase() } : {}),
+      ...(opts.raw_assets_url?.trim() ? { raw_assets_url: opts.raw_assets_url.trim() } : {}),
+    });
+  } finally {
+    await prepared.cleanup?.();
+  }
 
   const { entry, previous } = await withRegistry((reg) => {
     const previous: FeedbackEntry[] = [];

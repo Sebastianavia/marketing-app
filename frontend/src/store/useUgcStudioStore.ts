@@ -23,6 +23,7 @@ import {
 } from '@/types/ugc-studio.types';
 import { isAbortError, errorMessage } from '@/lib/errors';
 import type { ProjectMetadata } from '@/lib/storage/project-storage';
+import { executeUgcActions } from './ugc-action-executor';
 
 /**
  * Tarjeta de confirmación dentro del chat: lo que gasta dinero o descarta trabajo no se ejecuta
@@ -847,175 +848,24 @@ export const useUgcStudioStore = create<UgcStudioState>()(
       };
 
       /** Ejecuta en orden las acciones que decidió el agente. */
-      const executeActions = async (actions: AgentAction[]) => {
-        // Si hay que confirmar un storyboard nuevo, los ajustes que lo preparan viajan en la tarjeta:
-        // cancelarlo no debe dejar la duración o el formato cambiados
-        const regenerateAt = get().storyboard ? actions.findIndex((a) => a.type === 'generate_storyboard') : -1;
-        const deferredSettings: Partial<StudioSettings> = {};
-        if (regenerateAt >= 0) {
-          actions.slice(0, regenerateAt).forEach((a) => a.type === 'update_settings' && Object.assign(deferredSettings, a.settings));
-          actions = actions.filter((a, i) => !(i < regenerateAt && a.type === 'update_settings'));
-        }
-
-        // Los números de escena se resuelven ANTES de editar: insertar o borrar cambia la numeración.
-        // Si aún no había storyboard (lo crea este mismo plan), se resuelven al ejecutar cada paso.
-        const fallbackFor = (a: AgentAction) => (a.type === 'render_scenes' ? 'pending' : a.type === 'approve_scenes' ? 'all' : 'none');
-        const hadStoryboard = Boolean(get().storyboard);
-        const planned = actions.map((a) => ({
-          action: a,
-          ids: hadStoryboard ? resolveIds(a.scenes, fallbackFor(a)) : null,
-          // insert_scene: [0] = al inicio, [n] = tras la escena n, [] = al final
-          afterId: a.type === 'insert_scene' && hadStoryboard ? resolveIds(a.scenes.filter((n) => n > 0), 'none')[0] : undefined,
-          // move_scene: [origen, destino]; resolveIds ordena por posición, así que el origen va aparte
-          fromId: a.type === 'move_scene' && hadStoryboard ? resolveIds(a.scenes.slice(0, 1), 'none')[0] : undefined,
-        }));
-        const TARGETED = ['revise_scene', 'relight_scene', 'change_angle', 'delete_scene', 'retake_scene', 'move_scene', 'duplicate_scene', 'set_transition'];
-        const STRUCTURAL = ['move_scene', 'duplicate_scene', 'set_transition'];
-
-        for (const step of planned) {
-          const { action, afterId } = step;
-          if (get().error) return; // un paso falló: no seguir a ciegas
-          if (stopActions) {
-            say('Detuve los cambios que faltaban.');
-            return;
-          }
-          const ids = step.ids ?? resolveIds(action.scenes, fallbackFor(action));
-          if (TARGETED.includes(action.type) && ids.length === 0) {
-            say('No supe a qué escena te refieres. Dime su número (aparece en la esquina de cada tarjeta).');
-            continue;
-          }
-          if (STRUCTURAL.includes(action.type) && blockedByRendering()) return;
-          switch (action.type) {
-            case 'move_scene': {
-              const [from, to] = action.scenes;
-              const id = step.fromId ?? resolveIds([from], 'none')[0];
-              if (!id || !to || from === to) {
-                say('Dime qué escena mover y a qué posición, por ejemplo "pasa la 3 antes de la 2".');
-                break;
-              }
-              say(`Muevo la escena ${from} a la posición ${to} y reviso cómo quedan los empalmes.`);
-              await moveAndCheck(id, to);
-              break;
-            }
-            case 'duplicate_scene':
-              for (const id of ids) {
-                if (!(await duplicateAndCheck(id))) break;
-              }
-              break;
-            case 'set_transition': {
-              // "continua" o "corte"; ojo con frases como "que no sea corte, que continúe"
-              const text = action.instructions.toLowerCase();
-              const corte = /^\s*corte/.test(text) || (!/continu/.test(text) && /corte|nuevo|otro|referencia/.test(text));
-              for (const id of ids) await applyTransition(id, corte ? 'corte_con_referencias' : 'continua');
-              break;
-            }
-            case 'rename_project':
-              get().renameProject(action.instructions);
-              break;
-            case 'open_project': {
-              const name = action.instructions.trim();
-              if (!name) break;
-              const scenes = get().storyboard?.scenes ?? [];
-              const atRisk = scenes.some((s) => s.status === 'rendering') || (!get().savedProjectPath && scenes.some((s) => s.render?.videoUrl));
-              if (atRisk) {
-                addMessage({
-                  role: 'studio',
-                  content: '',
-                  card: {
-                    kind: 'open',
-                    title: `Abrir "${name}"`,
-                    detail: 'El proyecto actual tiene escenas renderizándose o clips sin guardar: se dejarán de seguir o se perderán.',
-                    status: 'pending',
-                    projectName: name,
-                  },
-                });
-                return;
-              }
-              await openProjectByName(name);
-              return; // el resto del plan era sobre el proyecto anterior
-            }
-            case 'stop_render':
-              get().stopRenderQueue();
-              break;
-            case 'update_settings': {
-              const wanted = action.settings ?? {};
-              if (Object.keys(wanted).length === 0) break;
-              get().setSettings(wanted);
-              // Avisar si se pidió más de lo permitido (la app lo ajusta al máximo)
-              const applied = get().settings;
-              const clamped = (['maxScenes', 'maxTotalSeconds'] as const).filter((k) => wanted[k] !== undefined && wanted[k] !== applied[k]);
-              if (clamped.length > 0) {
-                say(`Ajusté al máximo permitido: ${applied.maxScenes} escenas y ${applied.maxTotalSeconds} s.`);
-              }
-              break;
-            }
-            case 'generate_storyboard': {
-              const brief = action.instructions;
-              if (!brief) break;
-              if (get().storyboard) {
-                const rendered = get().storyboard!.scenes.filter((s) => s.render?.videoUrl).length;
-                addMessage({
-                  role: 'studio',
-                  content: '',
-                  card: {
-                    kind: 'regenerate',
-                    title: 'Crear un storyboard nuevo',
-                    detail: `Reemplaza el storyboard actual${
-                      rendered > 0 ? ` y deja fuera ${rendered} clip(s) ya renderizado(s) (siguen en el historial si el proyecto está guardado)` : ''
-                    }.${describeSettings(deferredSettings)}`,
-                    status: 'pending',
-                    brief,
-                    settings: Object.keys(deferredSettings).length > 0 ? deferredSettings : undefined,
-                  },
-                });
-                return; // lo demás depende del storyboard nuevo
-              }
-              await runStoryboard(brief);
-              break;
-            }
-            case 'revise_scene':
-              for (const id of ids) await get().reviseScene(id, action.instructions);
-              break;
-            case 'relight_scene':
-              for (const id of ids) await get().relightScene(id, action.instructions);
-              break;
-            case 'change_angle':
-              for (const id of ids) await get().changeAngle(id, action.instructions);
-              break;
-            case 'insert_scene': {
-              // Posición actual de la escena de referencia (pudo moverse por inserciones previas)
-              const count = get().storyboard?.scenes.length ?? 0;
-              const after = afterId
-                ? (get().storyboard?.scenes.find((s) => s.id === afterId)?.index ?? count)
-                : action.scenes.includes(0)
-                  ? 0
-                  : count;
-              await get().insertScene(after, action.instructions);
-              break;
-            }
-            case 'delete_scene':
-              if (ids.length > 0) get().requestDeleteScenes(ids);
-              break;
-            case 'approve_scenes':
-              ids.forEach((id) => get().approveScene(id));
-              break;
-            case 'retake_scene':
-              ids.forEach((id) => patchScene(id, { seed: Math.floor(Math.random() * 2_000_000_000) }));
-              await proposeRender(ids, 'Repetiré la toma con otra variación (mismo guion).');
-              break;
-            case 'render_scenes':
-              if (ids.length === 0) say('No hay escenas pendientes de renderizar.');
-              else await proposeRender(ids);
-              break;
-            case 'assemble_video': {
-              const stale = byIndex(get().storyboard?.scenes ?? []).filter((s) => s.render?.stale).map((s) => s.index);
-              if (stale.length > 0) say(`Ojo: la escena ${stale.join(', ')} está desactualizada, así que su empalme puede saltar. La uno igual; si quieres, pídeme renderizar lo pendiente.`);
-              await get().assemble(action.instructions || undefined);
-              break;
-            }
-          }
-        }
-      };
+      const executeActions = (actions: AgentAction[]) =>
+        executeUgcActions(actions, {
+          get,
+          isStopped: () => stopActions,
+          resolveIds,
+          say,
+          addCard: (card) => addMessage({ role: 'studio', content: '', card }),
+          blockedByRendering,
+          moveAndCheck,
+          duplicateAndCheck,
+          applyTransition,
+          openProjectByName,
+          describeSettings,
+          runStoryboard,
+          patchScene,
+          proposeRender,
+          byIndex,
+        });
 
       return {
         messages: [],

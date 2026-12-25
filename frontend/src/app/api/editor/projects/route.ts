@@ -8,17 +8,17 @@ import {
   validateMaterialFolder,
   validateTaggedMaterialFolders,
 } from '@/lib/material/material';
-import { EditError, listEdits, summarize } from '@/lib/editor/edit-store';
+import { EditError, listEditSummaries } from '@/lib/editor/edit-store';
 import { editorError } from '@/lib/editor/http';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 900;
 
-/** Lista de ediciones (más recientes primero). */
+/** Lista de ediciones (más recientes primero, usando índice ligero). */
 export async function GET() {
   try {
-    return NextResponse.json({ ediciones: (await listEdits()).map(summarize) });
+    return NextResponse.json({ ediciones: await listEditSummaries() });
   } catch (err) {
     return editorError(err, 'No se pudieron leer las ediciones.');
   }

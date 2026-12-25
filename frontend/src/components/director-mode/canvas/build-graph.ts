@@ -117,17 +117,13 @@ const X = { ref: -330, idea: 0, direccion: 300, escena: 620, prompt: 980, imagen
 const ROW = 190;
 const REF_ROW = 150;
 
-/** `pid` = id de la producción (para las miniaturas de las referencias). */
-export function buildGraph(d: DirectorState, pid = '', paid: PaidSceneLite[] = []): { nodes: DirectorNode[]; edges: Edge[] } {
-  const gen = d.produccion;
-  const paidById = new Map(paid.map((p) => [p.id, p]));
-  const scenes = d.guion?.escenas ?? [];
-  const rows = Math.max(1, scenes.length);
-  const midY = ((rows - 1) * ROW) / 2;
-  const nodes: DirectorNode[] = [];
-  const edges: Edge[] = [];
-  const add = (id: string, x: number, y: number, data: DirectorNodeData) =>
-    nodes.push({
+/** Nodos y aristas que se van añadiendo. */
+class GraphBuilder {
+  readonly nodes: DirectorNode[] = [];
+  readonly edges: Edge[] = [];
+
+  add(id: string, x: number, y: number, data: DirectorNodeData) {
+    this.nodes.push({
       id,
       type: 'director',
       position: { x, y },
@@ -137,8 +133,10 @@ export function buildGraph(d: DirectorState, pid = '', paid: PaidSceneLite[] = [
         ? { selectable: false, focusable: false }
         : {}),
     });
-  const link = (source: string, target: string, future = false, cls?: string, animated = false) =>
-    edges.push({
+  }
+
+  link(source: string, target: string, future = false, cls?: string, animated = false) {
+    this.edges.push({
       id: `${source}->${target}`,
       source,
       target,
@@ -146,178 +144,191 @@ export function buildGraph(d: DirectorState, pid = '', paid: PaidSceneLite[] = [
       className: cls ?? (future ? 'lulo-edge-future' : 'lulo-edge'),
       animated,
     });
+  }
+}
 
-  // Columna de referencias: una etiqueta por nodo, más "Sin etiqueta" si hay archivos sueltos
+/** Columna de referencias: locución, una etiqueta por nodo y «Sin etiqueta» si hay archivos sueltos. */
+function addReferenceColumn(g: GraphBuilder, d: DirectorState, pid: string, midY: number) {
   const tags = d.etiquetas ?? [];
   const loose = (d.referencias ?? []).filter((r) => !r.etiquetaId && !r.escenaId && r.id !== d.locucion?.refId);
   const refCount = (d.locucion ? 1 : 0) + tags.length + (loose.length ? 1 : 0);
   const refTop = midY - ((refCount - 1) * REF_ROW) / 2;
   let refRow = 0;
   if (d.locucion) {
-    add(nodeId.locucion, X.ref, refTop + refRow++ * REF_ROW, { kind: 'locucion', tone: d.locucion.transcripcion ? 'ok' : 'pending', d, pid });
-    link(nodeId.locucion, nodeId.direccion, false, 'lulo-edge-ref');
+    g.add(nodeId.locucion, X.ref, refTop + refRow++ * REF_ROW, { kind: 'locucion', tone: d.locucion.transcripcion ? 'ok' : 'pending', d, pid });
+    g.link(nodeId.locucion, nodeId.direccion, false, 'lulo-edge-ref');
   }
-  tags.forEach((t) =>
-    add(nodeId.etiqueta(t.id), X.ref, refTop + refRow++ * REF_ROW, { kind: 'etiqueta', tone: t.confirmada ? 'ok' : 'review', d, tag: t, pid })
-  );
+  tags.forEach((t) => g.add(nodeId.etiqueta(t.id), X.ref, refTop + refRow++ * REF_ROW, { kind: 'etiqueta', tone: t.confirmada ? 'ok' : 'review', d, tag: t, pid }));
   if (loose.length) {
-    add(nodeId.sueltas, X.ref, refTop + refRow * REF_ROW, { kind: 'sueltas', tone: 'pending', d, pid });
-    link(nodeId.sueltas, nodeId.idea, false, 'lulo-edge-ref');
+    g.add(nodeId.sueltas, X.ref, refTop + refRow * REF_ROW, { kind: 'sueltas', tone: 'pending', d, pid });
+    g.link(nodeId.sueltas, nodeId.idea, false, 'lulo-edge-ref');
   }
+}
 
-  add(nodeId.idea, X.idea, midY, { kind: 'idea', tone: stageTone(d.etapas.idea.estado), d });
-  add(nodeId.direccion, X.direccion, midY, {
+const TAG_EDGE: Partial<Record<DirectorTag['tipo'], string>> = {
+  personaje: 'lulo-edge-personaje',
+  lugar: 'lulo-edge-lugar',
+  producto: 'lulo-edge-producto',
+  estilo: 'lulo-edge-estilo',
+};
+
+/** Sin prompt: bloqueado o pendiente (en ámbar si los demás ya existen). Con prompt viejo: desactualizado. */
+function promptToneFor(d: DirectorState, s: DirectorScene, promptsStarted: boolean): NodeTone {
+  if (!s.prompt) {
+    if (d.etapas.prompts.estado === 'bloqueada') return 'blocked';
+    return promptsStarted ? 'stale' : 'pending';
+  }
+  return promptIsStale(s, d) ? 'stale' : stageTone(d.etapas.prompts.estado);
+}
+
+const paidDetail = (x: PaidSceneLite) => (x.estado === 'fallida' && x.error ? x.error.slice(0, 80) : x.gastoUSD > 0 ? `${usd(x.gastoUSD)} gastado` : `≈ ${usd(x.estimadoUSD)}`);
+const generatingEdge = (estado: PaidSceneLite['estado']) => [estado !== 'lista' && estado !== 'generando', estado === 'generando' ? 'lulo-edge-generating' : undefined, estado === 'generando'] as const;
+
+type GenMap = NonNullable<DirectorState['produccion']>['mapa'][number];
+
+/** Con la producción preparada, imagen y clip muestran su estado real. */
+function addPaidMedia(
+  g: GraphBuilder,
+  d: DirectorState,
+  s: DirectorScene,
+  y: number,
+  o: { m: GenMap; clip: PaidSceneLite; img?: PaidSceneLite; voz?: PaidSceneLite; sceneThumb?: string; sceneVideo?: string }
+) {
+  const { m, clip, img, voz } = o;
+  const st = PAID_STATE[clip.estado];
+  if (m.imagen && img) {
+    g.add(nodeId.imagen(s.id), X.imagen, y + 40, {
+      kind: 'produccion',
+      tone: PAID_STATE[img.estado].tone,
+      titulo: 'Imagen inicial',
+      estado: PAID_STATE[img.estado].label,
+      detalle: paidDetail(img),
+      compacto: true,
+      paidSceneId: img.id,
+      paidEstado: img.estado,
+      aspectRatio: d.ajustes.formato,
+      ...(img.estado === 'lista' ? { thumb: o.sceneThumb } : {}),
+    });
+    g.link(nodeId.prompt(s.id), nodeId.imagen(s.id), ...generatingEdge(img.estado));
+  }
+  g.add(nodeId.clip(s.id), m.imagen ? X.clip + 40 : X.imagen + 60, y + 40, {
+    kind: 'produccion',
+    tone: voz && voz.estado !== 'lista' && clip.estado === 'lista' ? PAID_STATE[voz.estado].tone : st.tone,
+    titulo: 'Clip',
+    estado: st.label,
+    detalle: paidDetail(clip),
+    compacto: true,
+    paidSceneId: clip.id,
+    paidEstado: clip.estado,
+    aspectRatio: d.ajustes.formato,
+    ...(o.sceneVideo ? { videoUrl: o.sceneVideo, href: o.sceneVideo } : {}),
+  });
+  g.link(m.imagen ? nodeId.imagen(s.id) : nodeId.prompt(s.id), nodeId.clip(s.id), ...generatingEdge(clip.estado));
+}
+
+/** Antes de preparar: selectores de imagen inicial y clip (tomas de apoyo) o el aviso de HeyGen (avatar). */
+function addPendingMedia(g: GraphBuilder, d: DirectorState, s: DirectorScene, y: number) {
+  if (s.tipo === 'broll') {
+    g.add(nodeId.imagen(s.id), X.imagen, y + 40, { kind: 'imagen-config', tone: 'pending', d, scene: s });
+    g.add(nodeId.clip(s.id), X.clip + 40, y + 40, { kind: 'clip-config', tone: 'pending', d, scene: s });
+    g.link(nodeId.prompt(s.id), nodeId.imagen(s.id), true);
+    g.link(nodeId.imagen(s.id), nodeId.clip(s.id), true);
+    return;
+  }
+  g.add(nodeId.clip(s.id), X.imagen + 60, y + 40, {
+    kind: 'produccion',
+    tone: 'pending',
+    titulo: 'Clip',
+    estado: 'HeyGen Avatar IV',
+    detalle: 'Tu foto con labios sincronizados. Se presupuesta al preparar.',
+    compacto: true,
+  });
+  g.link(nodeId.prompt(s.id), nodeId.clip(s.id), true);
+}
+
+/** Fila de una escena: escena → prompt → imagen/clip → video final. */
+function addSceneRow(g: GraphBuilder, d: DirectorState, s: DirectorScene, i: number, o: { pid: string; paidById: Map<string, PaidSceneLite>; promptsStarted: boolean }) {
+  const { pid, paidById } = o;
+  const gen = d.produccion;
+  const y = i * ROW;
+  const m = gen?.mapa.find((x) => x.escenaId === s.id);
+  const clip = m && paidById.get(m.clip);
+  const img = m?.imagen ? paidById.get(m.imagen) : undefined;
+  const media = (paidId: string, rol: 'imagen' | 'clip', v: number) => `/api/director-mode/${pid}/produccion?escena=${paidId}&rol=${rol}&v=${v}`;
+  const sceneThumb = img?.estado === 'lista' && m?.imagen ? media(img.id, 'imagen', Math.round(img.gastoUSD * 1e4)) : undefined;
+  const sceneVideo = clip?.estado === 'lista' && m ? media(clip.id, 'clip', Math.round(clip.gastoUSD * 1e4)) : undefined;
+
+  g.add(nodeId.escena(s.id), X.escena, y, { kind: 'escena', tone: stageTone(d.etapas.guion.estado), d, scene: s, pid, thumbUrl: sceneThumb, videoUrl: sceneVideo });
+  g.link(nodeId.direccion, nodeId.escena(s.id));
+  for (const t of sceneTags(d, s)) g.link(nodeId.etiqueta(t.id), nodeId.escena(s.id), false, TAG_EDGE[t.tipo] ?? 'lulo-edge-ref');
+
+  g.add(nodeId.prompt(s.id), X.prompt, y, { kind: 'prompt', tone: promptToneFor(d, s, o.promptsStarted), d, scene: s });
+  g.link(nodeId.escena(s.id), nodeId.prompt(s.id));
+
+  if (gen && m && clip) addPaidMedia(g, d, s, y, { m, clip, img, voz: m.voz ? paidById.get(m.voz) : undefined, sceneThumb, sceneVideo });
+  else addPendingMedia(g, d, s, y);
+  g.link(nodeId.clip(s.id), nodeId.final, !gen?.final);
+}
+
+/** Video final: estado real de la producción (o «futuro» si aún no se preparó). */
+function addFinalNode(g: GraphBuilder, d: DirectorState, pid: string, paidById: Map<string, PaidSceneLite>, midY: number) {
+  const gen = d.produccion;
+  if (!gen) {
+    g.add(nodeId.final, X.final + 40, midY + 30, { kind: 'futuro', tone: 'future', titulo: 'Video final', fase: 4 });
+    return;
+  }
+  const mine = gen.mapa.flatMap((m) => [m.clip, ...(m.voz ? [m.voz] : []), ...(m.imagen ? [m.imagen] : [])]).concat(gen.vozGeneral ? [gen.vozGeneral] : []);
+  const all = mine.map((id) => paidById.get(id)).filter((x): x is PaidSceneLite => Boolean(x));
+  const ready = all.length > 0 && all.every((x) => x.estado === 'lista');
+  const spent = all.reduce((t, x) => t + x.gastoUSD, 0);
+  const vozGeneral = gen.vozGeneral ? paidById.get(gen.vozGeneral) : undefined;
+  const finalUrl = gen.final ? `/api/director-mode/${pid}/produccion?final=1&v=${gen.final.version}` : undefined;
+  const failed = all.some((x) => x.estado === 'fallida');
+  const waiting = all.some((x) => x.estado === 'pendiente');
+  g.add(nodeId.final, X.final + 40, midY + 30, {
+    kind: 'produccion',
+    tone: gen.final ? 'ok' : ready ? 'review' : failed ? 'error' : 'pending',
+    titulo: 'Video final',
+    estado: gen.final ? `Montado · v${gen.final.version}` : ready ? 'Listo para montar' : waiting ? 'Espera tu aprobación' : 'En producción',
+    detalle: [
+      gen.final ? `${gen.final.duracionSeg.toFixed(1)} s · ${gen.final.archivo}` : '',
+      vozGeneral ? `Locución: ${PAID_STATE[vozGeneral.estado].label.toLowerCase()}` : '',
+      spent > 0 ? `${usd(spent)} gastado` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    aspectRatio: d.ajustes.formato,
+    ...(finalUrl ? { videoUrl: finalUrl, href: finalUrl } : {}),
+  });
+}
+
+/** `pid` = id de la producción (para las miniaturas de las referencias). */
+export function buildGraph(d: DirectorState, pid = '', paid: PaidSceneLite[] = []): { nodes: DirectorNode[]; edges: Edge[] } {
+  const paidById = new Map(paid.map((p) => [p.id, p]));
+  const scenes = d.guion?.escenas ?? [];
+  const midY = ((Math.max(1, scenes.length) - 1) * ROW) / 2;
+  const g = new GraphBuilder();
+
+  addReferenceColumn(g, d, pid, midY);
+  g.add(nodeId.idea, X.idea, midY, { kind: 'idea', tone: stageTone(d.etapas.idea.estado), d });
+  g.add(nodeId.direccion, X.direccion, midY, {
     kind: 'direccion',
     tone: worst(stageTone(d.etapas.preguntas.estado), stageTone(d.etapas.ajustes.estado)),
     d,
   });
-  link(nodeId.idea, nodeId.direccion);
+  g.link(nodeId.idea, nodeId.direccion);
 
   if (!scenes.length) {
-    for (const t of tags) link(nodeId.etiqueta(t.id), nodeId.idea, false, 'lulo-edge-ref');
-    add(nodeId.guionPendiente, X.escena, midY, { kind: 'guion-pendiente', tone: stageTone(d.etapas.guion.estado), d });
-    link(nodeId.direccion, nodeId.guionPendiente);
-    add(nodeId.final, X.final, midY, { kind: 'futuro', tone: 'future', titulo: 'Video final', fase: 4 });
-    link(nodeId.guionPendiente, nodeId.final, true);
-    return { nodes, edges };
+    for (const t of d.etiquetas ?? []) g.link(nodeId.etiqueta(t.id), nodeId.idea, false, 'lulo-edge-ref');
+    g.add(nodeId.guionPendiente, X.escena, midY, { kind: 'guion-pendiente', tone: stageTone(d.etapas.guion.estado), d });
+    g.link(nodeId.direccion, nodeId.guionPendiente);
+    g.add(nodeId.final, X.final, midY, { kind: 'futuro', tone: 'future', titulo: 'Video final', fase: 4 });
+    g.link(nodeId.guionPendiente, nodeId.final, true);
+    return { nodes: g.nodes, edges: g.edges };
   }
 
-  const guionTone = stageTone(d.etapas.guion.estado);
   const promptsStarted = scenes.some((s) => s.prompt);
-  scenes.forEach((s, i) => {
-    const y = i * ROW;
-    const m = gen?.mapa.find((x) => x.escenaId === s.id);
-    const clip = m && paidById.get(m.clip);
-    const img = m?.imagen ? paidById.get(m.imagen) : undefined;
-    const media = (paidId: string, rol: 'imagen' | 'clip', v: number) => `/api/director-mode/${pid}/produccion?escena=${paidId}&rol=${rol}&v=${v}`;
-    const sceneThumb = img?.estado === 'lista' && m?.imagen ? media(img.id, 'imagen', Math.round(img.gastoUSD * 1e4)) : undefined;
-    const sceneVideo = clip?.estado === 'lista' && m ? media(clip.id, 'clip', Math.round(clip.gastoUSD * 1e4)) : undefined;
-
-    add(nodeId.escena(s.id), X.escena, y, {
-      kind: 'escena',
-      tone: guionTone,
-      d,
-      scene: s,
-      pid,
-      thumbUrl: sceneThumb,
-      videoUrl: sceneVideo,
-    });
-    link(nodeId.direccion, nodeId.escena(s.id));
-    for (const t of sceneTags(d, s)) {
-      const edgeCls =
-        t.tipo === 'personaje'
-          ? 'lulo-edge-personaje'
-          : t.tipo === 'lugar'
-            ? 'lulo-edge-lugar'
-            : t.tipo === 'producto'
-              ? 'lulo-edge-producto'
-              : t.tipo === 'estilo'
-                ? 'lulo-edge-estilo'
-                : 'lulo-edge-ref';
-      link(nodeId.etiqueta(t.id), nodeId.escena(s.id), false, edgeCls);
-    }
-
-    // Sin prompt: bloqueado o pendiente (en ámbar si los demás ya existen). Con prompt viejo: desactualizado.
-    const promptTone: NodeTone = !s.prompt
-      ? d.etapas.prompts.estado === 'bloqueada'
-        ? 'blocked'
-        : promptsStarted
-        ? 'stale'
-        : 'pending'
-      : promptIsStale(s, d)
-      ? 'stale'
-      : stageTone(d.etapas.prompts.estado);
-    add(nodeId.prompt(s.id), X.prompt, y, { kind: 'prompt', tone: promptTone, d, scene: s });
-    link(nodeId.escena(s.id), nodeId.prompt(s.id));
-
-    // Con la producción preparada, imagen y clip muestran su estado real
-    const detail = (x: PaidSceneLite) => (x.estado === 'fallida' && x.error ? x.error.slice(0, 80) : x.gastoUSD > 0 ? `${usd(x.gastoUSD)} gastado` : `≈ ${usd(x.estimadoUSD)}`);
-    if (gen && m && clip) {
-      const st = PAID_STATE[clip.estado];
-      const voz = m.voz ? paidById.get(m.voz) : undefined;
-      if (m.imagen && img) {
-        add(nodeId.imagen(s.id), X.imagen, y + 40, {
-          kind: 'produccion',
-          tone: PAID_STATE[img.estado].tone,
-          titulo: 'Imagen inicial',
-          estado: PAID_STATE[img.estado].label,
-          detalle: detail(img),
-          compacto: true,
-          paidSceneId: img.id,
-          paidEstado: img.estado,
-          aspectRatio: d.ajustes.formato,
-          ...(img.estado === 'lista' ? { thumb: sceneThumb } : {}),
-        });
-        link(
-          nodeId.prompt(s.id),
-          nodeId.imagen(s.id),
-          img.estado !== 'lista' && img.estado !== 'generando',
-          img.estado === 'generando' ? 'lulo-edge-generating' : undefined,
-          img.estado === 'generando'
-        );
-      }
-      add(nodeId.clip(s.id), m.imagen ? X.clip + 40 : X.imagen + 60, y + 40, {
-        kind: 'produccion',
-        tone: voz && voz.estado !== 'lista' && clip.estado === 'lista' ? PAID_STATE[voz.estado].tone : st.tone,
-        titulo: 'Clip',
-        estado: st.label,
-        detalle: detail(clip),
-        compacto: true,
-        paidSceneId: clip.id,
-        paidEstado: clip.estado,
-        aspectRatio: d.ajustes.formato,
-        ...(sceneVideo ? { videoUrl: sceneVideo, href: sceneVideo } : {}),
-      });
-      link(
-        m.imagen ? nodeId.imagen(s.id) : nodeId.prompt(s.id),
-        nodeId.clip(s.id),
-        clip.estado !== 'lista' && clip.estado !== 'generando',
-        clip.estado === 'generando' ? 'lulo-edge-generating' : undefined,
-        clip.estado === 'generando'
-      );
-    } else if (s.tipo === 'broll') {
-      // Antes de preparar: se elige modelo, calidad e imagen inicial de cada toma
-      add(nodeId.imagen(s.id), X.imagen, y + 40, { kind: 'imagen-config', tone: 'pending', d, scene: s });
-      add(nodeId.clip(s.id), X.clip + 40, y + 40, { kind: 'clip-config', tone: 'pending', d, scene: s });
-      link(nodeId.prompt(s.id), nodeId.imagen(s.id), true);
-      link(nodeId.imagen(s.id), nodeId.clip(s.id), true);
-    } else {
-      add(nodeId.clip(s.id), X.imagen + 60, y + 40, {
-        kind: 'produccion',
-        tone: 'pending',
-        titulo: 'Clip',
-        estado: 'HeyGen Avatar IV',
-        detalle: 'Tu foto con labios sincronizados. Se presupuesta al preparar.',
-        compacto: true,
-      });
-      link(nodeId.prompt(s.id), nodeId.clip(s.id), true);
-    }
-    link(nodeId.clip(s.id), nodeId.final, !gen?.final);
-  });
-  if (gen) {
-    const mine = gen.mapa.flatMap((m) => [m.clip, ...(m.voz ? [m.voz] : []), ...(m.imagen ? [m.imagen] : [])]).concat(gen.vozGeneral ? [gen.vozGeneral] : []);
-    const all = mine.map((id) => paidById.get(id)).filter((x): x is PaidSceneLite => Boolean(x));
-    const ready = all.length > 0 && all.every((x) => x.estado === 'lista');
-    const spent = all.reduce((t, x) => t + x.gastoUSD, 0);
-    const vozGeneral = gen.vozGeneral ? paidById.get(gen.vozGeneral) : undefined;
-    const finalUrl = gen.final ? `/api/director-mode/${pid}/produccion?final=1&v=${gen.final.version}` : undefined;
-    add(nodeId.final, X.final + 40, midY + 30, {
-      kind: 'produccion',
-      tone: gen.final ? 'ok' : ready ? 'review' : all.some((x) => x.estado === 'fallida') ? 'error' : 'pending',
-      titulo: 'Video final',
-      estado: gen.final ? `Montado · v${gen.final.version}` : ready ? 'Listo para montar' : all.some((x) => x.estado === 'pendiente') ? 'Espera tu aprobación' : 'En producción',
-      detalle: [
-        gen.final ? `${gen.final.duracionSeg.toFixed(1)} s · ${gen.final.archivo}` : '',
-        vozGeneral ? `Locución: ${PAID_STATE[vozGeneral.estado].label.toLowerCase()}` : '',
-        spent > 0 ? `${usd(spent)} gastado` : '',
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      aspectRatio: d.ajustes.formato,
-      ...(finalUrl ? { videoUrl: finalUrl, href: finalUrl } : {}),
-    });
-  } else {
-    add(nodeId.final, X.final + 40, midY + 30, { kind: 'futuro', tone: 'future', titulo: 'Video final', fase: 4 });
-  }
-  return { nodes, edges };
+  scenes.forEach((s, i) => addSceneRow(g, d, s, i, { pid, paidById, promptsStarted }));
+  addFinalNode(g, d, pid, paidById, midY);
+  return { nodes: g.nodes, edges: g.edges };
 }

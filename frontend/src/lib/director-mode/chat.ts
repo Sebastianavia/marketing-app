@@ -246,7 +246,129 @@ function sceneFor(d: DirectorState, n: number | undefined, enfoque?: string | nu
 const auto = (body: ActionBodyOut, resumen: string, costo: string): PlanResult => ({ plan: { body, ejecucion: 'auto', resumen, boton: resumen, costo } });
 const ask = (body: ActionBodyOut, resumen: string, boton: string, costo: string): PlanResult => ({ plan: { body, ejecucion: 'confirmar', resumen, boton, costo } });
 
-export function planChatAction(d: DirectorState, a: ChatReply['accion'], o: PlanOptions): PlanResult {
+type ChatAction = ChatReply['accion'];
+interface PlanCtx {
+  d: DirectorState;
+  a: ChatAction;
+  o: PlanOptions;
+  indicacion: string;
+  hasScript: boolean;
+}
+const none = (motivo?: string): PlanResult => (motivo ? { plan: null, motivo } : { plan: null });
+
+function planRedo({ d, a, o, indicacion, hasScript }: PlanCtx): PlanResult {
+  const s = sceneFor(d, a.escena, o.enfoque);
+  if (!s) return none(hasScript ? 'No encuentro esa escena.' : 'Todavía no hay guion.');
+  const isScene = a.tipo === 'rehacer_escena';
+  return auto({ accion: a.tipo, escenaId: s.id, indicacion }, `${isScene ? 'Rehacer la escena' : 'Rehacer el prompt'} ${s.orden}${indicacion ? `: «${indicacion}»` : ''}`, o.textCost);
+}
+
+function planQuestions({ d, o, hasScript }: PlanCtx): PlanResult {
+  const body = { accion: 'generar_preguntas' };
+  return d.preguntas.length || hasScript
+    ? ask(body, 'Pedir preguntas nuevas (lo que viene después quedará desactualizado)', 'Pedir preguntas nuevas', o.textCost)
+    : auto(body, 'Pedir las preguntas de dirección', o.textCost);
+}
+
+function planSkipQuestions({ hasScript }: PlanCtx): PlanResult {
+  const body = { accion: 'saltar_preguntas' };
+  return hasScript ? ask(body, 'Seguir sin preguntas (el guion quedará desactualizado)', 'Saltar las preguntas', '$0') : auto(body, 'Seguir sin preguntas', '$0');
+}
+
+function planSettings({ d, a, hasScript }: PlanCtx): PlanResult {
+  const cur = d.ajustes;
+  const formato = a.formato ?? cur.formato;
+  const modoVoz = a.modoVoz ?? cur.modoVoz;
+  const duracionSeg = a.duracionSeg !== undefined ? Math.min(180, Math.max(5, Math.round(a.duracionSeg))) : cur.duracionSeg;
+  if (d.locucion?.usarComoVoz && a.duracionSeg !== undefined && duracionSeg !== Math.round(d.locucion.duracionSeg)) {
+    return none('La duración la fija tu locución. Quita la locución si quieres otra duración.');
+  }
+  const models = brollModelsFor(modoVoz, formato);
+  if (!models.length) return none('Ningún modelo de video admite esa combinación de formato y voz.');
+  const modeloBroll = models.some((m) => m.id === cur.modeloBroll) ? cur.modeloBroll : models[0].id;
+  const changes: string[] = [];
+  if (formato !== cur.formato) changes.push(`formato ${formato}`);
+  if (duracionSeg !== cur.duracionSeg) changes.push(`${duracionSeg} s`);
+  if (modoVoz !== cur.modoVoz) changes.push(VOICE_MODES.find((v) => v.id === modoVoz)?.label ?? modoVoz);
+  if (modeloBroll !== cur.modeloBroll) changes.push(`modelo ${getBrollModel(modeloBroll).name}`);
+  if (!changes.length) return none('Los ajustes ya son esos.');
+  const body = {
+    accion: 'guardar_ajustes',
+    ajustes: { formato, duracionSeg, modoVoz, modeloBroll, avatarId: cur.avatarId, presupuestoUSD: cur.presupuestoUSD },
+  };
+  const resumen = `Cambiar ajustes: ${changes.join(', ')}`;
+  const content = formato !== cur.formato || duracionSeg !== cur.duracionSeg || modoVoz !== cur.modoVoz;
+  return hasScript && content ? ask(body, `${resumen} (el guion quedará desactualizado)`, 'Cambiar ajustes', '$0') : auto(body, resumen, '$0');
+}
+
+function planScript({ o, indicacion, hasScript }: PlanCtx): PlanResult {
+  const body = { accion: 'generar_guion', ...(indicacion ? { indicacion } : {}) };
+  return hasScript
+    ? ask(body, `Rehacer todo el guion${indicacion ? `: «${indicacion}»` : ''} (los prompts quedarán desactualizados)`, 'Rehacer el guion', o.textCost)
+    : auto(body, `Escribir el guion${indicacion ? `: «${indicacion}»` : ''}`, o.textCost);
+}
+
+function planPrompts({ d, a, o }: PlanCtx): PlanResult {
+  const escenas = d.guion?.escenas ?? [];
+  const stale = escenas.filter((s) => promptIsStale(s, d));
+  const any = escenas.some((s) => s.prompt);
+  if (a.soloFaltantes || (any && stale.length && stale.length < escenas.length)) {
+    if (!stale.length) return none('Todos los prompts están al día.');
+    return auto({ accion: 'generar_prompts', soloFaltantes: true }, `Escribir los ${stale.length} prompts que faltan`, o.textCost);
+  }
+  const body = { accion: 'generar_prompts', soloFaltantes: false };
+  return any ? ask(body, 'Rehacer todos los prompts', 'Rehacer los prompts', o.textCost) : auto(body, 'Escribir los prompts', o.textCost);
+}
+
+function planApprove({ d, a }: PlanCtx): PlanResult {
+  const etapa = a.etapa;
+  if (!etapa) return none('¿Qué etapa quieres aprobar?');
+  if (d.etapas[etapa].estado === 'aprobada') return none(`«${STAGE_NAME[etapa]}» ya está aprobada.`);
+  return ask({ accion: 'aprobar', etapa }, `Aprobar «${STAGE_NAME[etapa]}»`, `Aprobar ${etapa === 'guion' ? 'el guion' : etapa === 'prompts' ? 'los prompts' : etapa}`, '$0');
+}
+
+function planRenameTag({ d, a }: PlanCtx): PlanResult {
+  const t = a.etiqueta ? findTag(d.etiquetas, a.etiqueta.replace(/^@/, '')) : undefined;
+  const nombre = (a.nuevoNombre ?? '').trim().slice(0, 60);
+  if (!t || !nombre) return none(t ? '¿Qué nombre nuevo le pongo?' : 'No encuentro esa etiqueta.');
+  return auto(
+    { accion: 'guardar_etiqueta', etiquetaId: t.id, tipo: t.tipo, nombre, descripcion: t.descripcion, avatarId: t.avatarId ?? null },
+    `Renombrar @${t.mencion} a «${nombre}»`,
+    '$0'
+  );
+}
+
+function planProposeTags({ d, o }: PlanCtx): PlanResult {
+  const loose = (d.referencias ?? []).filter((r) => r.medio === 'imagen' && !r.etiquetaId);
+  if (!loose.length) return none('No hay fotos sin etiqueta.');
+  return auto({ accion: 'proponer_etiquetas', refIds: loose.map((r) => r.id) }, `Proponer etiquetas para ${loose.length} foto(s)`, o.textCost);
+}
+
+function planTranscribe({ d, a, o }: PlanCtx): PlanResult {
+  if (!d.locucion) return none('Primero sube tu locución con + Ref y elige «Locución del video».');
+  const motor = a.motor === 'elevenlabs' || d.confidencial ? 'elevenlabs' : 'gemini';
+  const body = { accion: 'transcribir_locucion', motor };
+  if (motor === 'elevenlabs') {
+    return ask(body, `Transcribir con ElevenLabs (preciso, de pago)${d.confidencial ? '; con Confidencial no se usa Gemini' : ''}`, 'Transcribir con ElevenLabs', o.elevenCost ?? 'de pago');
+  }
+  return d.locucion.transcripcion ? ask(body, 'Volver a transcribir con Gemini (gratis, aproximado)', 'Transcribir de nuevo', '$0') : auto(body, 'Transcribir con Gemini (gratis, aproximado)', '$0');
+}
+
+const PLANNERS: Partial<Record<ChatActionKind, (c: PlanCtx) => PlanResult>> = {
+  rehacer_escena: planRedo,
+  rehacer_prompt: planRedo,
+  generar_preguntas: planQuestions,
+  saltar_preguntas: planSkipQuestions,
+  cambiar_ajustes: planSettings,
+  generar_guion: planScript,
+  generar_prompts: planPrompts,
+  aprobar: planApprove,
+  renombrar_etiqueta: planRenameTag,
+  proponer_etiquetas: planProposeTags,
+  transcribir_locucion: planTranscribe,
+};
+
+export function planChatAction(d: DirectorState, a: ChatAction, o: PlanOptions): PlanResult {
   const kind = a.tipo;
   if (kind === 'ninguna') return { plan: null };
   const needs = STAGE_FOR[kind];
@@ -254,99 +376,7 @@ export function planChatAction(d: DirectorState, a: ChatReply['accion'], o: Plan
     const falta = ACTIVE_ORDER.slice(0, ACTIVE_ORDER.indexOf(needs)).find((s) => d.etapas[s].estado !== 'aprobada')!;
     return { plan: null, motivo: `Para eso primero hay que aprobar ${MISSING[falta]}.` };
   }
-  const indicacion = (a.indicacion ?? '').trim().slice(0, 1000);
-  const hasScript = Boolean(d.guion?.escenas.length);
-
-  switch (kind) {
-    case 'rehacer_escena':
-    case 'rehacer_prompt': {
-      const s = sceneFor(d, a.escena, o.enfoque);
-      if (!s) return { plan: null, motivo: hasScript ? 'No encuentro esa escena.' : 'Todavía no hay guion.' };
-      const isScene = kind === 'rehacer_escena';
-      return auto({ accion: kind, escenaId: s.id, indicacion }, `${isScene ? 'Rehacer la escena' : 'Rehacer el prompt'} ${s.orden}${indicacion ? `: «${indicacion}»` : ''}`, o.textCost);
-    }
-    case 'generar_preguntas': {
-      const body = { accion: 'generar_preguntas' };
-      return d.preguntas.length || hasScript
-        ? ask(body, 'Pedir preguntas nuevas (lo que viene después quedará desactualizado)', 'Pedir preguntas nuevas', o.textCost)
-        : auto(body, 'Pedir las preguntas de dirección', o.textCost);
-    }
-    case 'saltar_preguntas': {
-      const body = { accion: 'saltar_preguntas' };
-      return hasScript ? ask(body, 'Seguir sin preguntas (el guion quedará desactualizado)', 'Saltar las preguntas', '$0') : auto(body, 'Seguir sin preguntas', '$0');
-    }
-    case 'cambiar_ajustes': {
-      const cur = d.ajustes;
-      const formato = a.formato ?? cur.formato;
-      const modoVoz = a.modoVoz ?? cur.modoVoz;
-      const duracionSeg = a.duracionSeg !== undefined ? Math.min(180, Math.max(5, Math.round(a.duracionSeg))) : cur.duracionSeg;
-      if (d.locucion?.usarComoVoz && a.duracionSeg !== undefined && duracionSeg !== Math.round(d.locucion.duracionSeg)) {
-        return { plan: null, motivo: 'La duración la fija tu locución. Quita la locución si quieres otra duración.' };
-      }
-      const models = brollModelsFor(modoVoz, formato);
-      if (!models.length) return { plan: null, motivo: 'Ningún modelo de video admite esa combinación de formato y voz.' };
-      const modeloBroll = models.some((m) => m.id === cur.modeloBroll) ? cur.modeloBroll : models[0].id;
-      const changes: string[] = [];
-      if (formato !== cur.formato) changes.push(`formato ${formato}`);
-      if (duracionSeg !== cur.duracionSeg) changes.push(`${duracionSeg} s`);
-      if (modoVoz !== cur.modoVoz) changes.push(VOICE_MODES.find((v) => v.id === modoVoz)?.label ?? modoVoz);
-      if (modeloBroll !== cur.modeloBroll) changes.push(`modelo ${getBrollModel(modeloBroll).name}`);
-      if (!changes.length) return { plan: null, motivo: 'Los ajustes ya son esos.' };
-      const body = {
-        accion: 'guardar_ajustes',
-        ajustes: { formato, duracionSeg, modoVoz, modeloBroll, avatarId: cur.avatarId, presupuestoUSD: cur.presupuestoUSD },
-      };
-      const resumen = `Cambiar ajustes: ${changes.join(', ')}`;
-      const content = formato !== cur.formato || duracionSeg !== cur.duracionSeg || modoVoz !== cur.modoVoz;
-      return hasScript && content ? ask(body, `${resumen} (el guion quedará desactualizado)`, 'Cambiar ajustes', '$0') : auto(body, resumen, '$0');
-    }
-    case 'generar_guion': {
-      const body = { accion: 'generar_guion', ...(indicacion ? { indicacion } : {}) };
-      return hasScript
-        ? ask(body, `Rehacer todo el guion${indicacion ? `: «${indicacion}»` : ''} (los prompts quedarán desactualizados)`, 'Rehacer el guion', o.textCost)
-        : auto(body, `Escribir el guion${indicacion ? `: «${indicacion}»` : ''}`, o.textCost);
-    }
-    case 'generar_prompts': {
-      const escenas = d.guion?.escenas ?? [];
-      const stale = escenas.filter((s) => promptIsStale(s, d));
-      const any = escenas.some((s) => s.prompt);
-      if (a.soloFaltantes || (any && stale.length && stale.length < escenas.length)) {
-        if (!stale.length) return { plan: null, motivo: 'Todos los prompts están al día.' };
-        return auto({ accion: 'generar_prompts', soloFaltantes: true }, `Escribir los ${stale.length} prompts que faltan`, o.textCost);
-      }
-      const body = { accion: 'generar_prompts', soloFaltantes: false };
-      return any ? ask(body, 'Rehacer todos los prompts', 'Rehacer los prompts', o.textCost) : auto(body, 'Escribir los prompts', o.textCost);
-    }
-    case 'aprobar': {
-      const etapa = a.etapa;
-      if (!etapa) return { plan: null, motivo: '¿Qué etapa quieres aprobar?' };
-      if (d.etapas[etapa].estado === 'aprobada') return { plan: null, motivo: `«${STAGE_NAME[etapa]}» ya está aprobada.` };
-      return ask({ accion: 'aprobar', etapa }, `Aprobar «${STAGE_NAME[etapa]}»`, `Aprobar ${etapa === 'guion' ? 'el guion' : etapa === 'prompts' ? 'los prompts' : etapa}`, '$0');
-    }
-    case 'renombrar_etiqueta': {
-      const t = a.etiqueta ? findTag(d.etiquetas, a.etiqueta.replace(/^@/, '')) : undefined;
-      const nombre = (a.nuevoNombre ?? '').trim().slice(0, 60);
-      if (!t || !nombre) return { plan: null, motivo: t ? '¿Qué nombre nuevo le pongo?' : 'No encuentro esa etiqueta.' };
-      return auto(
-        { accion: 'guardar_etiqueta', etiquetaId: t.id, tipo: t.tipo, nombre, descripcion: t.descripcion, avatarId: t.avatarId ?? null },
-        `Renombrar @${t.mencion} a «${nombre}»`,
-        '$0'
-      );
-    }
-    case 'proponer_etiquetas': {
-      const loose = (d.referencias ?? []).filter((r) => r.medio === 'imagen' && !r.etiquetaId);
-      if (!loose.length) return { plan: null, motivo: 'No hay fotos sin etiqueta.' };
-      return auto({ accion: 'proponer_etiquetas', refIds: loose.map((r) => r.id) }, `Proponer etiquetas para ${loose.length} foto(s)`, o.textCost);
-    }
-    case 'transcribir_locucion': {
-      if (!d.locucion) return { plan: null, motivo: 'Primero sube tu locución con + Ref y elige «Locución del video».' };
-      const motor = a.motor === 'elevenlabs' || d.confidencial ? 'elevenlabs' : 'gemini';
-      const body = { accion: 'transcribir_locucion', motor };
-      if (motor === 'elevenlabs') {
-        return ask(body, `Transcribir con ElevenLabs (preciso, de pago)${d.confidencial ? '; con Confidencial no se usa Gemini' : ''}`, 'Transcribir con ElevenLabs', o.elevenCost ?? 'de pago');
-      }
-      return d.locucion.transcripcion ? ask(body, 'Volver a transcribir con Gemini (gratis, aproximado)', 'Transcribir de nuevo', '$0') : auto(body, 'Transcribir con Gemini (gratis, aproximado)', '$0');
-    }
-  }
-  return { plan: null };
+  const planner = PLANNERS[kind];
+  if (!planner) return { plan: null };
+  return planner({ d, a, o, indicacion: (a.indicacion ?? '').trim().slice(0, 1000), hasScript: Boolean(d.guion?.escenas.length) });
 }

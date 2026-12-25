@@ -9,15 +9,19 @@ import { errorMessage } from '@/lib/errors';
 import { ClaudeCodeError, runClaudeCode, type ClaudeCodeResult } from '@/lib/ai/claude-code/bridge';
 import {
   CLAUDE_DEFAULT_EFFORT,
+  CLAUDE_FAST_EFFORT,
+  CLAUDE_FAST_MODEL,
   CLAUDE_SUBSCRIPTION_MODEL,
   DEFAULT_ORCHESTRATOR,
   getOrchestratorOption,
   isClaudeCodeMode,
   isOrchestratorMode,
   llmCost,
+  OPENROUTER_DEFAULT_TEXT_MODEL,
   type ClaudeEffortLevel,
   type ClaudeModelTier,
   type OrchestratorMode,
+  type TaskTier,
 } from '@/config/llm-models';
 
 /**
@@ -37,11 +41,17 @@ export class FreeQuotaError extends Error {
   }
 }
 
-/** Configuración de Claude Code (modelo y esfuerzo). */
-async function getClaudeCodeConfig(): Promise<{ model: string; effort: string }> {
+/** Configuración de Claude Code (modelo y esfuerzo), con ruteo por `taskTier`. */
+async function getClaudeCodeConfig(taskTier?: TaskTier): Promise<{ model: string; effort: string }> {
+  if (taskTier === 'fast') {
+    return { model: CLAUDE_FAST_MODEL, effort: CLAUDE_FAST_EFFORT };
+  }
   const envModel = process.env.CLAUDE_CODE_MODEL?.trim();
   const envEffort = process.env.CLAUDE_CODE_EFFORT?.trim();
   const s = await getSettings().catch(() => ({ claudeModel: undefined, claudeEffort: undefined }));
+  if (taskTier === 'pro') {
+    return { model: 'opus', effort: envEffort || s.claudeEffort || CLAUDE_DEFAULT_EFFORT };
+  }
   return {
     model: envModel || s.claudeModel || CLAUDE_SUBSCRIPTION_MODEL,
     effort: envEffort || s.claudeEffort || CLAUDE_DEFAULT_EFFORT,
@@ -52,10 +62,10 @@ async function getClaudeCodeConfig(): Promise<{ model: string; effort: string }>
  * Llama a Claude Code (con suscripción o con API Key). Si no está instalado, sin sesión o sin cupo,
  * lanza FreeQuotaError (mismo flujo que Gemini agotado: la interfaz pregunta antes de pagar).
  */
-async function callSubscription(req: Parameters<typeof runClaudeCode>[0]): Promise<ClaudeCodeResult> {
+async function callSubscription(req: Parameters<typeof runClaudeCode>[0], taskTier?: TaskTier): Promise<ClaudeCodeResult> {
   try {
-    const cfg = await getClaudeCodeConfig();
-    return await runClaudeCode({ ...req, model: cfg.model, effort: cfg.effort });
+    const cfg = await getClaudeCodeConfig(taskTier);
+    return await runClaudeCode({ ...req, model: req.model || cfg.model, effort: req.effort || cfg.effort });
   } catch (err) {
     if (err instanceof ClaudeCodeError && err.reason !== 'failed') {
       throw new FreeQuotaError(err.reason, `${err.message} Puedes esperar o cambiar de opción en el selector IA.`);
@@ -127,8 +137,39 @@ export interface OrchestratorCall {
   mode?: unknown;
   /** Material confidencial: nunca se usa el modo gratis (Google puede usar esos datos). */
   confidential?: boolean;
+  /** Nivel de complejidad: 'fast' usa Haiku/Flash para tareas ligeras; 'pro' fuerza Opus. */
+  taskTier?: TaskTier;
   /** Archivos adjuntos (p. ej. un PDF) que el modelo debe leer. */
   files?: Array<{ data: Uint8Array; mediaType: string; filename?: string }>;
+}
+
+/**
+ * Mensajes con Prompt Caching efímero para modelos Anthropic vía OpenRouter
+ * (reduce hasta 80–90 % el costo de tokens de sistema y prefijos repetidos).
+ */
+function buildCachedMessages(
+  system: string | undefined,
+  base: { prompt?: string; messages?: ModelMessage[] },
+  enableCache: boolean
+): { system?: string; prompt?: string; messages?: ModelMessage[] } {
+  if (!enableCache || !system || system.length < 400) {
+    return { ...(system ? { system } : {}), ...base };
+  }
+  const cacheOpts = {
+    anthropic: { cacheControl: { type: 'ephemeral' } },
+    openrouter: { cacheControl: { type: 'ephemeral' } },
+  };
+  const systemMsg: ModelMessage = {
+    role: 'system',
+    content: system,
+    providerOptions: cacheOpts,
+  };
+  const rest: ModelMessage[] = base.messages
+    ? base.messages.map((m, idx, arr) =>
+        idx === arr.length - 2 && arr.length >= 3 ? { ...m, providerOptions: { ...m.providerOptions, ...cacheOpts } } : m
+      )
+    : [{ role: 'user', content: base.prompt ?? '' }];
+  return { messages: [systemMsg, ...rest] };
 }
 
 /** prompt simple, o mensaje con archivos adjuntos si los hay. */
@@ -173,7 +214,10 @@ export async function resolveMode(requested?: unknown, confidential = false): Pr
   return mode;
 }
 
-type Runner<T> = (model: Parameters<typeof generateText>[0]['model']) => Promise<{
+type Runner<T> = (
+  model: Parameters<typeof generateText>[0]['model'],
+  ctx: { isAnthropicOpenRouter: boolean }
+) => Promise<{
   value: T;
   inputTokens?: number;
   outputTokens?: number;
@@ -182,6 +226,8 @@ type Runner<T> = (model: Parameters<typeof generateText>[0]['model']) => Promise
 async function run<T>(call: OrchestratorCall, runner: Runner<T>): Promise<{ value: T; meta: OrchestratorMeta }> {
   const mode = await resolveMode(call.mode, call.confidential);
   const option = getOrchestratorOption(mode);
+  const effectiveModel =
+    mode !== 'free' && call.taskTier === 'fast' && mode === 'claude-quality' ? OPENROUTER_DEFAULT_TEXT_MODEL : option.model;
 
   let value: T;
   let inputTokens = 0;
@@ -198,7 +244,7 @@ async function run<T>(call: OrchestratorCall, runner: Runner<T>): Promise<{ valu
     for (let i = 0; i < keys.length && !done; i++) {
       try {
         const google = createGoogleGenerativeAI({ apiKey: keys[i] });
-        result = await runner(google(option.model));
+        result = await runner(google(effectiveModel), { isAnthropicOpenRouter: false });
         done = true;
       } catch (err) {
         lastErr = err;
@@ -212,20 +258,21 @@ async function run<T>(call: OrchestratorCall, runner: Runner<T>): Promise<{ valu
   } else {
     provider = 'openrouter';
     if (!process.env.OPENROUTER_API_KEY) throw new Error('Falta OPENROUTER_API_KEY en .env.local para usar Claude.');
+    const isAnthropicOpenRouter = effectiveModel.startsWith('anthropic/');
     // Chat Completions: la API principal de OpenRouter
-    const result = await runner(openrouter.chat(option.model));
+    const result = await runner(openrouter.chat(effectiveModel), { isAnthropicOpenRouter });
     value = result.value;
     inputTokens = result.inputTokens ?? 0;
     outputTokens = result.outputTokens ?? 0;
   }
 
-  const costUSD = mode === 'free' ? 0 : llmCost(option.model, inputTokens, outputTokens);
+  const costUSD = mode === 'free' ? 0 : llmCost(effectiveModel, inputTokens, outputTokens);
   const tokens = inputTokens + outputTokens;
   await recordUsage({
     tool: call.tool,
     kind: 'script',
     provider,
-    model: option.model,
+    model: effectiveModel,
     description: call.description,
     units: tokens || 1,
     unit: tokens ? 'tokens' : 'texto',
@@ -233,23 +280,27 @@ async function run<T>(call: OrchestratorCall, runner: Runner<T>): Promise<{ valu
     estimated: mode !== 'free' && tokens === 0,
   });
 
-  return { value, meta: { mode, model: option.model, provider, inputTokens, outputTokens, costUSD } };
+  return { value, meta: { mode, model: effectiveModel, provider, inputTokens, outputTokens, costUSD } };
 }
 
 export async function orchestrateText(call: OrchestratorCall) {
   const mode = await resolveMode(call.mode, call.confidential);
   if (isClaudeCodeMode(mode)) {
-    const r = await callSubscription({
-      system: call.system,
-      prompt: call.prompt,
-      files: call.files,
-      useApiKey: mode === 'claude-apikey',
-    });
+    const r = await callSubscription(
+      {
+        system: call.system,
+        prompt: call.prompt,
+        files: call.files,
+        useApiKey: mode === 'claude-apikey',
+      },
+      call.taskTier
+    );
     await recordSubscription(call, r, mode);
     return { text: r.text, meta: subscriptionMeta(r, mode) };
   }
-  const { value, meta } = await run<string>(call, async (model) => {
-    const r = await generateText({ model, system: call.system, ...promptOrMessages(call), temperature: call.temperature ?? 0.7 });
+  const { value, meta } = await run<string>(call, async (model, { isAnthropicOpenRouter }) => {
+    const payload = buildCachedMessages(call.system, promptOrMessages(call), isAnthropicOpenRouter);
+    const r = await generateText({ model, ...payload, temperature: call.temperature ?? 0.7 } as Parameters<typeof generateText>[0]);
     return { value: r.text, inputTokens: r.usage?.inputTokens, outputTokens: r.usage?.outputTokens };
   });
   return { text: value, meta };
@@ -258,27 +309,30 @@ export async function orchestrateText(call: OrchestratorCall) {
 export async function orchestrateObject<S extends z.ZodType>(call: OrchestratorCall & { schema: S }) {
   const mode = await resolveMode(call.mode, call.confidential);
   if (isClaudeCodeMode(mode)) {
-    const r = await callSubscription({
-      system: call.system,
-      prompt: call.prompt,
-      files: call.files,
-      jsonSchema: claudeJsonSchema(call.schema),
-      useApiKey: mode === 'claude-apikey',
-    });
+    const r = await callSubscription(
+      {
+        system: call.system,
+        prompt: call.prompt,
+        files: call.files,
+        jsonSchema: claudeJsonSchema(call.schema),
+        useApiKey: mode === 'claude-apikey',
+      },
+      call.taskTier
+    );
     await recordSubscription(call, r, mode);
     // Claude Code valida contra el JSON Schema; zod aplica además lo que el schema no expresa (defaults, refine)
     const parsed = call.schema.safeParse(r.structured ?? safeJson(r.text));
     if (!parsed.success) throw new Error(`Claude devolvió una respuesta con formato inválido: ${parsed.error.message.slice(0, 300)}`);
     return { object: parsed.data as z.infer<S>, meta: subscriptionMeta(r, mode) };
   }
-  const { value, meta } = await run<z.infer<S>>(call, async (model) => {
+  const { value, meta } = await run<z.infer<S>>(call, async (model, { isAnthropicOpenRouter }) => {
+    const payload = buildCachedMessages(call.system, promptOrMessages(call), isAnthropicOpenRouter);
     const r = await generateObject({
       model,
       schema: call.schema,
-      system: call.system,
-      ...promptOrMessages(call),
+      ...payload,
       temperature: call.temperature ?? 0.7,
-    });
+    } as Parameters<typeof generateObject>[0]);
     return { value: r.object as z.infer<S>, inputTokens: r.usage?.inputTokens, outputTokens: r.usage?.outputTokens };
   });
   return { object: value, meta };
@@ -325,13 +379,14 @@ export async function orchestrateTextStream(call: {
 
   if (mode !== 'free') {
     if (!process.env.OPENROUTER_API_KEY) throw new Error('Falta OPENROUTER_API_KEY en .env.local para usar Claude.');
+    const isAnthropic = option.model.startsWith('anthropic/');
+    const payload = buildCachedMessages(call.system, { messages: call.messages }, isAnthropic);
     const result = streamText({
       model: openrouter.chat(option.model),
-      system: call.system,
-      messages: call.messages,
+      ...payload,
       temperature: call.temperature ?? 0.7,
       onFinish: async ({ totalUsage }) => record(totalUsage?.inputTokens, totalUsage?.outputTokens),
-    });
+    } as Parameters<typeof streamText>[0]);
     return result.toTextStreamResponse({ headers });
   }
 

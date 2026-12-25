@@ -87,7 +87,9 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
   }, [onStylesChanged]);
 
   useEffect(() => {
-    void load();
+    // Un tick después del montaje: la carga cambia estado y no debe hacerlo dentro del efecto
+    const t = setTimeout(() => void load(), 0);
+    return () => clearTimeout(t);
   }, [load]);
 
   const brandName = (id?: string) => (id ? brands.find((b) => b.id === id)?.nombre : undefined);

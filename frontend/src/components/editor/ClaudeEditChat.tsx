@@ -35,6 +35,8 @@ const STEP_NAMES: Record<string, string> = {
   'lulo: aprender_del_feedback': 'Guardando lo aprendido en el manual',
   'lulo: ver_estilos_edicion': 'Estudiando estilos de edición guardados',
   'lulo: mejorar_estilo_edicion': 'Guardando mejora aprendida en el estilo',
+  'lulo: hoja_contacto_borrador': 'Generando hoja de contacto 4×3',
+  'lulo: revisar_borrador_visual': 'Control de calidad visual del borrador',
   'lulo: catalogo_edicion': 'Mirando efectos, música y recursos',
   'lulo: dirigir_edicion': 'Dirigiendo la edición (cámara, sonido, música, gráficos)',
   'lulo: revisar_html_video': 'Revisando la animación (HyperFrames)',

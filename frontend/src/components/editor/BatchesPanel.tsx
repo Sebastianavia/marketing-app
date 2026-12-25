@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { AlertCircle, ArrowDown, ArrowUp, CheckCircle2, Coffee, FolderOpen, Layers, Loader2, Moon, Pause, Pencil, Play, RotateCcw, Square, Cpu, X } from 'lucide-react';
 import type { EditProfile } from '@/config/editor-looks';
 import type { Batch, BatchItemState, BatchPreview } from '@/lib/editor/batch';
@@ -72,12 +73,9 @@ export function BatchesPanel({ perfiles, onOpenEdit }: { perfiles: EditProfile[]
 
   useEffect(() => {
     const first = setTimeout(() => void refresh(), 0);
-    const t = setInterval(() => void refresh(), 5000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(t);
-    };
+    return () => clearTimeout(first);
   }, [refresh]);
+  useVisibilityInterval(() => void refresh(), 5000);
 
   const act = async (id: string, accion: string) => {
     if (accion === 'cancelar' && !window.confirm('¿Cancelar el lote? Los turnos en curso terminan y no empiezan otros.')) return;
@@ -304,6 +302,43 @@ function joinList(f: Fuente, v: Row, a: Ajuste): NonNullable<Row['todos']> | nul
 
 const MODE_LABEL: Record<Mode, string> = { videos: 'cada video suelto', carpetas: 'cada subcarpeta', proyecto: 'la carpeta entera (1 proyecto)' };
 
+function BatchSelectControls({
+  selected,
+  total,
+  onSelectAll,
+  onClearAll,
+}: {
+  selected: number;
+  total: number;
+  onSelectAll: () => void;
+  onClearAll: () => void;
+}) {
+  if (total <= 1) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+      <span className="tabular-nums text-fg-muted">
+        {selected} de {total} seleccionados
+      </span>
+      <button
+        type="button"
+        disabled={selected === total}
+        onClick={onSelectAll}
+        className="rounded-md border border-line px-2 py-0.5 text-fg-muted hover:border-fg-subtle hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        Marcar todos
+      </button>
+      <button
+        type="button"
+        disabled={selected === 0}
+        onClick={onClearAll}
+        className="rounded-md border border-line px-2 py-0.5 text-fg-muted hover:border-fg-subtle hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        Desmarcar todos
+      </button>
+    </div>
+  );
+}
+
 function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; onCancel: () => void; onCreated: () => void }) {
   const [picking, setPicking] = useState(false);
   const [fuentes, setFuentes] = useState<Fuente[]>([]);
@@ -364,6 +399,11 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
       else e.add(n);
       return { ...f, elegidos: e };
     });
+  const setAll = (fi: number, selectAll: boolean) =>
+    update(fi, (f) => ({
+      ...f,
+      elegidos: selectAll ? new Set(f.vista.videos.filter((v) => !v.problema).map((v) => v.nombre)) : new Set(),
+    }));
   const ajuste = (f: Fuente, n: string): Ajuste => f.ajustes[n] ?? { abierto: false, perfilId: '', marcaId: '' };
   const setAjuste = (fi: number, n: string, patch: Partial<Ajuste>) => update(fi, (f) => ({ ...f, ajustes: { ...f.ajustes, [n]: { ...ajuste(f, n), ...patch } } }));
   const total = fuentes.reduce((s2, f) => s2 + f.elegidos.size, 0);
@@ -569,7 +609,15 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
                 {f.unir && <span className="text-fg-subtle">Se unen por orden de nombre (ponles 01, 02…); en «Prompt, estilo y marca» eliges cuáles y el orden.</span>}
               </div>
             )}
-            <p className="text-[11px] text-fg-subtle">Para darle a un proyecto su propio prompt, estilo o marca, pulsa «Prompt, estilo y marca» en su fila.</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-fg-subtle">Para darle a un proyecto su propio prompt, estilo o marca, pulsa «Prompt, estilo y marca» en su fila.</p>
+              <BatchSelectControls
+                selected={f.elegidos.size}
+                total={v0.videos.filter((v) => !v.problema).length}
+                onSelectAll={() => setAll(fi, true)}
+                onClearAll={() => setAll(fi, false)}
+              />
+            </div>
             <div className="desktop-scroll max-h-80 divide-y divide-line overflow-y-auto rounded-lg border border-line">
               {v0.videos.map((v) => {
                 const a = ajuste(f, v.nombre);

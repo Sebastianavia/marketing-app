@@ -1,5 +1,6 @@
 import path from 'path';
 import { ffmpeg } from './media';
+import { measureLoudness } from './audio-metrics';
 import { SR, TAU, lpCoef, rng } from './synth';
 import { decodeMono } from './sfx';
 import type { SubWord } from './timeline';
@@ -335,7 +336,6 @@ export async function buildAmbientTrack(D: number, items: AmbientPlacement[], vo
  */
 export async function applyCorrections(carpeta: string, voz: string, D: number, list: Array<{ desde: number; hasta: number; abs: string }>): Promise<string> {
   const { probeMedia } = await import('@/lib/video/ffmpeg');
-  const { measureLoudness } = await import('./audio');
   const vozLufs = (await measureLoudness(voz).catch(() => ({ lufs: -20 }))).lufs;
   const g: string[] = [];
   const args: string[] = ['-y', '-hide_banner', '-i', voz];

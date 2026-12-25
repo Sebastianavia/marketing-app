@@ -8,7 +8,13 @@ import { getBrollModel, pickBrollDuration, type ClipAspect } from '@/config/brol
  * Seedance, MiniMax y Kling siguen en ApiMartClient (no pasan por aquí).
  */
 
-export const APIMART_CLIP_MODELS = ['grok-imagine-1.5-video-ext', 'gemini-omni-1.1-flash-ext', 'gemini-omni-flash-preview'] as const;
+export const APIMART_CLIP_MODELS = [
+  'muse-video-2-ext',
+  'seedance-2-5-flash',
+  'grok-imagine-1.5-video-ext',
+  'gemini-omni-1.1-flash-ext',
+  'gemini-omni-flash-preview',
+] as const;
 export type ApimartClipModel = (typeof APIMART_CLIP_MODELS)[number];
 
 export function isApimartClipModel(id: string): id is ApimartClipModel {
@@ -26,10 +32,20 @@ export interface ApimartClipInput {
   firstFrameUrl?: string;
   /** Referencias extra (fotos del avatar, producto…), URLs públicas. */
   referenceImageUrls?: string[];
-  /** Video de referencia o a editar (Gemini Omni). */
+  /** Video de referencia o a editar (Gemini Omni / Muse Video 2.0 Ext). */
   videoUrl?: string;
-  /** Alargar un clip anterior (solo gemini-omni-flash-preview). */
+  /** Alargar un clip anterior (gemini-omni-flash-preview / muse-video-2-ext). */
   extendFromTaskId?: string;
+  /** Audio opcional (solo modelos que lo admiten, p. ej. muse-video-2-ext). */
+  generateAudio?: boolean;
+  /** Elementos a evitar (muse-video-2-ext). */
+  negativePrompt?: string;
+  /** Modo explícito (p. ej. edit, extend, reference, video_to_video, first_last). */
+  generationType?: string;
+  /** Audios de referencia (muse-video-2-ext). */
+  audioUrls?: string[];
+  /** PDFs de referencia (muse-video-2-ext). */
+  documentUrls?: string[];
 }
 
 /** Petición imposible de enviar: no se llamó a Apimart ni se gastó nada. */
@@ -50,6 +66,11 @@ function publicUrls(urls: Array<string | undefined>): string[] {
   return out;
 }
 
+function ensureLipSyncPrompt(prompt: string, tag: '@音频1' | '@Audio1'): string {
+  if (prompt.includes(tag) || /@audio1|@音频1|lip[- ]?sync|sincroniz/i.test(prompt)) return prompt;
+  return `${prompt} The speaker speaks using the exact voice, cadence, and words from ${tag}, with natural accurate lip-sync and facial expressions matching ${tag}.`;
+}
+
 export function buildApimartVideoBody(input: ApimartClipInput): Record<string, unknown> {
   if (!isApimartClipModel(input.model)) throw new ClipRequestError(`"${input.model}" no es un modelo de toma de apoyo de Apimart.`);
   const spec = getBrollModel(input.model);
@@ -65,6 +86,71 @@ export function buildApimartVideoBody(input: ApimartClipInput): Record<string, u
   const video = publicUrls([input.videoUrl])[0];
 
   switch (input.model) {
+    case 'muse-video-2-ext': {
+      if (video && input.extendFromTaskId) throw new ClipRequestError('video_urls y extend_from_task_id no pueden ir juntos en Muse Video 2.0 Ext.');
+      const images = [first, ...refs].filter(Boolean).slice(0, spec.maxImages) as string[];
+      const audios = publicUrls(input.audioUrls ?? []).slice(0, 5);
+      const docs = publicUrls(input.documentUrls ?? []).slice(0, 10);
+      const finalPrompt = audios.length ? ensureLipSyncPrompt(prompt, '@Audio1') : prompt;
+      const body: Record<string, unknown> = {
+        model: input.model,
+        prompt: finalPrompt,
+        resolution: '720p',
+        aspect_ratio: input.aspectRatio,
+        duration,
+        output_format: 'mp4',
+        generate_audio: audios.length ? true : input.generateAudio ?? true,
+        nsfw_check: false,
+      };
+      if (input.negativePrompt?.trim()) body.negative_prompt = input.negativePrompt.trim();
+      if (input.generationType) {
+        body.generation_type = input.generationType;
+      } else if (!first && refs.length && !video && !input.extendFromTaskId) {
+        body.generation_type = 'reference';
+      }
+      if (images.length) body.image_urls = images;
+      if (video) body.video_urls = [video];
+      if (input.extendFromTaskId) body.extend_from_task_id = input.extendFromTaskId;
+      if (audios.length) body.audio_urls = audios;
+      if (docs.length) body.document_urls = docs;
+      return body;
+    }
+    case 'seedance-2-5-flash': {
+      // Seedance 2.5 Flash: 480p por defecto (reescalable en local) o 720p; 4–30 s (o -1 en edit).
+      // En first_frame/last_frame, edit y extend exige size: 'adaptive'. Nunca enviar draft/draft_task_id.
+      const audios = publicUrls(input.audioUrls ?? []).slice(0, 5);
+      const hasRefs = Boolean(first || refs.length || video || audios.length);
+      const rawType = input.generationType;
+      const taskType =
+        hasRefs && rawType && ['auto', 'reference', 'edit', 'extend'].includes(rawType) ? rawType : undefined;
+      const useFirstFrameRole = Boolean(first && !video && !audios.length);
+      const forceAdaptive = useFirstFrameRole || taskType === 'edit' || taskType === 'extend';
+      const finalPrompt = audios.length ? ensureLipSyncPrompt(prompt, '@音频1') : prompt;
+      const body: Record<string, unknown> = {
+        model: 'seedance-2-5-flash',
+        prompt: finalPrompt,
+        resolution: resolution === '720p' ? '720p' : '480p',
+        size: forceAdaptive ? 'adaptive' : input.aspectRatio,
+        duration: taskType === 'edit' ? -1 : duration,
+        output_format: 'mp4',
+        generate_audio: audios.length ? true : input.generateAudio ?? true,
+        watermark: false,
+        nsfw_check: false,
+      };
+      if (taskType) body.omni_reference_task_type = taskType;
+      if (useFirstFrameRole) {
+        body.image_with_roles = [
+          { url: first!, role: 'first_frame' },
+          ...refs.slice(0, spec.maxImages - 1).map((url) => ({ url, role: 'reference_image' })),
+        ];
+      } else {
+        const images = [first, ...refs].filter(Boolean).slice(0, spec.maxImages) as string[];
+        if (images.length) body.image_urls = images;
+      }
+      if (video) body.video_urls = [video];
+      if (audios.length) body.audio_urls = audios;
+      return body;
+    }
     case 'grok-imagine-1.5-video-ext': {
       if (video) throw new ClipRequestError('Grok Imagine no admite video de referencia.');
       const images = [first, ...refs].filter(Boolean).slice(0, spec.maxImages) as string[];

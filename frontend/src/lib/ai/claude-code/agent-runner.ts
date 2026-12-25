@@ -17,7 +17,7 @@ import { materialPrompt, type TaggedMaterialFolder, usableMaterialFolder, usable
 import { manualPrompt } from '@/lib/editor/manual';
 import { pythonPackageDirs, toolboxPromptLine } from '@/lib/editor/claude-toolbox';
 import { ClaudeCodeError, acquireClaudeSlot, childEnv, claudeApiKeyEnv, execClaude, hasClaudeApiKey, type ToolUseEvent } from './bridge';
-import { cancelResume, getResume, MAX_AUTO_RESUMES, resumeLabel, scheduleResume } from './quota-resume';
+import { cancelResume, getResume, MAX_AUTO_RESUMES, resumeLabel, scheduleResume } from './quota-store';
 import type { AgentEvent, ClaudeChatMessage, ClaudeChatState, ClaudeChatStep, SandboxMode } from './agent-types';
 
 /**
@@ -138,6 +138,8 @@ export interface AgentSpec {
   usage: { tool: string; description: string };
   /** Se antepone al mensaje si la sesión anterior se perdió. */
   lostSessionNote: string;
+  /** Techo de turnos por ejecución (--max-turns) para proteger la ventana de cupo. */
+  maxTurns?: number;
   /**
    * Skills de video (plugin lulo-video, ver video-skills.ts). `renderTool`: herramienta MCP que
    * renderiza HyperFrames (null = este agente no renderiza); `entregar`: cómo se entrega el video.
@@ -431,232 +433,333 @@ export async function startAgentTurn(
   return { turnoId: turn.id };
 }
 
+/** Lo que se va acumulando durante un turno (texto, pasos, sesión) para cerrarlo bien pase lo que pase. */
+interface TurnState {
+  started: number;
+  steps: Map<string, ClaudeChatStep>;
+  streamed: string;
+  session: { id: string; resume: boolean };
+  circuitBroken: boolean;
+}
+
+/** Carpetas, programas y contexto del turno (se vuelven a validar en cada turno: la carpeta pudo borrarse o moverse). */
+async function prepareTurnContext(spec: AgentSpec) {
+  const mode = sandboxMode();
+  const plugin = spec.videoSkills ? await ensureVideoSkillsPlugin() : null;
+  const material = spec.material ? await usableMaterialFolder(spec.key) : null;
+  const materialExtras = spec.material ? await usableTaggedMaterialFolders(spec.key) : [];
+  const proyectos = await getStorageBasePath().catch(() => null);
+  const dirs: AgentDirs = {
+    tools: await toolsDir(),
+    fuentes: await fontsDir(),
+    modelos: await modelsDir(),
+    skills: plugin ? path.dirname(plugin) : null,
+    material,
+    materialExtras,
+    proyectos,
+  };
+  const ffmpegBin = resolveFfmpegPath();
+  const py = await findPython().catch(() => null);
+  const ctx: AgentContext = {
+    mode,
+    ...dirs,
+    ffmpeg: ffmpegBin,
+    python: py ? [py.cmd, ...py.args].join(' ') : null,
+    domains: allowedDomains(),
+    escribir: writableDirs(spec, dirs),
+    instalado: await toolboxPromptLine().catch(() => ''),
+  };
+  return { mode, plugin, material, materialExtras, dirs, ffmpegBin, ctx };
+}
+type TurnContext = Awaited<ReturnType<typeof prepareTurnContext>>;
+
+/** Prompt de sistema: el del agente + skills de video + carpeta de material + manual + extra (marca). */
+async function buildSystemPrompt(spec: AgentSpec, t: TurnContext): Promise<string> {
+  const { plugin, material, materialExtras, mode, ctx } = t;
+  return (
+    spec.systemPrompt(ctx) +
+    (plugin && spec.videoSkills ? '\n' + videoSkillsPrompt(spec.videoSkills) : '') +
+    (spec.material && (material || materialExtras.length > 0)
+      ? await materialPrompt(material, { puedeCopiar: mode !== 'sin_bash', comoUsar: spec.material.comoUsar, extras: materialExtras })
+      : '') +
+    (spec.manual ? '\n' + (await manualPrompt().catch(() => '')) : '') +
+    (spec.extraPrompt ? '\n' + (await spec.extraPrompt().catch(() => '')) : '')
+  );
+}
+
+/**
+ * Prompt de sistema, MCP y ajustes en archivos y no en la línea de comandos: con claude.cmd (npm)
+ * Windows corta la orden a 8191 caracteres.
+ */
+async function writeTurnFiles(spec: AgentSpec, t: TurnContext, appUrl: string) {
+  const workDir = path.join(/*turbopackIgnore: true*/ spec.cwd, 'claude');
+  await fsp.mkdir(workDir, { recursive: true });
+  const systemFile = path.join(/*turbopackIgnore: true*/ workDir, '.sistema.txt');
+  await fsp.writeFile(systemFile, await buildSystemPrompt(spec, t), 'utf8');
+  const mcpConfig = {
+    mcpServers: {
+      [spec.mcpName]: {
+        type: 'stdio',
+        command: process.execPath,
+        args: [path.join(/*turbopackIgnore: true*/ process.cwd(), 'mcp', 'lulo-mcp.mjs')],
+        env: { LULO_APP_URL: appUrl, LULO_DATA_DIR: getDataDir(), ...spec.mcpEnv },
+      },
+    },
+  };
+  const mcpFile = path.join(/*turbopackIgnore: true*/ workDir, '.mcp.json');
+  const settingsFile = path.join(/*turbopackIgnore: true*/ workDir, '.ajustes.json');
+  await fsp.writeFile(mcpFile, JSON.stringify(mcpConfig), 'utf8');
+  await fsp.writeFile(settingsFile, JSON.stringify(sandboxSettings(spec, t.dirs, t.mode)), 'utf8');
+  return { systemFile, mcpFile, settingsFile };
+}
+
+/** Modelo, esfuerzo, máximo de pasos y si va con la clave de API (en vez de la suscripción). */
+async function turnModelOptions(spec: AgentSpec) {
+  const userSettings = await getSettings().catch(() => ({ claudeModel: undefined, claudeEffort: undefined, orchestrator: undefined }));
+  const model = process.env.CLAUDE_CODE_MODEL?.trim() || userSettings.claudeModel || CLAUDE_SUBSCRIPTION_MODEL;
+  const effort = process.env.CLAUDE_CODE_EFFORT?.trim() || userSettings.claudeEffort || CLAUDE_DEFAULT_EFFORT;
+  const maxTurns = spec.maxTurns ?? (Number(process.env.CLAUDE_CODE_MAX_TURNS) || 40);
+  const useApiKey = (await getSettings().catch(() => ({ orchestrator: undefined }))).orchestrator === 'claude-apikey';
+  if (useApiKey && !hasClaudeApiKey()) {
+    throw new ClaudeCodeError('not_logged_in', 'Falta ANTHROPIC_AUTH_TOKEN en frontend/.env.local para usar Claude · API Key.');
+  }
+  return { model, effort, maxTurns, useApiKey };
+}
+
+/** Argumentos de Claude Code (sin los de la sesión). */
+function claudeArgs(spec: AgentSpec, t: TurnContext, files: Awaited<ReturnType<typeof writeTurnFiles>>, m: { model: string; effort: string; maxTurns: number }): string[] {
+  const { mode, plugin, dirs } = t;
+  return [
+    '-p',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--model', m.model,
+    '--effort', m.effort,
+    ...(m.maxTurns > 0 ? ['--max-turns', String(m.maxTurns)] : []),
+    '--system-prompt-file', files.systemFile,
+    '--mcp-config', files.mcpFile,
+    '--strict-mcp-config',
+    '--settings', files.settingsFile,
+    '--setting-sources', 'local',
+    '--permission-mode', 'dontAsk',
+    '--allowedTools', ...allowedTools(spec, dirs, mode),
+    '--tools', [...(mode === 'sin_bash' ? [] : ['Bash']), 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', ...(plugin ? ['Skill'] : [])].join(','),
+    ...(plugin ? ['--plugin-dir', plugin] : []),
+    // Sus carpetas de escritura como directorios de trabajo: así Claude Code no rechaza comandos
+    // por usar rutas «de fuera» (pasaba con la carpeta de material)
+    ...writableDirs(spec, dirs)
+      .filter((d) => d !== spec.cwd)
+      .flatMap((d) => ['--add-dir', d]),
+  ];
+}
+
+/** Entorno de Claude Code: lista blanca (childEnv) + herramientas, cachés y Python de Lulo. */
+function turnEnv(dirs: AgentDirs, ffmpegBin: string, useApiKey: boolean) {
+  const ffmpegDir = path.isAbsolute(ffmpegBin) ? path.dirname(ffmpegBin) : '';
+  return childEnv({
+    PATH: [path.join(dirs.tools, 'bin'), ffmpegDir, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter),
+    // Todas las carpetas de paquetes que Claude ha ido creando (py, py2…), con py primero
+    PYTHONPATH: [...new Set([path.join(dirs.tools, 'py'), ...pythonPackageDirs(dirs.tools)])].join(path.delimiter),
+    PIP_CACHE_DIR: path.join(dirs.tools, 'cache', 'pip'),
+    HF_HOME: path.join(dirs.tools, 'cache', 'huggingface'),
+    XDG_CACHE_HOME: path.join(dirs.tools, 'cache'),
+    TORCH_HOME: path.join(dirs.tools, 'cache', 'torch'),
+    LULO_HERRAMIENTAS: dirs.tools,
+    // Bash de verdad (no zsh): Claude escribe scripts de bash; en zsh `for t in $lista` no separa
+    // la lista y sus comandos fallaban (visto 2026-11-10). En Windows ya usa Git Bash.
+    ...(process.platform !== 'win32' && fsSync.existsSync('/bin/bash') ? { SHELL: '/bin/bash' } : {}),
+    // npx (HyperFrames y otros) escribe su caché en la carpeta de herramientas: ~/.npm no se puede escribir
+    npm_config_cache: path.join(dirs.tools, 'cache', 'npm'),
+    PUPPETEER_CACHE_DIR: path.join(dirs.tools, 'cache', 'puppeteer'),
+    HYPERFRAMES_NO_TELEMETRY: '1',
+    HYPERFRAMES_SKIP_SKILLS: '1',
+    // Lazy-loading de herramientas MCP: evita cargar 72 esquemas (~25k–35k tokens) de golpe
+    ENABLE_TOOL_SEARCH: process.env.ENABLE_TOOL_SEARCH?.trim() || 'auto',
+    // Herramientas largas (storyboard, render, edición): que Claude Code no las corte antes
+    MCP_TOOL_TIMEOUT: String(40 * 60_000),
+    ...(useApiKey ? claudeApiKeyEnv() : {}),
+  });
+}
+
+/**
+ * Lo que va llegando de Claude Code → eventos del chat. Circuit breaker: si la misma herramienta
+ * falla 3 veces seguidas con el mismo error, frena para no quemar cupo.
+ */
+function streamHandlers(turn: Turn, st: TurnState) {
+  let consecutiveErrKey = '';
+  let consecutiveErrCount = 0;
+  return {
+    onText: (delta: string) => {
+      st.streamed += delta;
+      emit(turn, { tipo: 'texto', delta });
+    },
+    onToolUse: (e: ToolUseEvent) => {
+      const step = describeStep(e);
+      st.steps.set(e.id, step);
+      // Separa el texto de antes y después de cada paso
+      if (st.streamed && !st.streamed.endsWith('\n\n')) {
+        st.streamed += '\n\n';
+        emit(turn, { tipo: 'texto', delta: '\n\n' });
+      }
+      emit(turn, { tipo: 'paso', id: e.id, herramienta: step.herramienta, detalle: step.detalle });
+    },
+    onToolResult: (e: { id: string; isError: boolean; text: string }) => {
+      const step = st.steps.get(e.id);
+      if (step && e.isError) step.error = e.text.slice(0, 300);
+      emit(turn, { tipo: 'resultado_paso', id: e.id, error: e.isError, resumen: e.text.slice(0, 300) });
+      if (!e.isError) {
+        consecutiveErrKey = '';
+        consecutiveErrCount = 0;
+        return;
+      }
+      const sig = `${step?.herramienta ?? 'tool'}:${e.text.slice(0, 120).trim()}`;
+      if (sig !== consecutiveErrKey) {
+        consecutiveErrKey = sig;
+        consecutiveErrCount = 1;
+        return;
+      }
+      consecutiveErrCount++;
+      if (consecutiveErrCount >= 3 && !turn.abort.signal.aborted) {
+        st.circuitBroken = true;
+        turn.abort.abort();
+      }
+    },
+  };
+}
+
+/**
+ * Con --resume Claude Code conserva el prompt de sistema del primer mensaje: si la carpeta de
+ * material o las carpetas con etiqueta se eligieron o cambiaron después, esta línea es lo que le avisa.
+ */
+async function messagePrefixFor(spec: AgentSpec, material: string | null, materialExtras: TurnContext['materialExtras']): Promise<string> {
+  const extrasNotice = materialExtras.length
+    ? `[Carpetas adicionales por etiqueta (USO ESTRICTAMENTE CONDICIONAL: NO las uses ni tomes nada de ellas a menos que en las instrucciones/pedido, en lo que se dice en el guion del video o en un documento/guion de la carpeta de material principal se mencione o pida específicamente el tema de su etiqueta): ${materialExtras.map((e) => `«${e.etiqueta}» → ${e.carpeta}`).join(' · ')}. Si en una parte del video sí aplica ese tema, toma los archivos de esa carpeta (copiando a claude/material/ sin modificar originales).]\n\n`
+    : '';
+  return (
+    (material ? `[Carpeta de material de este proyecto (no toques los originales): ${material}. Si el pedido usa material, revísala con Glob/Read antes de decidir.]\n\n` : '') +
+    extrasNotice +
+    (spec.messagePrefix ? await spec.messagePrefix().catch(() => '') : '')
+  );
+}
+
+type ExecResult = Awaited<ReturnType<typeof execClaude>>;
+
+/** Acumulado previo de `total_cost_usd` por `sessionId` para reportar el delta real en turnos `--resume`. */
+const sessionCostG = globalThis as unknown as { __luloClaudeSessionCost?: Map<string, number> };
+const sessionCostCache = (sessionCostG.__luloClaudeSessionCost ??= new Map<string, number>());
+
+function turnEquivalentCostUSD(sessionId: string, resume: boolean, reportedUSD: number): { deltaUSD: number; cumulativeUSD: number; isDelta: boolean } {
+  const prev = resume ? sessionCostCache.get(sessionId) : undefined;
+  const isDelta = prev !== undefined && reportedUSD >= prev;
+  const deltaUSD = isDelta ? Math.max(0, reportedUSD - prev) : reportedUSD;
+  if (sessionCostCache.size > 200) {
+    const oldest = sessionCostCache.keys().next().value;
+    if (oldest) sessionCostCache.delete(oldest);
+  }
+  sessionCostCache.set(sessionId, reportedUSD);
+  return { deltaUSD, cumulativeUSD: reportedUSD, isDelta };
+}
+
+/** Turno terminado: Costos ($0 con la suscripción), mensaje de Claude en el chat y evento de fin. */
+async function finishTurn(spec: AgentSpec, turn: Turn, st: TurnState, r: ExecResult, useApiKey: boolean) {
+  const finalSession = r.sessionId ?? st.session.id;
+  const tokens = r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens;
+  const cost = turnEquivalentCostUSD(finalSession, st.session.resume, r.equivalentCostUSD);
+  const costNote = cost.isDelta
+    ? `≈ $${cost.deltaUSD.toFixed(4)} por API (sesión $${cost.cumulativeUSD.toFixed(4)})`
+    : `≈ $${cost.deltaUSD.toFixed(4)} por API`;
+  await recordUsage({
+    tool: spec.usage.tool,
+    kind: 'script',
+    provider: 'claude-code',
+    model: r.model,
+    description: `${spec.usage.description} · ${useApiKey ? 'API Key' : 'suscripción'} (${costNote})`,
+    units: tokens || 1,
+    unit: tokens ? 'tokens' : 'texto',
+    costUSD: 0,
+    estimated: false,
+  }).catch(() => undefined);
+
+  const msg: ClaudeChatMessage = {
+    id: randomUUID(),
+    rol: 'claude',
+    texto: (st.streamed.trim() || r.text).trim(),
+    fecha: new Date().toISOString(),
+    pasos: [...st.steps.values()],
+    denegados: r.denied.map(
+      (d) => `${d.tool}${d.input && typeof d.input === 'object' && 'file_path' in d.input ? `: ${String((d.input as { file_path?: string }).file_path)}` : ''}`
+    ),
+    duracionSeg: Math.round((Date.now() - st.started) / 1000),
+  };
+  await spec.saveChat((c) => ({ sessionId: finalSession, mensajes: [...(c?.mensajes ?? []), msg].slice(-60) }));
+  emit(turn, { tipo: 'fin', mensaje: msg });
+}
+
+/** Turno fallido o detenido: aviso en el chat y, sin cupo, se apunta para seguir solo cuando se libere. */
+async function failTurn(spec: AgentSpec, turn: Turn, st: TurnState, err: unknown) {
+  const cancelled = turn.abort.signal.aborted;
+  let mensaje = st.circuitBroken
+    ? 'Se detuvo el turno automáticamente porque una herramienta falló 3 veces seguidas con el mismo error (protección de cupo).'
+    : cancelled
+      ? 'Detuviste a Claude.'
+      : errorMessage(err, 'Claude no pudo terminar.');
+  const codigo = err instanceof ClaudeCodeError ? err.reason : undefined;
+  let reanudarEn: string | undefined;
+  if (!cancelled && err instanceof ClaudeCodeError && err.reason === 'limit') {
+    const r = await scheduleResume(turn.key, err.resetsAt, turn.reintento + 1).catch(() => null);
+    if (r) {
+      reanudarEn = r.en;
+      mensaje += ` Seguiré solo hacia las ${resumeLabel(r.en)} (con la app abierta en este PC).`;
+    } else if (turn.reintento >= MAX_AUTO_RESUMES) {
+      mensaje += ' Ya lo intenté varias veces seguidas: escríbeme cuando quieras que continúe.';
+    }
+  }
+  const msg: ClaudeChatMessage = {
+    id: randomUUID(),
+    rol: 'claude',
+    texto: [st.streamed.trim(), `⚠️ ${mensaje}`].filter(Boolean).join('\n\n'),
+    fecha: new Date().toISOString(),
+    pasos: [...st.steps.values()],
+    error: true,
+    duracionSeg: Math.round((Date.now() - st.started) / 1000),
+  };
+  // Si la sesión nunca llegó a crearse, la próxima vez se empieza una nueva
+  const keep = st.session.resume || st.steps.size > 0 || st.streamed.length > 0;
+  await spec
+    .saveChat((c) => ({ sessionId: keep ? st.session.id : c?.sessionId, mensajes: [...(c?.mensajes ?? []), msg].slice(-60) }))
+    .catch(() => undefined);
+  emit(turn, { tipo: 'error', mensaje, codigo, reanudarEn });
+}
+
 async function runTurn(spec: AgentSpec, turn: Turn, texto: string, o: { sessionId: string; resume: boolean; appUrl: string }) {
   let release: () => void = () => {};
-  const started = Date.now();
-  const steps = new Map<string, ClaudeChatStep>();
-  let streamed = '';
-  let session = { id: o.sessionId, resume: o.resume };
+  const st: TurnState = { started: Date.now(), steps: new Map(), streamed: '', session: { id: o.sessionId, resume: o.resume }, circuitBroken: false };
   try {
     release = await acquireClaudeSlot();
-    const mode = sandboxMode();
-    const plugin = spec.videoSkills ? await ensureVideoSkillsPlugin() : null;
-    // Se vuelve a validar en cada turno: la carpeta pudo borrarse o moverse
-    const material = spec.material ? await usableMaterialFolder(spec.key) : null;
-    const materialExtras = spec.material ? await usableTaggedMaterialFolders(spec.key) : [];
-    const proyectos = await getStorageBasePath().catch(() => null);
-    const dirs: AgentDirs = {
-      tools: await toolsDir(),
-      fuentes: await fontsDir(),
-      modelos: await modelsDir(),
-      skills: plugin ? path.dirname(plugin) : null,
-      material,
-      materialExtras,
-      proyectos,
-    };
-    const ffmpegBin = resolveFfmpegPath();
-    const py = await findPython().catch(() => null);
-    const ctx: AgentContext = {
-      mode,
-      ...dirs,
-      ffmpeg: ffmpegBin,
-      python: py ? [py.cmd, ...py.args].join(' ') : null,
-      domains: allowedDomains(),
-      escribir: writableDirs(spec, dirs),
-      instalado: await toolboxPromptLine().catch(() => ''),
-    };
-
-    const workDir = path.join(/*turbopackIgnore: true*/ spec.cwd, 'claude');
-    await fsp.mkdir(workDir, { recursive: true });
-    const systemFile = path.join(/*turbopackIgnore: true*/ workDir, '.sistema.txt');
-    const systemPrompt =
-      spec.systemPrompt(ctx) +
-      (plugin && spec.videoSkills ? '\n' + videoSkillsPrompt(spec.videoSkills) : '') +
-      (spec.material && (material || materialExtras.length > 0)
-        ? await materialPrompt(material, { puedeCopiar: mode !== 'sin_bash', comoUsar: spec.material.comoUsar, extras: materialExtras })
-        : '') +
-      (spec.manual ? '\n' + (await manualPrompt().catch(() => '')) : '') +
-      (spec.extraPrompt ? '\n' + (await spec.extraPrompt().catch(() => '')) : '');
-    await fsp.writeFile(systemFile, systemPrompt, 'utf8');
-    // Configuración en archivos y no en la línea de comandos: con claude.cmd (npm) Windows corta la
-    // orden a 8191 caracteres
-
-    const mcpConfig = {
-      mcpServers: {
-        [spec.mcpName]: {
-          type: 'stdio',
-          command: process.execPath,
-          args: [path.join(/*turbopackIgnore: true*/ process.cwd(), 'mcp', 'lulo-mcp.mjs')],
-          env: { LULO_APP_URL: o.appUrl, LULO_DATA_DIR: getDataDir(), ...spec.mcpEnv },
-        },
-      },
-    };
-
-    const mcpFile = path.join(/*turbopackIgnore: true*/ workDir, '.mcp.json');
-    const settingsFile = path.join(/*turbopackIgnore: true*/ workDir, '.ajustes.json');
-    await fsp.writeFile(mcpFile, JSON.stringify(mcpConfig), 'utf8');
-    await fsp.writeFile(settingsFile, JSON.stringify(sandboxSettings(spec, dirs, mode)), 'utf8');
-
-    const userSettings = await getSettings().catch(() => ({ claudeModel: undefined, claudeEffort: undefined, orchestrator: undefined }));
-    const model = process.env.CLAUDE_CODE_MODEL?.trim() || userSettings.claudeModel || CLAUDE_SUBSCRIPTION_MODEL;
-    const effort = process.env.CLAUDE_CODE_EFFORT?.trim() || userSettings.claudeEffort || CLAUDE_DEFAULT_EFFORT;
-    const args = [
-      '-p',
-      '--output-format', 'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-      '--model', model,
-      '--effort', effort,
-      '--system-prompt-file', systemFile,
-      '--mcp-config', mcpFile,
-      '--strict-mcp-config',
-      '--settings', settingsFile,
-      '--setting-sources', 'local',
-      '--permission-mode', 'dontAsk',
-      '--allowedTools', ...allowedTools(spec, dirs, mode),
-      '--tools', [...(mode === 'sin_bash' ? [] : ['Bash']), 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', ...(plugin ? ['Skill'] : [])].join(','),
-      ...(plugin ? ['--plugin-dir', plugin] : []),
-      // Sus carpetas de escritura como directorios de trabajo: así Claude Code no rechaza comandos
-      // por usar rutas «de fuera» (pasaba con la carpeta de material)
-      ...writableDirs(spec, dirs)
-        .filter((d) => d !== spec.cwd)
-        .flatMap((d) => ['--add-dir', d]),
-    ];
-    const sessionArgs = () => (session.resume ? ['--resume', session.id] : ['--session-id', session.id]);
-    const useApiKey = (await getSettings().catch(() => ({ orchestrator: undefined }))).orchestrator === 'claude-apikey';
-    if (useApiKey && !hasClaudeApiKey()) {
-      throw new ClaudeCodeError('not_logged_in', 'Falta ANTHROPIC_AUTH_TOKEN en frontend/.env.local para usar Claude · API Key.');
-    }
-
-    const ffmpegDir = path.isAbsolute(ffmpegBin) ? path.dirname(ffmpegBin) : '';
-    const env = childEnv({
-      PATH: [path.join(dirs.tools, 'bin'), ffmpegDir, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter),
-      // Todas las carpetas de paquetes que Claude ha ido creando (py, py2…), con py primero
-      PYTHONPATH: [...new Set([path.join(dirs.tools, 'py'), ...pythonPackageDirs(dirs.tools)])].join(path.delimiter),
-      PIP_CACHE_DIR: path.join(dirs.tools, 'cache', 'pip'),
-      HF_HOME: path.join(dirs.tools, 'cache', 'huggingface'),
-      XDG_CACHE_HOME: path.join(dirs.tools, 'cache'),
-      TORCH_HOME: path.join(dirs.tools, 'cache', 'torch'),
-      LULO_HERRAMIENTAS: dirs.tools,
-      // Bash de verdad (no zsh): Claude escribe scripts de bash; en zsh `for t in $lista` no separa
-      // la lista y sus comandos fallaban (visto 2026-11-10). En Windows ya usa Git Bash.
-      ...(process.platform !== 'win32' && fsSync.existsSync('/bin/bash') ? { SHELL: '/bin/bash' } : {}),
-      // npx (HyperFrames y otros) escribe su caché en la carpeta de herramientas: ~/.npm no se puede escribir
-      npm_config_cache: path.join(dirs.tools, 'cache', 'npm'),
-      PUPPETEER_CACHE_DIR: path.join(dirs.tools, 'cache', 'puppeteer'),
-      HYPERFRAMES_NO_TELEMETRY: '1',
-      HYPERFRAMES_SKIP_SKILLS: '1',
-      // Herramientas largas (storyboard, render, edición): que Claude Code no las corte antes
-      MCP_TOOL_TIMEOUT: String(40 * 60_000),
-      ...(useApiKey ? claudeApiKeyEnv() : {}),
-    });
-
+    const t = await prepareTurnContext(spec);
+    const files = await writeTurnFiles(spec, t, o.appUrl);
+    const m = await turnModelOptions(spec);
+    const args = claudeArgs(spec, t, files, m);
+    const env = turnEnv(t.dirs, t.ffmpegBin, m.useApiKey);
+    const handlers = streamHandlers(turn, st);
+    const sessionArgs = () => (st.session.resume ? ['--resume', st.session.id] : ['--session-id', st.session.id]);
     const exec = (stdin: string) =>
-      execClaude({
-        args: [...args, ...sessionArgs()],
-        cwd: spec.cwd,
-        stdin,
-        env,
-        signal: turn.abort.signal,
-        timeoutMs: 40 * 60_000,
-        defaultModel: model,
-        onText: (delta) => {
-          streamed += delta;
-          emit(turn, { tipo: 'texto', delta });
-        },
-        onToolUse: (e) => {
-          const step = describeStep(e);
-          steps.set(e.id, step);
-          // Separa el texto de antes y después de cada paso
-          if (streamed && !streamed.endsWith('\n\n')) {
-            streamed += '\n\n';
-            emit(turn, { tipo: 'texto', delta: '\n\n' });
-          }
-          emit(turn, { tipo: 'paso', id: e.id, herramienta: step.herramienta, detalle: step.detalle });
-        },
-        onToolResult: (e) => {
-          const step = steps.get(e.id);
-          if (step && e.isError) step.error = e.text.slice(0, 300);
-          emit(turn, { tipo: 'resultado_paso', id: e.id, error: e.isError, resumen: e.text.slice(0, 300) });
-        },
-      });
+      execClaude({ args: [...args, ...sessionArgs()], cwd: spec.cwd, stdin, env, signal: turn.abort.signal, timeoutMs: 40 * 60_000, defaultModel: m.model, ...handlers });
 
-    // Con --resume Claude Code conserva el prompt de sistema del primer mensaje: si la carpeta de
-    // material o las carpetas con etiqueta se eligieron o cambiaron después, esta línea es lo que le avisa
-    const extrasNotice = materialExtras.length
-      ? `[Carpetas adicionales por etiqueta (USO ESTRICTAMENTE CONDICIONAL: NO las uses ni tomes nada de ellas a menos que en las instrucciones/pedido, en lo que se dice en el guion del video o en un documento/guion de la carpeta de material principal se mencione o pida específicamente el tema de su etiqueta): ${materialExtras.map((e) => `«${e.etiqueta}» → ${e.carpeta}`).join(' · ')}. Si en una parte del video sí aplica ese tema, toma los archivos de esa carpeta (copiando a claude/material/ sin modificar originales).]\n\n`
-      : '';
-    const prefix =
-      (material ? `[Carpeta de material de este proyecto (no toques los originales): ${material}. Si el pedido usa material, revísala con Glob/Read antes de decidir.]\n\n` : '') +
-      extrasNotice +
-      (spec.messagePrefix ? await spec.messagePrefix().catch(() => '') : '');
-    let r;
+    const prefix = await messagePrefixFor(spec, t.material, t.materialExtras);
+    let r: ExecResult;
     try {
       r = await exec(prefix + texto);
     } catch (err) {
       // La conversación anterior ya no existe (se borró o venía de otro PC): se empieza una nueva
-      if (!session.resume || !/No conversation found/i.test(errorMessage(err, ''))) throw err;
-      session = { id: randomUUID(), resume: false };
+      if (!st.session.resume || !/No conversation found/i.test(errorMessage(err, ''))) throw err;
+      st.session = { id: randomUUID(), resume: false };
       r = await exec(`${spec.lostSessionNote}\n\n${prefix}${texto}`);
     }
-
-    const tokens = r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens;
-    await recordUsage({
-      tool: spec.usage.tool,
-      kind: 'script',
-      provider: 'claude-code',
-      model: r.model,
-      description: `${spec.usage.description} · ${useApiKey ? 'API Key' : 'suscripción'} (≈ $${r.equivalentCostUSD.toFixed(4)} por API)`,
-      units: tokens || 1,
-      unit: tokens ? 'tokens' : 'texto',
-      costUSD: 0,
-      estimated: false,
-    }).catch(() => undefined);
-
-    const msg: ClaudeChatMessage = {
-      id: randomUUID(),
-      rol: 'claude',
-      texto: (streamed.trim() || r.text).trim(),
-      fecha: new Date().toISOString(),
-      pasos: [...steps.values()],
-      denegados: r.denied.map(
-        (d) => `${d.tool}${d.input && typeof d.input === 'object' && 'file_path' in d.input ? `: ${String((d.input as { file_path?: string }).file_path)}` : ''}`
-      ),
-      duracionSeg: Math.round((Date.now() - started) / 1000),
-    };
-    const finalSession = r.sessionId ?? session.id;
-    await spec.saveChat((c) => ({ sessionId: finalSession, mensajes: [...(c?.mensajes ?? []), msg].slice(-60) }));
-    emit(turn, { tipo: 'fin', mensaje: msg });
+    await finishTurn(spec, turn, st, r, m.useApiKey);
   } catch (err) {
-    const cancelled = turn.abort.signal.aborted;
-    let mensaje = cancelled ? 'Detuviste a Claude.' : errorMessage(err, 'Claude no pudo terminar.');
-    const codigo = err instanceof ClaudeCodeError ? err.reason : undefined;
-    // Sin cupo: se apunta para seguir solo cuando se libere
-    let reanudarEn: string | undefined;
-    if (!cancelled && err instanceof ClaudeCodeError && err.reason === 'limit') {
-      const r = await scheduleResume(turn.key, err.resetsAt, turn.reintento + 1).catch(() => null);
-      if (r) {
-        reanudarEn = r.en;
-        mensaje += ` Seguiré solo hacia las ${resumeLabel(r.en)} (con la app abierta en este PC).`;
-      } else if (turn.reintento >= MAX_AUTO_RESUMES) {
-        mensaje += ' Ya lo intenté varias veces seguidas: escríbeme cuando quieras que continúe.';
-      }
-    }
-    const msg: ClaudeChatMessage = {
-      id: randomUUID(),
-      rol: 'claude',
-      texto: [streamed.trim(), `⚠️ ${mensaje}`].filter(Boolean).join('\n\n'),
-      fecha: new Date().toISOString(),
-      pasos: [...steps.values()],
-      error: true,
-      duracionSeg: Math.round((Date.now() - started) / 1000),
-    };
-    // Si la sesión nunca llegó a crearse, la próxima vez se empieza una nueva
-    const keep = session.resume || steps.size > 0 || streamed.length > 0;
-    await spec
-      .saveChat((c) => ({ sessionId: keep ? session.id : c?.sessionId, mensajes: [...(c?.mensajes ?? []), msg].slice(-60) }))
-      .catch(() => undefined);
-    emit(turn, { tipo: 'error', mensaje, codigo, reanudarEn });
+    await failTurn(spec, turn, st, err);
   } finally {
     release();
     turn.done = true;

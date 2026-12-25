@@ -4,9 +4,11 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { z } from 'zod';
 import { orchestrateObject } from '@/lib/ai/orchestrator';
+import { getGeminiKeyPool } from '@/lib/ai/gemini-pool';
 import { makeTempDir } from '@/lib/video/ffmpeg';
 import { ffmpeg, probeVideo } from './media';
-import { measureLoudness } from './audio';
+import { measureLoudness } from './audio-metrics';
+import { buildContactSheet } from './contact-sheet';
 import { detectBeats } from './beats';
 import {
   EditingStyleError,
@@ -296,17 +298,38 @@ export async function extractEditingStyle(input: {
       throw new EditingStyleError('No se pudo leer el video de referencia (sin pista de imagen o demasiado corto).');
     }
 
-    // Análisis técnico en paralelo con FFmpeg (cortes, silencios, fotogramas, audio)
-    const [cutTimes, silenceCount, frames, loudness, beats] = await Promise.all([
+    // Análisis técnico en paralelo con FFmpeg (cortes, silencios, hoja de contacto 4×2, audio)
+    const sheetPath = path.join(/*turbopackIgnore: true*/ dir, 'style-contact-sheet.jpg');
+    const [cutTimes, silenceCount, sheetResult, loudness, beats] = await Promise.all([
       detectSceneCuts(videoPath, info.duracion),
       info.tieneAudio ? detectSilences(videoPath, info.duracion) : Promise.resolve(0),
-      extractKeyFrames(videoPath, info.duracion, dir),
+      buildContactSheet(videoPath, sheetPath, { cols: 4, rows: 2, cellWidth: 280, maxDurationSec: Math.min(90, info.duracion) }).catch(() => null),
       info.tieneAudio ? measureLoudness(videoPath, 90).catch(() => null) : Promise.resolve(null),
       info.tieneAudio ? detectBeats(videoPath, 0, Math.min(45, info.duracion)).catch(() => null) : Promise.resolve(null),
     ]);
 
-    if (!frames.length) {
-      throw new EditingStyleError('FFmpeg no pudo extraer fotogramas del video de referencia.');
+    let filesToSend: Array<{ data: Uint8Array; mediaType: string; filename: string }>;
+    let framesSummary: string;
+    let framesAnalyzed: number;
+
+    if (sheetResult && fsSync.existsSync(sheetResult.filePath)) {
+      filesToSend = [
+        {
+          data: new Uint8Array(await fs.readFile(sheetResult.filePath)),
+          mediaType: 'image/jpeg',
+          filename: 'style-contact-sheet-4x2.jpg',
+        },
+      ];
+      framesAnalyzed = sheetResult.totalFrames;
+      framesSummary = `Hoja de contacto 4×2 (${sheetResult.totalFrames} momentos en 1 imagen, orden izquierda→derecha, arriba→abajo) en segundos aproximados: ${sheetResult.timestamps.map((t) => `${t}s`).join(', ')}`;
+    } else {
+      const frames = await extractKeyFrames(videoPath, info.duracion, dir);
+      if (!frames.length) {
+        throw new EditingStyleError('FFmpeg no pudo extraer fotogramas del video de referencia.');
+      }
+      filesToSend = frames.map((f) => ({ data: f.data, mediaType: f.mediaType, filename: f.filename }));
+      framesAnalyzed = frames.length;
+      framesSummary = `Fotogramas adjuntos (${frames.length}) en segundos: ${frames.map((f) => `${f.timeSec}s`).join(', ')}`;
     }
 
     const analyzedSec = Math.min(90, info.duracion);
@@ -324,7 +347,7 @@ export async function extractEditingStyle(input: {
       avgLoudnessLufs,
       silenceCount,
       beatBpm,
-      framesAnalyzed: frames.length,
+      framesAnalyzed,
     };
 
     const telemetryText = [
@@ -335,16 +358,19 @@ export async function extractEditingStyle(input: {
       `Silencios/pausas detectadas (>0.35s): ${silenceCount}`,
       avgLoudnessLufs !== null ? `Volumen medio medido: ${avgLoudnessLufs} LUFS` : 'Volumen no medido',
       beatBpm !== null ? `Pulso/BPM estimado del audio: ~${beatBpm} BPM` : 'Sin pulso musical fuerte detectado',
-      `Fotogramas adjuntos (${frames.length}) en segundos: ${frames.map((f) => `${f.timeSec}s`).join(', ')} (los 3 primeros muestran el Hook inicial).`,
+      framesSummary,
     ].join('\n');
 
+    const preferredMode = getGeminiKeyPool().length > 0 ? 'free' : undefined;
     const { object } = await orchestrateObject({
       tool: 'video-editor',
       description: 'Edición · extraer estilo de video de referencia',
+      mode: preferredMode,
+      taskTier: 'fast',
       system:
-        'Eres director creativo y editor senior de videos cortos verticales (Reels, TikTok, Shorts). Analizas fotogramas clave + telemetría real de FFmpeg (cortes, duración media de plano, silencios, volumen LUFS, BPM) de un video de referencia y produces un ESTUDIO TÉCNICO DE CÓMO SE EDITA para replicar su lenguaje en videos de OTROS CLIENTES sin perder la identidad de marca de cada cliente. Enfócate con máximo detalle en: ritmo y cortes, movimientos de cámara/zooms, transiciones, ANIMACIONES y MOTION GRAPHICS (tarjetas, pop-ups, texto detrás de la persona, iconos, subtítulos animados), CAMBIOS DE FONDO (recortes/cutouts, pantalla dividida, cambios de escenario, B-roll/overlays), diseño sonoro (SFX, silencios, música) y estructura del hook en los primeros 3 s. IMPORTANTE: describe la tipografía y el color en términos funcionales/adaptables a la marca del cliente (ej. "texto en color base de la marca con palabra clave en color de acento", "tipografía bold del cliente con sombra suave") y NO impongas la fuente ni los colores propios del video de referencia como obligatorios. Responde siempre en español.',
-      prompt: `Analiza CÓMO está editado este video de referencia usando los ${frames.length} fotogramas adjuntos y los datos técnicos medidos con FFmpeg:\n\n${telemetryText}\n\nGenera el perfil estructurado completo del estilo enfocado en la técnica de edición (ritmo y cortes, cámara y movimiento, transiciones, animaciones/motion graphics y cambios de fondo/cutouts/B-roll, comportamiento y animación de subtítulos respetando siempre las fuentes y colores del cliente, tratamiento/mood visual, audio/SFX, estructura del hook de los primeros 3 s y 5 a 10 reglas clave accionables sin atar colores ni fuentes de la referencia).`,
-      files: frames.map((f) => ({ data: f.data, mediaType: f.mediaType, filename: f.filename })),
+        'Eres director creativo y editor senior de videos cortos verticales (Reels, TikTok, Shorts). Analizas una hoja de contacto (grilla cronológica) + telemetría real de FFmpeg (cortes, duración media de plano, silencios, volumen LUFS, BPM) de un video de referencia y produces un ESTUDIO TÉCNICO DE CÓMO SE EDITA para replicar su lenguaje en videos de OTROS CLIENTES sin perder la identidad de marca de cada cliente. Enfócate con máximo detalle en: ritmo y cortes, movimientos de cámara/zooms, transiciones, ANIMACIONES y MOTION GRAPHICS (tarjetas, pop-ups, texto detrás de la persona, iconos, subtítulos animados), CAMBIOS DE FONDO (recortes/cutouts, pantalla dividida, cambios de escenario, B-roll/overlays), diseño sonoro (SFX, silencios, música) y estructura del hook en los primeros 3 s. IMPORTANTE: describe la tipografía y el color en términos funcionales/adaptables a la marca del cliente (ej. "texto en color base de la marca con palabra clave en color de acento", "tipografía bold del cliente con sombra suave") y NO impongas la fuente ni los colores propios del video de referencia como obligatorios. Responde siempre en español.',
+      prompt: `Analiza CÓMO está editado este video de referencia usando la imagen adjunta y los datos técnicos medidos con FFmpeg:\n\n${telemetryText}\n\nGenera el perfil estructurado completo del estilo enfocado en la técnica de edición (ritmo y cortes, cámara y movimiento, transiciones, animaciones/motion graphics y cambios de fondo/cutouts/B-roll, comportamiento y animación de subtítulos respetando siempre las fuentes y colores del cliente, tratamiento/mood visual, audio/SFX, estructura del hook de los primeros 3 s y 5 a 10 reglas clave accionables sin atar colores ni fuentes de la referencia).`,
+      files: filesToSend,
       schema: ExtractedStyleSchema,
       temperature: 0.25,
     });

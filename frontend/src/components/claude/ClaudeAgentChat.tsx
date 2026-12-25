@@ -1,6 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import {
   AlertCircle,
   Paperclip,
@@ -195,21 +196,12 @@ export function ClaudeAgentChat({
     };
   }, [endpoint]);
 
-  // Si el último mensaje es de la persona y aún no hay turno visible, se vuelve a mirar
-  // (p. ej. el primer pase que arranca el servidor justo después de crear el proyecto)
+  // Si el último mensaje es de la persona y aún no hay turno visible, se vuelve a mirar (se pausa en segundo plano)
   const waiting = !live && mensajes.length > 0 && mensajes[mensajes.length - 1].rol === 'usuario';
-  useEffect(() => {
-    if (!waiting) return;
-    const t = setInterval(() => void followRef.current(false), 2500);
-    return () => clearInterval(t);
-  }, [waiting, endpoint]);
+  useVisibilityInterval(() => void followRef.current(false), waiting ? 2500 : null);
 
   // Esperando a que vuelva el cupo: se mira de vez en cuando para ver el turno cuando arranque solo
-  useEffect(() => {
-    if (!reanudar || live) return;
-    const t = setInterval(() => void followRef.current(false), 30_000);
-    return () => clearInterval(t);
-  }, [reanudar, live, endpoint]);
+  useVisibilityInterval(() => void followRef.current(false), reanudar && !live ? 30_000 : null);
 
   const cancelResume = async () => {
     if (!reanudar) return;

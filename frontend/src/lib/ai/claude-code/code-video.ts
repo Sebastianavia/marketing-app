@@ -34,7 +34,7 @@ export const CodeVideoSchema = z.object({
 export type CodeVideoInput = z.infer<typeof CodeVideoSchema>;
 
 export const CODE_VIDEO_DESCRIPTION =
-  'Renderiza un proyecto HyperFrames (HTML + GSAP, hecho con las skills hyperframes/hyperframes-registry) a video, en este PC y gratis ($0). Úsala en vez de `npx hyperframes render` (en Bash no arranca Chrome). El proyecto y la salida van dentro de tu carpeta. Tarda de segundos a pocos minutos. Devuelve el archivo, duración y tamaño; míralo con fotogramas (FFmpeg + Read) antes de entregarlo.';
+  'Renderiza un proyecto HyperFrames (HTML+GSAP) a video gratis ($0) dentro de tu carpeta. Úsala en vez de `npx hyperframes render` (Chrome no arranca en Bash).';
 
 export const CodeCheckSchema = z.object({
   proyecto: z.string().min(1).max(260).describe('Carpeta del proyecto HyperFrames, relativa a tu carpeta.'),
@@ -57,7 +57,7 @@ export const CodeVideoBatchSchema = CodeVideoSchema.partial({ proyecto: true, sa
 });
 export type CodeVideoBatchInput = z.input<typeof CodeVideoBatchSchema>;
 
-export const CODE_VIDEO_BATCH_DESCRIPTION = `${CODE_VIDEO_DESCRIPTION} Para varias piezas manda \`lote\` (una sola llamada). Con \`fotogramas\` (por defecto) cada video trae una hoja .jpg con 3 fotogramas: revísala con Read en vez de extraer fotogramas con FFmpeg.`;
+export const CODE_VIDEO_BATCH_DESCRIPTION = `${CODE_VIDEO_DESCRIPTION} Usa \`lote\` para renderizar varias piezas en una llamada; con \`fotogramas: true\` genera hoja .jpg (3 frames) para revisar con Read.`;
 
 /** Hoja con 3 fotogramas sobre gris (así se ven también los .mov/.webm transparentes). */
 async function contactSheet(video: string): Promise<string | null> {

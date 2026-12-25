@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { ChevronDown, Clapperboard, Eye, Film, Image as ImageIcon, Loader2, Pause, Play, RefreshCw, SkipBack, SkipForward, Wallet, X } from 'lucide-react';
 import type { Production, ProductionScene } from '@/lib/director/production-store';
 import type { useDirectorMode } from './useDirectorMode';
@@ -29,6 +30,171 @@ const LABEL: Record<Production['escenas'][number]['estado'], string> = {
 const isRunnable = (s: ProductionScene) =>
   s.estado === 'aprobada' || (s.estado === 'fallida' && !s.falloConCobro && !s.reintentoUsado && s.aprobadaUSD !== null);
 
+/** Cifras de las escenas de pago de esta producción (presupuesto, gasto y qué se puede lanzar). */
+function productionStats(mine: ProductionScene[]) {
+  const isClip = (s: ProductionScene) => s.spec.tipo === 'toma_de_apoyo' || s.spec.tipo === 'avatar';
+  const isStoryboard = (s: ProductionScene) => s.spec.tipo === 'imagen' || s.spec.tipo === 'voz';
+  return {
+    total: mine.reduce((t, s) => t + s.estimadoUSD, 0),
+    spent: mine.reduce((t, s) => t + s.gastoUSD, 0),
+    pending: mine.filter((s) => s.estado === 'pendiente'),
+    runnable: mine.some(isRunnable),
+    storyboardRunnable: mine.filter(isStoryboard).some(isRunnable),
+    clipsRunnable: mine.filter(isClip).some(isRunnable),
+    storyboardCost: mine.filter((s) => isStoryboard(s) && isRunnable(s)).reduce((t, s) => t + s.estimadoUSD, 0),
+    clipsCost: mine.filter((s) => isClip(s) && isRunnable(s)).reduce((t, s) => t + s.estimadoUSD, 0),
+    hasAnyMediaReady: mine.some((s) => (s.spec.tipo === 'imagen' || isClip(s)) && s.estado === 'lista'),
+    allReady: mine.length > 0 && mine.every((s) => s.estado === 'lista'),
+    untouched: mine.every((s) => s.gastoUSD === 0 && s.estado !== 'generando' && s.estado !== 'lista'),
+  };
+}
+
+type Stats = ReturnType<typeof productionStats>;
+type Gen = NonNullable<NonNullable<Production['director']>['produccion']>;
+
+interface ActionsProps {
+  dm: DM;
+  gen: Gen | undefined;
+  st: Stats;
+  busy: string | null;
+  pulirConClaude: boolean;
+  showAnimatic: boolean;
+  setShowAnimatic: React.Dispatch<React.SetStateAction<boolean>>;
+  anclarAlClip1: boolean;
+  setAnclarAlClip1: (v: boolean) => void;
+  open: boolean;
+  setOpen: React.Dispatch<React.SetStateAction<boolean>>;
+}
+
+/** Botones de la barra: preparar, storyboard, animatic, anclar, animar clips, generar todo, montar y detalle. */
+function ProductionActions({ dm, gen, st, busy, pulirConClaude, showAnimatic, setShowAnimatic, anclarAlClip1, setAnclarAlClip1, open, setOpen }: ActionsProps) {
+  const produce = dm.produce;
+  const { untouched, storyboardRunnable, storyboardCost, hasAnyMediaReady, clipsRunnable, clipsCost, runnable, allReady } = st;
+  return (
+    <div className="ml-auto flex flex-wrap gap-1.5">
+      {(!gen || untouched) && (
+        <button type="button" disabled={!!dm.busy} onClick={() => void produce('preparar')} className="btn-secondary h-7 px-2.5 text-[11.5px]">
+          {busy === 'preparar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+          {gen ? 'Volver a preparar' : 'Preparar presupuesto · $0'}
+        </button>
+      )}
+      {gen && storyboardRunnable && (
+        <button
+          type="button"
+          disabled={!!dm.busy}
+          onClick={() => void produce('generar', { fase: 'storyboard' })}
+          className="btn-secondary h-7 px-2.5 text-[11.5px]"
+          title="Genera primero solo las imágenes iniciales y la locución para revisar el storyboard antes de pagar los clips de video"
+        >
+          {busy === 'generar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <ImageIcon className="h-3 w-3" />}
+          1. Crear Storyboard ({usd(storyboardCost)})
+        </button>
+      )}
+      {gen && hasAnyMediaReady && (
+        <button
+          type="button"
+          onClick={() => setShowAnimatic((v) => !v)}
+          className={`h-7 px-2.5 text-[11.5px] ${showAnimatic ? 'btn-primary' : 'btn-secondary'}`}
+          title="Reproduce en secuencia las imágenes iniciales y clips listos sincronizados con el guion y la voz"
+        >
+          <Eye className="h-3 w-3" /> {showAnimatic ? 'Ocultar Animatic' : 'Previsualizar Storyboard'}
+        </button>
+      )}
+      {gen && clipsRunnable && gen.mapa.length > 1 && (
+        <label
+          className="flex cursor-pointer items-center gap-1 rounded border border-line bg-surface-2 px-2 py-1 text-[11px] text-fg-muted hover:text-fg"
+          title="Como en Buzzy (Paso 11): genera primero el Clip 1, espera a que termine y lanza los Clips 2…N usando un fotograma del Clip 1 como ancla de referencia visual."
+        >
+          <input
+            type="checkbox"
+            checked={anclarAlClip1}
+            onChange={(e) => setAnclarAlClip1(e.target.checked)}
+          />
+          <span>⚓ Anclar al Clip 1</span>
+        </label>
+      )}
+      {gen && clipsRunnable && !storyboardRunnable && (
+        <button
+          type="button"
+          disabled={!!dm.busy}
+          onClick={() => void produce('generar', { fase: 'clips', anclarAlClip1 })}
+          className="btn-primary h-7 px-2.5 text-[11.5px]"
+          title="Anima todas las escenas aprobadas a partir de sus imágenes iniciales"
+        >
+          {busy === 'generar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+          2. Animar Clips ({usd(clipsCost)})
+        </button>
+      )}
+      {gen && runnable && storyboardRunnable && (
+        <button
+          type="button"
+          disabled={!!dm.busy}
+          onClick={() => void produce('generar', { fase: 'todo', anclarAlClip1 })}
+          className="btn-primary h-7 px-2.5 text-[11.5px]"
+          title="Genera imágenes iniciales, locución y clips de video de una vez"
+        >
+          {busy === 'generar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />} Generar todo
+        </button>
+      )}
+      {gen && allReady && (
+        <button
+          type="button"
+          disabled={!!dm.busy}
+          onClick={() => void produce('montar', { pulirConClaude })}
+          className="btn-primary h-7 px-2.5 text-[11.5px]"
+        >
+          {busy === 'montar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Film className="h-3 w-3" />}
+          {gen.final ? 'Montar otra vez · $0' : 'Montar video · $0'}
+        </button>
+      )}
+      {gen && (
+        <button type="button" onClick={() => setOpen((o) => !o)} className="btn-secondary h-7 px-2 text-[11.5px]" aria-expanded={open}>
+          Detalle <ChevronDown className={`h-3 w-3 transition-transform ${open ? 'rotate-180' : ''}`} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Detalle: cada escena de pago con su estado, sus botones y su costo. */
+function ProductionDetail({ dm, mine }: { dm: DM; mine: ProductionScene[] }) {
+  const produce = dm.produce;
+  return (
+    <ul className="divide-y divide-line border-t border-line">
+      {mine.map((s) => (
+        <li key={s.id} className="flex items-center gap-2 py-1.5 text-[11.5px]">
+          <span className="min-w-0 flex-1 truncate text-fg">{s.spec.titulo ?? s.spec.tipo}</span>
+          <span className="hidden truncate text-fg-subtle sm:block">{s.detalle}</span>
+          <span className={s.estado === 'fallida' ? 'text-red-700 dark:text-red-400' : 'text-fg-muted'} title={s.error}>
+            {LABEL[s.estado]}
+          </span>
+          {isRunnable(s) && (
+            <button
+              type="button"
+              disabled={!!dm.busy}
+              onClick={() => void produce('generar', { escenaPagoId: s.id })}
+              className="btn-secondary h-6 px-2 text-[10.5px]"
+            >
+              Generar
+            </button>
+          )}
+          {(s.estado === 'lista' || s.estado === 'fallida') && (
+            <button
+              type="button"
+              disabled={!!dm.busy}
+              onClick={() => void produce('rehacer_pago', { escenaPagoId: s.id })}
+              className="btn-secondary h-6 px-2 text-[10.5px]"
+            >
+              Rehacer
+            </button>
+          )}
+          <span className="w-14 text-right tabular-nums text-fg-muted">{usd(s.gastoUSD > 0 ? s.gastoUSD : s.estimadoUSD)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ProductionBar({ dm, production, pulirConClaude }: { dm: DM; production: Production; pulirConClaude: boolean }) {
   const d = production.director!;
   const gen = d.produccion;
@@ -41,12 +207,8 @@ export function ProductionBar({ dm, production, pulirConClaude }: { dm: DM; prod
   const generating = mine.some((s) => s.estado === 'generando');
   const produce = dm.produce;
 
-  // Mientras algo se genera, se consulta el estado cada 8 s (el lienzo se actualiza solo y lanza clips encadenados)
-  useEffect(() => {
-    if (!generating) return;
-    const t = setInterval(() => void produce('estado'), 8_000);
-    return () => clearInterval(t);
-  }, [generating, produce]);
+  // Mientras algo se genera, se consulta el estado cada 8 s (se pausa en segundo plano)
+  useVisibilityInterval(() => void produce('estado'), generating ? 8_000 : null);
 
   if (d.etapas.prompts.estado !== 'aprobada') {
     return (
@@ -56,21 +218,8 @@ export function ProductionBar({ dm, production, pulirConClaude }: { dm: DM; prod
     );
   }
 
-  const total = mine.reduce((t, s) => t + s.estimadoUSD, 0);
-  const spent = mine.reduce((t, s) => t + s.gastoUSD, 0);
-  const pending = mine.filter((s) => s.estado === 'pendiente');
-  const runnable = mine.some(isRunnable);
-  const storyboardRunnable = mine.filter((s) => s.spec.tipo === 'imagen' || s.spec.tipo === 'voz').some(isRunnable);
-  const clipsRunnable = mine.filter((s) => s.spec.tipo === 'toma_de_apoyo' || s.spec.tipo === 'avatar').some(isRunnable);
-  const storyboardCost = mine
-    .filter((s) => (s.spec.tipo === 'imagen' || s.spec.tipo === 'voz') && isRunnable(s))
-    .reduce((t, s) => t + s.estimadoUSD, 0);
-  const clipsCost = mine
-    .filter((s) => (s.spec.tipo === 'toma_de_apoyo' || s.spec.tipo === 'avatar') && isRunnable(s))
-    .reduce((t, s) => t + s.estimadoUSD, 0);
-  const hasAnyMediaReady = mine.some((s) => (s.spec.tipo === 'imagen' || s.spec.tipo === 'toma_de_apoyo' || s.spec.tipo === 'avatar') && s.estado === 'lista');
-  const allReady = mine.length > 0 && mine.every((s) => s.estado === 'lista');
-  const untouched = mine.every((s) => s.gastoUSD === 0 && s.estado !== 'generando' && s.estado !== 'lista');
+  const st = productionStats(mine);
+  const { total, spent, pending } = st;
 
   return (
     <div className="space-y-2 rounded-lg border border-line bg-surface px-3 py-2 text-[12px]">
@@ -85,88 +234,19 @@ export function ProductionBar({ dm, production, pulirConClaude }: { dm: DM; prod
         ) : (
           <span className="text-fg-muted">Prepara el presupuesto: imagen inicial y clip de cada escena. No gasta nada.</span>
         )}
-        <div className="ml-auto flex flex-wrap gap-1.5">
-          {(!gen || untouched) && (
-            <button type="button" disabled={!!dm.busy} onClick={() => void produce('preparar')} className="btn-secondary h-7 px-2.5 text-[11.5px]">
-              {busy === 'preparar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-              {gen ? 'Volver a preparar' : 'Preparar presupuesto · $0'}
-            </button>
-          )}
-          {gen && storyboardRunnable && (
-            <button
-              type="button"
-              disabled={!!dm.busy}
-              onClick={() => void produce('generar', { fase: 'storyboard' })}
-              className="btn-secondary h-7 px-2.5 text-[11.5px]"
-              title="Genera primero solo las imágenes iniciales y la locución para revisar el storyboard antes de pagar los clips de video"
-            >
-              {busy === 'generar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <ImageIcon className="h-3 w-3" />}
-              1. Crear Storyboard ({usd(storyboardCost)})
-            </button>
-          )}
-          {gen && hasAnyMediaReady && (
-            <button
-              type="button"
-              onClick={() => setShowAnimatic((v) => !v)}
-              className={`h-7 px-2.5 text-[11.5px] ${showAnimatic ? 'btn-primary' : 'btn-secondary'}`}
-              title="Reproduce en secuencia las imágenes iniciales y clips listos sincronizados con el guion y la voz"
-            >
-              <Eye className="h-3 w-3" /> {showAnimatic ? 'Ocultar Animatic' : 'Previsualizar Storyboard'}
-            </button>
-          )}
-          {gen && clipsRunnable && gen.mapa.length > 1 && (
-            <label
-              className="flex cursor-pointer items-center gap-1 rounded border border-line bg-surface-2 px-2 py-1 text-[11px] text-fg-muted hover:text-fg"
-              title="Como en Buzzy (Paso 11): genera primero el Clip 1, espera a que termine y lanza los Clips 2…N usando un fotograma del Clip 1 como ancla de referencia visual."
-            >
-              <input
-                type="checkbox"
-                checked={anclarAlClip1}
-                onChange={(e) => setAnclarAlClip1(e.target.checked)}
-              />
-              <span>⚓ Anclar al Clip 1</span>
-            </label>
-          )}
-          {gen && clipsRunnable && !storyboardRunnable && (
-            <button
-              type="button"
-              disabled={!!dm.busy}
-              onClick={() => void produce('generar', { fase: 'clips', anclarAlClip1 })}
-              className="btn-primary h-7 px-2.5 text-[11.5px]"
-              title="Anima todas las escenas aprobadas a partir de sus imágenes iniciales"
-            >
-              {busy === 'generar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
-              2. Animar Clips ({usd(clipsCost)})
-            </button>
-          )}
-          {gen && runnable && storyboardRunnable && (
-            <button
-              type="button"
-              disabled={!!dm.busy}
-              onClick={() => void produce('generar', { fase: 'todo', anclarAlClip1 })}
-              className="btn-primary h-7 px-2.5 text-[11.5px]"
-              title="Genera imágenes iniciales, locución y clips de video de una vez"
-            >
-              {busy === 'generar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />} Generar todo
-            </button>
-          )}
-          {gen && allReady && (
-            <button
-              type="button"
-              disabled={!!dm.busy}
-              onClick={() => void produce('montar', { pulirConClaude })}
-              className="btn-primary h-7 px-2.5 text-[11.5px]"
-            >
-              {busy === 'montar' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Film className="h-3 w-3" />}
-              {gen.final ? 'Montar otra vez · $0' : 'Montar video · $0'}
-            </button>
-          )}
-          {gen && (
-            <button type="button" onClick={() => setOpen((o) => !o)} className="btn-secondary h-7 px-2 text-[11.5px]" aria-expanded={open}>
-              Detalle <ChevronDown className={`h-3 w-3 transition-transform ${open ? 'rotate-180' : ''}`} />
-            </button>
-          )}
-        </div>
+        <ProductionActions
+          dm={dm}
+          gen={gen}
+          st={st}
+          busy={busy}
+          pulirConClaude={pulirConClaude}
+          showAnimatic={showAnimatic}
+          setShowAnimatic={setShowAnimatic}
+          anclarAlClip1={anclarAlClip1}
+          setAnclarAlClip1={setAnclarAlClip1}
+          open={open}
+          setOpen={setOpen}
+        />
       </div>
 
       {busy === 'generar' && <p className="text-[11px] text-fg-subtle">Ejecutando las escenas solicitadas en Apimart / ElevenLabs…</p>}
@@ -185,40 +265,7 @@ export function ProductionBar({ dm, production, pulirConClaude }: { dm: DM; prod
 
       {showAnimatic && gen && <AnimaticPlayer production={production} onClose={() => setShowAnimatic(false)} />}
 
-      {open && gen && (
-        <ul className="divide-y divide-line border-t border-line">
-          {mine.map((s) => (
-            <li key={s.id} className="flex items-center gap-2 py-1.5 text-[11.5px]">
-              <span className="min-w-0 flex-1 truncate text-fg">{s.spec.titulo ?? s.spec.tipo}</span>
-              <span className="hidden truncate text-fg-subtle sm:block">{s.detalle}</span>
-              <span className={s.estado === 'fallida' ? 'text-red-700 dark:text-red-400' : 'text-fg-muted'} title={s.error}>
-                {LABEL[s.estado]}
-              </span>
-              {isRunnable(s) && (
-                <button
-                  type="button"
-                  disabled={!!dm.busy}
-                  onClick={() => void produce('generar', { escenaPagoId: s.id })}
-                  className="btn-secondary h-6 px-2 text-[10.5px]"
-                >
-                  Generar
-                </button>
-              )}
-              {(s.estado === 'lista' || s.estado === 'fallida') && (
-                <button
-                  type="button"
-                  disabled={!!dm.busy}
-                  onClick={() => void produce('rehacer_pago', { escenaPagoId: s.id })}
-                  className="btn-secondary h-6 px-2 text-[10.5px]"
-                >
-                  Rehacer
-                </button>
-              )}
-              <span className="w-14 text-right tabular-nums text-fg-muted">{usd(s.gastoUSD > 0 ? s.gastoUSD : s.estimadoUSD)}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {open && gen && <ProductionDetail dm={dm} mine={mine} />}
     </div>
   );
 }

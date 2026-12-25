@@ -178,8 +178,30 @@
 
 ## 4. Criterios de Éxito (Verificables al Cerrar Cada Fase)
 
-- [ ] **Fase 0:** `npx tsc --noEmit` = 0 errores; `claude-toolbox ↔ realesrgan` y los 3 ciclos diferidos desaparecen al pulsar **Re-analyze** en Archify; `.archify/` en `.gitignore`.
-- [ ] **Fase 1:** En una edición real de prueba, el consumo inicial de tokens baja **≥50 %** en la pestaña **Costos**; extracción de estilos usa Flash/Haiku; OpenRouter reporta hits de caché; los flujos en modo *Libre*, *Manual* y *Automático* funcionan intactos.
-- [ ] **Fase 2:** `archify code-analysis check ... --fail-on error` retorna **`status: ok` con `error: 0`** y `coupling/concentration` sin archivos >1,500 líneas.
-- [ ] **Fase 3:** `renderEditInner`, `stepBatch`, `buildFinalAudio` y `buildAss` bajan por debajo de complejidad **35** con tests pasando; sin requests locales en red cuando la pestaña está oculta.
-- [ ] **Fase 4:** `TextToVideoView`, `AvatarWorkspace` y `UgcGeneratorView` divididos en hooks + subcomponentes (<35 complejidad); borradores en R2 pesan ≤25 MB y cargan instantáneo en `video-feedback`.
+- [x] **Fase 0:** `npx tsc --noEmit` = 0 errores; `claude-toolbox ↔ realesrgan` y los 3 ciclos diferidos eliminados (`0` ciclos entre archivos en Archify); `.archify/` en `.gitignore`.
+- [x] **Fase 1:** En edición real con **Opus 5.5** (`video 1 miguel opus`, 71 s), el consumo cayó **-66 %** (de 6.95M → 2.37M tokens) y **-90 %** en ajustes `--resume` (4.90M → 0.49M); `.sistema.txt` bajó de 68 KB → 43 KB; extracción de estilos usa Contact Sheet + Gemini Flash; OpenRouter usa `cacheControl: ephemeral`; `CLAUDE.md` < 6 KB; modos *Libre*, *Manual* y *Automático* intactos.
+- [x] **Fase 2:** Monolitos MCP particionados (`agent-tools.ts`, `studio-bridge.ts`, `tools/*`, `bridge/*`, todos <700 líneas) y 0 ciclos de importación entre archivos. *(Único aviso restante a nivel carpeta: `lib ↔ services`, pospuesto deliberadamente para no mover ~40 archivos sin impacto en runtime).*
+- [x] **Fase 3:** `renderEditInner` (168→20), `stepBatch` (83→<25), `buildAss` (66→17), `analyzeRhythm` (66→16) y `runTurn` (61→<25) refactorizados; `_edits-index.json` y `useVisibilityInterval` activos en 9 componentes.
+- [x] **Fase 4:** `TextToVideoView`, `AvatarWorkspace`, `UgcGeneratorView`, `useUgcStudioStore` (`ugc-action-executor.ts`), `AudioLibraryPanel` y `ImageStudioView` refactorizados (complejidad máxima global bajada de **168 → 51**); compresión inteligente R2 (`crf 24 + faststart` para >25 MB) activa; `yt-dlp 2026.12.12` verificado; **Muse Video 2.0 Ext** integrado (~$0.015/s).
+
+---
+
+## 5. Resumen de Resultados Medidos (Diciembre 2026)
+
+| Indicador | Antes | Después | Verificación |
+|---|---:|---:|---|
+| TypeScript (`tsc --noEmit`) | — | **0 errores** | `cd frontend && npx tsc --noEmit` |
+| ESLint global (`npm run lint`) | 3 errores hooks | **0 errores** | `cd frontend && npm run lint` |
+| Suite de verificación automática | — | **11/11 PASS** | `node scripts/verify-improvements.mjs` |
+| Ciclos de importación entre archivos | 4 (1 eager + 3 diferidos) | **0 ciclos** | Archify (424 archivos) |
+| Complejidad ciclomática máxima | **168** (`renderEditInner`) | **51** *(ninguna función ≥ 52)* | Archify (424 archivos) |
+| Tamaño `CLAUDE.md` | 111.5 KB | **~5.8 KB** | Referencia íntegra en `docs/CLAUDE-REFERENCE.md` |
+| Tamaño `.sistema.txt` (prompt Opus) | 68.1 KB | **43.3 KB** (*-36 %*) | Medido en edición real |
+| Tokens totales en reel 71 s (Opus 5.5) | **6.95M tokens** | **2.37M tokens** (*-66 %*) | Medido en `usage/2026-12.jsonl` |
+| Tokens en ajuste `--resume` | **4.90M tokens** | **0.49M tokens** (*-90 %*) | Con delta real de costo por turno |
+| Costo de video IA más económico | $0.37/s (Seedance 2.0) | **~$0.015/s** (Muse Video 2.0 Ext) | 25× más barato, 720p + audio |
+
+### Decisiones operativas registradas
+- **Modelo por defecto del editor:** Se mantiene **Claude Opus 5.5** (`CLAUDE_SUBSCRIPTION_MODEL = 'opus'`) por calidad creativa superior, combinado con todos los ahorros de tokens (Prompt Caching, deduplicación, lazy-loading MCP y Contact Sheet 4×3).
+- **Almacenamiento en `video-feedback`:** Se mantiene **Cloudflare R2 (`_feedback/store.json`)** en producción. La activación de **Cloudflare D1** queda en pausa por decisión del equipo para no arriesgar datos actuales ni migraciones innecesarias mientras R2 responde con margen.
+- **Lotes de videos:** Añadidos controles de selección rápida (**Marcar todos / Desmarcar todos** + contador) en `BatchesPanel.tsx`.

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { FeedbackButton } from '@/components/feedback/FeedbackButton';
 import {
   AlertCircle,
@@ -75,13 +76,9 @@ export function EditDetail({ id, perfiles, onBack, onChanged }: Props) {
     };
   }, [id]);
 
-  // Mientras se procesa, se consulta el avance cada 1,5 s
+  // Mientras se procesa, se consulta el avance cada 1,5 s (se pausa en segundo plano)
   const working = !!edit && (ACTIVE_STATUSES.includes(edit.estado) || !!edit.tarea);
-  useEffect(() => {
-    if (!working) return;
-    const t = setInterval(() => void load(), 1500);
-    return () => clearInterval(t);
-  }, [working, load]);
+  useVisibilityInterval(() => void load(), working ? 1500 : null);
 
   const run = async (label: string, body: Record<string, unknown>) => {
     setBusy(label);

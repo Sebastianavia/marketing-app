@@ -32,6 +32,8 @@ export interface RenderJob {
     generateAudio?: boolean;
     /** Solo B-roll de Apimart: referencias extra (fotos del avatar) además del fotograma inicial. */
     referenceImageUrls?: string[];
+    /** Audios de referencia para lip-sync / voz (Seedance 2.5 Flash, Muse Video 2.0 Ext). */
+    audioUrls?: string[];
     /** Solo avatar (HeyGen): movimiento y expresividad. */
     motionPrompt?: string;
     expressiveness?: 'low' | 'medium' | 'high';

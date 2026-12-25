@@ -8,7 +8,7 @@ import { getDirectorSkill } from '@/config/director-skills';
 import { formatTime } from '@/lib/director-mode/durations';
 import { sceneRefs, sceneTags, tagKindLabel, tagRefs } from '@/lib/director-mode/mentions';
 import type { DirectorState } from '@/lib/director-mode/types';
-import type { DirectorNode, NodeTone } from './build-graph';
+import type { DirectorNode, DirectorNodeData, NodeTone } from './build-graph';
 import { TYPE_LABEL } from '../ScriptSceneCard';
 import { MentionText, RefThumb, TagChip } from '../refs/ref-common';
 import { ClipPicker, sceneClipEstimate } from '../ClipPicker';
@@ -103,189 +103,234 @@ function Header({ icon, title, right }: { icon?: React.ReactNode; title: string;
 
 const clamp = 'overflow-hidden text-ellipsis [display:-webkit-box] [-webkit-box-orient:vertical]';
 
+type KindData<K extends DirectorNodeData['kind']> = Extract<DirectorNodeData, { kind: K }>;
+
+/** Idea de partida (plantilla, tipo de entrada y texto). */
+function IdeaNode({ data, selected }: { data: KindData<'idea'>; selected: boolean }) {
+    const e = data.d.entrada;
+    const skill = getDirectorSkill(data.d.skill);
+    return (
+      <Shell selected={selected} tone={data.tone}>
+        <Header icon={<FileText className="h-3.5 w-3.5 text-fg-subtle" />} title="Idea" right={<Status tone={data.tone} />} />
+        <p className="mt-1 text-[10.5px] text-fg-subtle">
+          {skill ? `${skill.icono} ${skill.nombre}` : 'Sin plantilla'} · {e.tipo === 'guion' ? 'Guion' : e.tipo === 'idea' ? 'Idea' : 'PDF'}
+          {data.d.confidencial ? ' · confidencial' : ''}
+        </p>
+        {e.pdfNombre && <p className="mt-1 truncate text-[11px] text-fg-muted">📄 {e.pdfNombre}</p>}
+        {e.texto && (
+          <p className={`mt-1.5 text-[11.5px] leading-snug text-fg-muted ${clamp}`} style={{ WebkitLineClamp: 4 }}>
+            {e.texto}
+          </p>
+        )}
+      </Shell>
+    );
+}
+
+/** Dirección: respuestas a las preguntas y ajustes. */
+function DirectionNode({ data, selected }: { data: KindData<'direccion'>; selected: boolean }) {
+    const d = data.d;
+    const a = d.ajustes;
+    const answered = d.preguntas.filter((q) => q.respuesta);
+    return (
+      <Shell selected={selected} tone={data.tone}>
+        <Header icon={<SlidersHorizontal className="h-3.5 w-3.5 text-fg-subtle" />} title="Dirección" right={<Status tone={data.tone} />} />
+        <ul className="mt-1.5 space-y-0.5 text-[11px] text-fg-muted">
+          {answered.length ? (
+            answered.map((q) => (
+              <li key={q.id} className="truncate" title={`${q.pregunta} → ${q.respuesta}`}>
+                · {q.respuesta}
+              </li>
+            ))
+          ) : (
+            <li className="text-fg-subtle">{d.preguntas.length ? 'Preguntas sin responder' : 'Sin preguntas todavía'}</li>
+          )}
+        </ul>
+        <p className="mt-1.5 text-[10.5px] leading-snug text-fg-subtle">
+          {a.formato} · {a.duracionSeg} s · {VOICE_MODES.find((v) => v.id === a.modoVoz)?.label} · {getBrollModel(a.modeloBroll).name}
+          {a.avatarNombre ? ` · «${a.avatarNombre}»` : ''}
+          {d.locucion?.usarComoVoz ? ' · voz: tu locución' : ''}
+        </p>
+      </Shell>
+    );
+}
+
+/** Hueco del guion mientras la IA no lo escribe. */
+function PendingScriptNode({ data, selected }: { data: KindData<'guion-pendiente'>; selected: boolean }) {
+    return (
+      <Shell selected={selected} tone={data.tone}>
+        <Header icon={<Sparkles className="h-3.5 w-3.5 text-fg-subtle" />} title="Guion por escenas" right={<Status tone={data.tone} />} />
+        <p className="mt-1.5 text-[11.5px] text-fg-muted">Las escenas aparecerán aquí cuando la IA escriba el guion.</p>
+      </Shell>
+    );
+}
+
+/** Escena del guion (miniatura o clip, qué se ve, diálogo, audio y referencias). */
+function SceneNode({ data, selected }: { data: KindData<'escena'>; selected: boolean }) {
+    const s = data.scene;
+    return (
+      <Shell selected={selected} tone={data.tone} width={260}>
+        {(data.videoUrl || data.thumbUrl) && (
+          <div className="relative -mx-1 -mt-1 mb-2 overflow-hidden rounded-lg border border-line bg-black">
+            {data.videoUrl ? (
+              <video
+                src={data.videoUrl}
+                muted
+                loop
+                playsInline
+                preload="metadata"
+                onMouseEnter={(ev) => void ev.currentTarget.play().catch(() => undefined)}
+                onMouseLeave={(ev) => ev.currentTarget.pause()}
+                className="h-24 w-full object-cover"
+              />
+            ) : (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={data.thumbUrl} alt={`Escena ${s.orden}`} className="h-24 w-full object-cover" />
+            )}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1 text-[10px] text-white">
+              <span className="font-semibold">TOMA {String(s.orden).padStart(2, '0')}</span>
+              <span className="font-mono">{formatTime(s.inicio)}–{formatTime(s.fin)}</span>
+            </div>
+          </div>
+        )}
+        <Header
+          title={`Escena ${s.orden}`}
+          right={<span className="font-mono text-[10.5px] text-fg-subtle">[{formatTime(s.inicio)}–{formatTime(s.fin)}]</span>}
+        />
+        <div className="mt-1 flex items-center gap-2">
+          <span className="rounded bg-surface-2 px-1.5 py-px text-[10px] text-fg-muted">{TYPE_LABEL[s.tipo]}</span>
+          <Status tone={data.tone} />
+        </div>
+        <p className={`mt-1.5 text-[11px] leading-snug text-fg-muted ${clamp}`} style={{ WebkitLineClamp: 2 }}>
+          {s.queSeVe ? <MentionText text={s.queSeVe} tags={data.d.etiquetas} /> : '—'}
+        </p>
+        {s.dialogo && (
+          <p className={`mt-1 text-[11.5px] leading-snug text-fg ${clamp}`} style={{ WebkitLineClamp: 2 }}>
+            «{s.dialogo}»
+          </p>
+        )}
+        {s.duracionPedidaSeg !== undefined && (
+          <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
+            Pediste {s.duracionPedidaSeg} s → {s.duracionSeg} s por el modelo
+          </p>
+        )}
+        {s.audio && (
+          <p className="mt-1 text-[10px] text-fg-subtle" title="Inicio, fin y diálogo los manda tu locución">
+            🎙️ Sigue tu audio · clip de {s.clipSeg} s{s.clipSeg && s.clipSeg > s.duracionSeg + 0.05 ? `, se recorta a ${s.duracionSeg.toFixed(1)} s` : ''}
+          </p>
+        )}
+        <SceneRefsLine d={data.d} sceneId={s.id} />
+      </Shell>
+    );
+}
+
+/** Prompt de video de una escena. */
+function PromptNode({ data, selected }: { data: KindData<'prompt'>; selected: boolean }) {
+    const s = data.scene;
+    const label = !s.prompt ? (data.tone === 'blocked' ? 'Bloqueado' : 'Sin prompt') : undefined;
+    return (
+      <Shell selected={selected} tone={data.tone}>
+        <Header title={`Prompt ${s.orden}`} right={<Status tone={data.tone} label={label} />} />
+        {s.prompt ? (
+          <>
+            <p className={`mt-1.5 font-mono text-[10.5px] leading-snug text-fg-muted ${clamp}`} style={{ WebkitLineClamp: 4 }}>
+              {s.prompt.texto}
+            </p>
+            <p className="mt-1 text-[10px] text-fg-subtle">
+              {s.prompt.modelo === 'manual' ? 'Editado a mano' : s.prompt.modelo} · $0
+            </p>
+          </>
+        ) : (
+          <p className="mt-1.5 text-[11px] text-fg-subtle">Todavía no hay prompt para esta escena.</p>
+        )}
+      </Shell>
+    );
+}
+
+/** Etiqueta de referencias (@mención) con sus archivos. */
+function TagNode({ data, selected }: { data: KindData<'etiqueta'>; selected: boolean }) {
+    const t = data.tag;
+    const own = tagRefs(data.d, t.id);
+    const k = tagKindLabel(t.tipo);
+    return (
+      <Shell selected={selected} tone={data.tone} width={230} dashed={!t.confirmada && !selected}>
+        <Header title={`${k.icono} ${k.label}`} right={<Status tone={data.tone} label={t.confirmada ? 'Confirmada' : 'Propuesta'} />} />
+        <div className="mt-1.5">
+          <TagChip tag={t} />
+          {t.nombre !== t.mencion && <span className="ml-1.5 text-[11px] text-fg-muted">{t.nombre}</span>}
+        </div>
+        {own.length > 0 && (
+          <div className="mt-1.5 flex gap-1">
+            {own.slice(0, 4).map((r) => (
+              <RefThumb key={r.id} productionId={data.pid} r={r} size={34} />
+            ))}
+            {own.length > 4 && <span className="self-center text-[10px] text-fg-subtle">+{own.length - 4}</span>}
+          </div>
+        )}
+        {t.avatarNombre && <p className="mt-1 truncate text-[10.5px] text-fg-subtle">Avatar «{t.avatarNombre}»</p>}
+        {!own.length && !t.avatarNombre && <p className="mt-1 text-[10.5px] text-fg-subtle">Sin archivos</p>}
+      </Shell>
+    );
+}
+
+/** Locución propia. */
+function VoiceoverNode({ data, selected }: { data: KindData<'locucion'>; selected: boolean }) {
+    const loc = data.d.locucion!;
+    const t = loc.transcripcion;
+    return (
+      <Shell selected={selected} tone={data.tone} width={230}>
+        <Header icon={<AudioLines className="h-3.5 w-3.5 text-fg-subtle" />} title="Tu locución" right={<Status tone={data.tone} label={t ? 'Transcrita' : 'Sin transcribir'} />} />
+        <p className="mt-1.5 text-[11px] text-fg-muted">
+          {Math.round(loc.duracionSeg)} s{t ? ` · ${t.frases.length} frases · ${t.motor === 'gemini' ? 'Gemini (aprox.)' : 'ElevenLabs'}` : ''}
+        </p>
+        <p className="mt-1 text-[10.5px] text-fg-subtle">{loc.usarComoVoz ? 'Es la voz del video ($0 en ElevenLabs)' : 'Solo como referencia'}</p>
+      </Shell>
+    );
+}
+
+/** Referencias sin etiqueta. */
+function LooseRefsNode({ data, selected }: { data: KindData<'sueltas'>; selected: boolean }) {
+    const loose = (data.d.referencias ?? []).filter((r) => !r.etiquetaId && !r.escenaId && r.id !== data.d.locucion?.refId);
+    return (
+      <Shell selected={selected} tone={data.tone} width={230}>
+        <Header icon={<Paperclip className="h-3.5 w-3.5 text-fg-subtle" />} title="Sin etiqueta" right={<span className="text-[10.5px] text-fg-subtle">{loose.length}</span>} />
+        <div className="mt-1.5 flex flex-wrap gap-1">
+          {loose.slice(0, 6).map((r) => (
+            <RefThumb key={r.id} productionId={data.pid} r={r} size={30} />
+          ))}
+        </div>
+        <p className="mt-1 text-[10.5px] text-fg-subtle">Toca para etiquetarlas</p>
+      </Shell>
+    );
+}
+
+/** Etapa que aún no existe. */
+function FutureNode({ data }: { data: KindData<'futuro'> }) {
+    return (
+      <Shell selected={false} tone="future" width={data.compacto ? 150 : 200} dashed>
+        <Header icon={<Lock className="h-3 w-3 text-fg-subtle" />} title={data.titulo} />
+        <p className="mt-1 text-[10px] text-fg-subtle">Próximamente · Fase {data.fase}</p>
+      </Shell>
+    );
+}
+
 function DirectorNodeView({ data, selected }: NodeProps<DirectorNode>) {
   switch (data.kind) {
-    case 'idea': {
-      const e = data.d.entrada;
-      const skill = getDirectorSkill(data.d.skill);
-      return (
-        <Shell selected={selected} tone={data.tone}>
-          <Header icon={<FileText className="h-3.5 w-3.5 text-fg-subtle" />} title="Idea" right={<Status tone={data.tone} />} />
-          <p className="mt-1 text-[10.5px] text-fg-subtle">
-            {skill ? `${skill.icono} ${skill.nombre}` : 'Sin plantilla'} · {e.tipo === 'guion' ? 'Guion' : e.tipo === 'idea' ? 'Idea' : 'PDF'}
-            {data.d.confidencial ? ' · confidencial' : ''}
-          </p>
-          {e.pdfNombre && <p className="mt-1 truncate text-[11px] text-fg-muted">📄 {e.pdfNombre}</p>}
-          {e.texto && (
-            <p className={`mt-1.5 text-[11.5px] leading-snug text-fg-muted ${clamp}`} style={{ WebkitLineClamp: 4 }}>
-              {e.texto}
-            </p>
-          )}
-        </Shell>
-      );
-    }
-    case 'direccion': {
-      const d = data.d;
-      const a = d.ajustes;
-      const answered = d.preguntas.filter((q) => q.respuesta);
-      return (
-        <Shell selected={selected} tone={data.tone}>
-          <Header icon={<SlidersHorizontal className="h-3.5 w-3.5 text-fg-subtle" />} title="Dirección" right={<Status tone={data.tone} />} />
-          <ul className="mt-1.5 space-y-0.5 text-[11px] text-fg-muted">
-            {answered.length ? (
-              answered.map((q) => (
-                <li key={q.id} className="truncate" title={`${q.pregunta} → ${q.respuesta}`}>
-                  · {q.respuesta}
-                </li>
-              ))
-            ) : (
-              <li className="text-fg-subtle">{d.preguntas.length ? 'Preguntas sin responder' : 'Sin preguntas todavía'}</li>
-            )}
-          </ul>
-          <p className="mt-1.5 text-[10.5px] leading-snug text-fg-subtle">
-            {a.formato} · {a.duracionSeg} s · {VOICE_MODES.find((v) => v.id === a.modoVoz)?.label} · {getBrollModel(a.modeloBroll).name}
-            {a.avatarNombre ? ` · «${a.avatarNombre}»` : ''}
-            {d.locucion?.usarComoVoz ? ' · voz: tu locución' : ''}
-          </p>
-        </Shell>
-      );
-    }
+    case 'idea':
+      return <IdeaNode data={data} selected={selected} />;
+    case 'direccion':
+      return <DirectionNode data={data} selected={selected} />;
     case 'guion-pendiente':
-      return (
-        <Shell selected={selected} tone={data.tone}>
-          <Header icon={<Sparkles className="h-3.5 w-3.5 text-fg-subtle" />} title="Guion por escenas" right={<Status tone={data.tone} />} />
-          <p className="mt-1.5 text-[11.5px] text-fg-muted">Las escenas aparecerán aquí cuando la IA escriba el guion.</p>
-        </Shell>
-      );
-    case 'escena': {
-      const s = data.scene;
-      return (
-        <Shell selected={selected} tone={data.tone} width={260}>
-          {(data.videoUrl || data.thumbUrl) && (
-            <div className="relative -mx-1 -mt-1 mb-2 overflow-hidden rounded-lg border border-line bg-black">
-              {data.videoUrl ? (
-                <video
-                  src={data.videoUrl}
-                  muted
-                  loop
-                  playsInline
-                  preload="metadata"
-                  onMouseEnter={(ev) => void ev.currentTarget.play().catch(() => undefined)}
-                  onMouseLeave={(ev) => ev.currentTarget.pause()}
-                  className="h-24 w-full object-cover"
-                />
-              ) : (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={data.thumbUrl} alt={`Escena ${s.orden}`} className="h-24 w-full object-cover" />
-              )}
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1 text-[10px] text-white">
-                <span className="font-semibold">TOMA {String(s.orden).padStart(2, '0')}</span>
-                <span className="font-mono">{formatTime(s.inicio)}–{formatTime(s.fin)}</span>
-              </div>
-            </div>
-          )}
-          <Header
-            title={`Escena ${s.orden}`}
-            right={<span className="font-mono text-[10.5px] text-fg-subtle">[{formatTime(s.inicio)}–{formatTime(s.fin)}]</span>}
-          />
-          <div className="mt-1 flex items-center gap-2">
-            <span className="rounded bg-surface-2 px-1.5 py-px text-[10px] text-fg-muted">{TYPE_LABEL[s.tipo]}</span>
-            <Status tone={data.tone} />
-          </div>
-          <p className={`mt-1.5 text-[11px] leading-snug text-fg-muted ${clamp}`} style={{ WebkitLineClamp: 2 }}>
-            {s.queSeVe ? <MentionText text={s.queSeVe} tags={data.d.etiquetas} /> : '—'}
-          </p>
-          {s.dialogo && (
-            <p className={`mt-1 text-[11.5px] leading-snug text-fg ${clamp}`} style={{ WebkitLineClamp: 2 }}>
-              «{s.dialogo}»
-            </p>
-          )}
-          {s.duracionPedidaSeg !== undefined && (
-            <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
-              Pediste {s.duracionPedidaSeg} s → {s.duracionSeg} s por el modelo
-            </p>
-          )}
-          {s.audio && (
-            <p className="mt-1 text-[10px] text-fg-subtle" title="Inicio, fin y diálogo los manda tu locución">
-              🎙️ Sigue tu audio · clip de {s.clipSeg} s{s.clipSeg && s.clipSeg > s.duracionSeg + 0.05 ? `, se recorta a ${s.duracionSeg.toFixed(1)} s` : ''}
-            </p>
-          )}
-          <SceneRefsLine d={data.d} sceneId={s.id} />
-        </Shell>
-      );
-    }
-    case 'prompt': {
-      const s = data.scene;
-      const label = !s.prompt ? (data.tone === 'blocked' ? 'Bloqueado' : 'Sin prompt') : undefined;
-      return (
-        <Shell selected={selected} tone={data.tone}>
-          <Header title={`Prompt ${s.orden}`} right={<Status tone={data.tone} label={label} />} />
-          {s.prompt ? (
-            <>
-              <p className={`mt-1.5 font-mono text-[10.5px] leading-snug text-fg-muted ${clamp}`} style={{ WebkitLineClamp: 4 }}>
-                {s.prompt.texto}
-              </p>
-              <p className="mt-1 text-[10px] text-fg-subtle">
-                {s.prompt.modelo === 'manual' ? 'Editado a mano' : s.prompt.modelo} · $0
-              </p>
-            </>
-          ) : (
-            <p className="mt-1.5 text-[11px] text-fg-subtle">Todavía no hay prompt para esta escena.</p>
-          )}
-        </Shell>
-      );
-    }
-    case 'etiqueta': {
-      const t = data.tag;
-      const own = tagRefs(data.d, t.id);
-      const k = tagKindLabel(t.tipo);
-      return (
-        <Shell selected={selected} tone={data.tone} width={230} dashed={!t.confirmada && !selected}>
-          <Header title={`${k.icono} ${k.label}`} right={<Status tone={data.tone} label={t.confirmada ? 'Confirmada' : 'Propuesta'} />} />
-          <div className="mt-1.5">
-            <TagChip tag={t} />
-            {t.nombre !== t.mencion && <span className="ml-1.5 text-[11px] text-fg-muted">{t.nombre}</span>}
-          </div>
-          {own.length > 0 && (
-            <div className="mt-1.5 flex gap-1">
-              {own.slice(0, 4).map((r) => (
-                <RefThumb key={r.id} productionId={data.pid} r={r} size={34} />
-              ))}
-              {own.length > 4 && <span className="self-center text-[10px] text-fg-subtle">+{own.length - 4}</span>}
-            </div>
-          )}
-          {t.avatarNombre && <p className="mt-1 truncate text-[10.5px] text-fg-subtle">Avatar «{t.avatarNombre}»</p>}
-          {!own.length && !t.avatarNombre && <p className="mt-1 text-[10.5px] text-fg-subtle">Sin archivos</p>}
-        </Shell>
-      );
-    }
-    case 'locucion': {
-      const loc = data.d.locucion!;
-      const t = loc.transcripcion;
-      return (
-        <Shell selected={selected} tone={data.tone} width={230}>
-          <Header icon={<AudioLines className="h-3.5 w-3.5 text-fg-subtle" />} title="Tu locución" right={<Status tone={data.tone} label={t ? 'Transcrita' : 'Sin transcribir'} />} />
-          <p className="mt-1.5 text-[11px] text-fg-muted">
-            {Math.round(loc.duracionSeg)} s{t ? ` · ${t.frases.length} frases · ${t.motor === 'gemini' ? 'Gemini (aprox.)' : 'ElevenLabs'}` : ''}
-          </p>
-          <p className="mt-1 text-[10.5px] text-fg-subtle">{loc.usarComoVoz ? 'Es la voz del video ($0 en ElevenLabs)' : 'Solo como referencia'}</p>
-        </Shell>
-      );
-    }
-    case 'sueltas': {
-      const loose = (data.d.referencias ?? []).filter((r) => !r.etiquetaId && !r.escenaId && r.id !== data.d.locucion?.refId);
-      return (
-        <Shell selected={selected} tone={data.tone} width={230}>
-          <Header icon={<Paperclip className="h-3.5 w-3.5 text-fg-subtle" />} title="Sin etiqueta" right={<span className="text-[10.5px] text-fg-subtle">{loose.length}</span>} />
-          <div className="mt-1.5 flex flex-wrap gap-1">
-            {loose.slice(0, 6).map((r) => (
-              <RefThumb key={r.id} productionId={data.pid} r={r} size={30} />
-            ))}
-          </div>
-          <p className="mt-1 text-[10.5px] text-fg-subtle">Toca para etiquetarlas</p>
-        </Shell>
-      );
-    }
+      return <PendingScriptNode data={data} selected={selected} />;
+    case 'escena':
+      return <SceneNode data={data} selected={selected} />;
+    case 'prompt':
+      return <PromptNode data={data} selected={selected} />;
+    case 'etiqueta':
+      return <TagNode data={data} selected={selected} />;
+    case 'locucion':
+      return <VoiceoverNode data={data} selected={selected} />;
+    case 'sueltas':
+      return <LooseRefsNode data={data} selected={selected} />;
     case 'produccion':
       return <ProductionNodeView data={data} />;
     case 'imagen-config':
@@ -293,12 +338,7 @@ function DirectorNodeView({ data, selected }: NodeProps<DirectorNode>) {
     case 'clip-config':
       return <ClipConfigNode d={data.d} sceneId={data.scene.id} />;
     case 'futuro':
-      return (
-        <Shell selected={false} tone="future" width={data.compacto ? 150 : 200} dashed>
-          <Header icon={<Lock className="h-3 w-3 text-fg-subtle" />} title={data.titulo} />
-          <p className="mt-1 text-[10px] text-fg-subtle">Próximamente · Fase {data.fase}</p>
-        </Shell>
-      );
+      return <FutureNode data={data} />;
   }
 }
 

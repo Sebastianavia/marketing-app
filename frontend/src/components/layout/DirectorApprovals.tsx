@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useVisibilityInterval } from '@/hooks/useVisibilityInterval';
 import { Clapperboard, Check, X, Loader2 } from 'lucide-react';
 
 interface PendingScene {
@@ -62,12 +63,9 @@ export function DirectorApprovals() {
 
   useEffect(() => {
     const first = setTimeout(() => void load(), 0);
-    const timer = setInterval(() => void load(), POLL_MS);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
+    return () => clearTimeout(first);
   }, [load]);
+  useVisibilityInterval(() => void load(), POLL_MS);
 
   useEffect(() => {
     if (!open) return;
