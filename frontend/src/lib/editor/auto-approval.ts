@@ -94,11 +94,24 @@ export function decideAutoApproval(
 }
 
 // Lotes lanzan varios turnos a la vez: las decisiones se hacen en fila para no pasarse del presupuesto.
-let queue: Promise<unknown> = Promise.resolve();
+// En globalThis: en desarrollo las rutas y el runner pueden cargar copias distintas de este módulo.
+const g = globalThis as unknown as { __luloAutoApproval?: { queue: Promise<unknown> } };
+const state = (g.__luloAutoApproval ??= { queue: Promise.resolve() });
 function serialized<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn);
-  queue = run.catch(() => undefined);
+  const run = state.queue.then(fn, fn);
+  state.queue = run.catch(() => undefined);
   return run;
+}
+
+/**
+ * Un lote creado SIN «gastos de IA» nunca aprueba solo (antes eso solo lo impedía el prompt).
+ * Lee el archivo del lote directamente para no importar `batch.ts` (que ya importa `paid.ts`).
+ * Ante cualquier duda (no existe, no se puede leer) → no.
+ */
+export async function batchAllowsSpending(loteId: string): Promise<boolean> {
+  if (!/^[\w-]{1,80}$/.test(loteId)) return false;
+  const b = await readJson<{ gastosIA?: boolean } | null>(path.join(/*turbopackIgnore: true*/ await ensureDataDir(), 'lotes', `${loteId}.json`), null);
+  return b?.gastosIA === true;
 }
 
 /**

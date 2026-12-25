@@ -13,7 +13,7 @@ import { directedProfile } from './direction';
 import { normalizeProfile } from './profile-store';
 import { renderCopy } from './outputs';
 import { getEdit, updateEdit, logActivity } from './edit-store';
-import { tryAutoApprove } from './auto-approval';
+import { batchAllowsSpending, tryAutoApprove } from './auto-approval';
 import type { SubWord } from './timeline';
 import type { EditProject } from './types';
 
@@ -58,8 +58,11 @@ export class PaidError extends Error {
 export async function requestApproval(editId: string, concepto: string, montoUSD: number): Promise<EditApproval & { motivoPendiente?: string }> {
   const now = new Date().toISOString();
   const ap: EditApproval = { id: `ap${randomUUID().slice(0, 8)}`, concepto, montoUSD: Number(montoUSD.toFixed(4)), usadoUSD: 0, estado: 'pendiente', pedida: now };
-  await getEdit(editId); // falla antes de reservar presupuesto si la edición no existe
-  const auto = await tryAutoApprove(editId, ap.id, concepto, ap.montoUSD);
+  const edit = await getEdit(editId); // falla antes de reservar presupuesto si la edición no existe
+  const auto =
+    edit.loteId && !(await batchAllowsSpending(edit.loteId))
+      ? ({ aprobada: false, motivo: 'Este lote no admite gastos de IA.' } as const)
+      : await tryAutoApprove(editId, ap.id, concepto, ap.montoUSD);
   if (auto.aprobada) Object.assign(ap, { estado: 'aprobada', resuelta: now, automatica: true });
   await updateEdit(editId, (p) => {
     p.aprobaciones = [...(p.aprobaciones ?? []).filter((x) => x.estado !== 'pendiente'), ap];
