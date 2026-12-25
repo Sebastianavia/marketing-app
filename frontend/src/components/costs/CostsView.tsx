@@ -14,6 +14,7 @@ import {
   type UsageGroupInfo,
   type UsageRowWithGroup,
 } from '@/lib/usage/usage-stats';
+import { AutoApproveCard, type AutoApproveInfo } from './AutoApproveCard';
 import { KpiCards } from './KpiCards';
 import { DailySpendChart } from './DailySpendChart';
 import { SpendBreakdown } from './SpendBreakdown';
@@ -36,6 +37,7 @@ interface UsageResponse {
   person: string;
   todayUSD: number;
   dailyLimitUSD: number;
+  autoApprove?: AutoApproveInfo;
   dataDir: string;
   generatedAt: string;
 }
@@ -80,7 +82,7 @@ export function CostsView() {
   const daily = useMemo(() => dailySpend(rows, currentMonth), [rows, currentMonth]);
   const limit = data?.dailyLimitUSD ?? 0;
 
-  const saveProfile = async (patch: { personName?: string; dailyLimitUSD?: number }) => {
+  const saveProfile = async (patch: { personName?: string; dailyLimitUSD?: number; autoApproveDailyUSD?: number; autoApproveMaxUSD?: number }) => {
     const res = await fetch('/api/settings/profile', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -187,6 +189,8 @@ export function CostsView() {
           <h2 className="font-display text-[19px] leading-snug text-fg">{headline(summary)}</h2>
 
           <KpiCards summary={summary} todayUSD={data.todayUSD} limitUSD={limit} onSaveLimit={(v) => saveProfile({ dailyLimitUSD: v })} />
+
+          {data.autoApprove && <AutoApproveCard info={data.autoApprove} limitUSD={limit} onSave={saveProfile} />}
 
           <DailySpendChart
             days={daily.days}

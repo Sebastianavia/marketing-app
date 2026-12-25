@@ -101,11 +101,23 @@ const puntuarBorrador = tool({
 
 const pedirAprobacion = tool({
   name: 'pedir_aprobacion',
-  description: 'Pide aprobación de gasto (imágenes, avatar, clips IA, clonación, voz, UGC, doblaje). Estima primero con `*_costo`, pide el total y termina el turno.',
+  description:
+    'Pide aprobación de gasto (imágenes, avatar, clips IA, clonación, voz, UGC, doblaje). Estima primero con `*_costo` y pide el total. Si vuelve `estado: "aprobada"` (aprobación automática por presupuesto diario), sigue en este mismo turno con ese aprobacionId; si vuelve `pendiente`, termina el turno y espera la decisión.',
   schema: z.object({ concepto: z.string().min(3).max(200), montoUSD: z.number().positive().max(20) }),
   run: async (editId, input) => {
     const ap = await requestApproval(editId, input.concepto, input.montoUSD);
-    return { aprobacionId: ap.id, nota: 'Tarjeta mostrada en la app. Termina tu turno y espera la decisión.' };
+    if (ap.estado === 'aprobada') {
+      return {
+        aprobacionId: ap.id,
+        estado: 'aprobada',
+        nota: `Aprobada automáticamente por el presupuesto diario de la persona ($${ap.montoUSD.toFixed(2)} + 10 % de margen). Sigue ahora mismo con lo que ibas a hacer usando este aprobacionId; no termines el turno.`,
+      };
+    }
+    return {
+      aprobacionId: ap.id,
+      estado: 'pendiente',
+      nota: `Tarjeta mostrada en la app${ap.motivoPendiente && !ap.motivoPendiente.includes('apagada') ? ` (no se aprobó sola: ${ap.motivoPendiente.replace(/\.$/, '')})` : ''}. Termina tu turno y espera la decisión.`,
+    };
   },
 });
 

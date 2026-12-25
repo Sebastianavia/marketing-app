@@ -10,6 +10,10 @@ export interface AppSettings {
   personName?: string;
   /** Límite de gasto diario en USD (0 o vacío = sin límite). */
   dailyLimitUSD?: number;
+  /** Presupuesto diario para que los gastos que pide Claude en el editor se aprueben solos (0 o vacío = apagado). */
+  autoApproveDailyUSD?: number;
+  /** Tope por pedido de la aprobación automática (0 o vacío = sin tope por pedido). */
+  autoApproveMaxUSD?: number;
   /** Quién maneja guiones y escenas: gratis (Gemini) o Claude. */
   orchestrator?: 'free' | 'claude-subscription' | 'claude-apikey' | 'claude-cheap' | 'claude-quality';
   /** Modelo de Claude Code: opus, sonnet, haiku. */

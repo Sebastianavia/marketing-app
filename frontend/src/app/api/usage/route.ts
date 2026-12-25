@@ -5,6 +5,7 @@ import { prevMonthOf } from '@/lib/usage/usage-stats';
 import { getPersonName, getSettings } from '@/lib/data/settings';
 import { getDataDir } from '@/lib/data/data-dir';
 import { errorMessage } from '@/lib/errors';
+import { autoApprovalConfig, autoApprovedToday } from '@/lib/editor/auto-approval';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -42,6 +43,7 @@ export async function GET(req: NextRequest) {
       person,
       todayUSD,
       dailyLimitUSD: settings.dailyLimitUSD ?? 0,
+      autoApprove: { ...autoApprovalConfig(settings), ...(await autoApprovedToday()) },
       dataDir: getDataDir(),
       generatedAt: new Date().toISOString(),
     });

@@ -22,6 +22,8 @@ export async function GET() {
   return NextResponse.json({
     personName: await getPersonName(),
     dailyLimitUSD: settings.dailyLimitUSD ?? 0,
+    autoApproveDailyUSD: settings.autoApproveDailyUSD ?? 0,
+    autoApproveMaxUSD: settings.autoApproveMaxUSD ?? 0,
     orchestrator: settings.orchestrator ?? DEFAULT_ORCHESTRATOR,
     claudeModel: settings.claudeModel ?? CLAUDE_SUBSCRIPTION_MODEL,
     claudeEffort: settings.claudeEffort ?? CLAUDE_DEFAULT_EFFORT,
@@ -29,9 +31,9 @@ export async function GET() {
 }
 
 /**
- * Cambia nombre, límite diario, orquestador, modelo o esfuerzo de Claude.
+ * Cambia nombre, límite diario, aprobación automática del editor, orquestador, modelo o esfuerzo de Claude.
  * Solo desde la ventana de la app (igual que aprobar gastos):
- * el límite diario y el modo de IA deciden cuánto se puede gastar, así que el Director no debe tocarlos.
+ * el límite diario, la aprobación automática y el modo de IA deciden cuánto se puede gastar, así que el Director no debe tocarlos.
  */
 export async function PUT(req: NextRequest) {
   try {
@@ -47,6 +49,8 @@ export async function PUT(req: NextRequest) {
     const patch: {
       personName?: string;
       dailyLimitUSD?: number;
+      autoApproveDailyUSD?: number;
+      autoApproveMaxUSD?: number;
       orchestrator?: OrchestratorMode;
       claudeModel?: ClaudeModelTier;
       claudeEffort?: ClaudeEffortLevel;
@@ -62,6 +66,17 @@ export async function PUT(req: NextRequest) {
         return NextResponse.json({ error: 'El límite diario debe ser un número mayor o igual a 0.' }, { status: 400 });
       }
       patch.dailyLimitUSD = Math.round(limit * 100) / 100;
+    }
+    for (const [key, label] of [
+      ['autoApproveDailyUSD', 'El presupuesto de aprobación automática'],
+      ['autoApproveMaxUSD', 'El tope por pedido'],
+    ] as const) {
+      if (body[key] === undefined) continue;
+      const v = Number(body[key]);
+      if (!Number.isFinite(v) || v < 0 || v > 1000) {
+        return NextResponse.json({ error: `${label} debe ser un número entre 0 y 1000.` }, { status: 400 });
+      }
+      patch[key] = Math.round(v * 100) / 100;
     }
     if (body.orchestrator !== undefined) {
       if (!isOrchestratorMode(body.orchestrator)) {
@@ -85,6 +100,8 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({
       personName: next.personName,
       dailyLimitUSD: next.dailyLimitUSD ?? 0,
+      autoApproveDailyUSD: next.autoApproveDailyUSD ?? 0,
+      autoApproveMaxUSD: next.autoApproveMaxUSD ?? 0,
       orchestrator: next.orchestrator ?? DEFAULT_ORCHESTRATOR,
       claudeModel: next.claudeModel ?? CLAUDE_SUBSCRIPTION_MODEL,
       claudeEffort: next.claudeEffort ?? CLAUDE_DEFAULT_EFFORT,

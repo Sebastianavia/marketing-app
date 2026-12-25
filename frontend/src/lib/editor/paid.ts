@@ -13,6 +13,7 @@ import { directedProfile } from './direction';
 import { normalizeProfile } from './profile-store';
 import { renderCopy } from './outputs';
 import { getEdit, updateEdit, logActivity } from './edit-store';
+import { tryAutoApprove } from './auto-approval';
 import type { SubWord } from './timeline';
 import type { EditProject } from './types';
 
@@ -31,6 +32,8 @@ export interface EditApproval {
   estado: 'pendiente' | 'aprobada' | 'rechazada';
   pedida: string;
   resuelta?: string;
+  /** Aprobada sola por el presupuesto diario de aprobación automática (Costos). */
+  automatica?: boolean;
 }
 
 /** Mensaje para Claude cuando la persona decide (lo usan la pantalla de la edición y los lotes). */
@@ -48,13 +51,26 @@ export class PaidError extends Error {
   }
 }
 
-export async function requestApproval(editId: string, concepto: string, montoUSD: number): Promise<EditApproval> {
-  const ap: EditApproval = { id: `ap${randomUUID().slice(0, 8)}`, concepto, montoUSD: Number(montoUSD.toFixed(4)), usadoUSD: 0, estado: 'pendiente', pedida: new Date().toISOString() };
+/**
+ * Claude pide un gasto. Si cabe en el presupuesto de aprobación automática (Costos), queda aprobado
+ * al momento; si no, queda pendiente y la persona decide en la app.
+ */
+export async function requestApproval(editId: string, concepto: string, montoUSD: number): Promise<EditApproval & { motivoPendiente?: string }> {
+  const now = new Date().toISOString();
+  const ap: EditApproval = { id: `ap${randomUUID().slice(0, 8)}`, concepto, montoUSD: Number(montoUSD.toFixed(4)), usadoUSD: 0, estado: 'pendiente', pedida: now };
+  await getEdit(editId); // falla antes de reservar presupuesto si la edición no existe
+  const auto = await tryAutoApprove(editId, ap.id, concepto, ap.montoUSD);
+  if (auto.aprobada) Object.assign(ap, { estado: 'aprobada', resuelta: now, automatica: true });
   await updateEdit(editId, (p) => {
     p.aprobaciones = [...(p.aprobaciones ?? []).filter((x) => x.estado !== 'pendiente'), ap];
-    logActivity(p, `Claude pide aprobar $${ap.montoUSD.toFixed(2)}: ${concepto}.`);
+    logActivity(
+      p,
+      auto.aprobada
+        ? `Gasto de $${ap.montoUSD.toFixed(2)} aprobado automáticamente (presupuesto diario): ${concepto}.`
+        : `Claude pide aprobar $${ap.montoUSD.toFixed(2)}: ${concepto}.`
+    );
   });
-  return ap;
+  return auto.aprobada ? ap : { ...ap, motivoPendiente: auto.motivo };
 }
 
 /** Comprueba que la aprobación existe, está aprobada y tiene saldo suficiente (con 10 % de margen), sin descontar todavía. */

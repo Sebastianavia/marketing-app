@@ -543,7 +543,7 @@ const UNATTENDED_FREE = `MODO LOTE (sin nadie mirando, probablemente de noche):
 
 const UNATTENDED_PAID = `MODO LOTE (la persona revisa la lista de lotes de vez en cuando):
 - No hagas preguntas ni esperes respuesta: decide tú con criterio y anota en tu respuesta final lo que habrías preguntado.
-- Este lote SÍ admite gastos de IA (clips, imágenes, avatar, voces, edición con IA…), siempre con aprobación: si el pedido o el video lo necesitan, calcula el costo TOTAL de todo lo que vas a generar con las herramientas *_costo, pídelo UNA vez con pedir_aprobacion (concepto claro y monto total) y TERMINA tu turno explicando en pocas líneas qué vas a generar y para qué. La persona lo aprueba o rechaza en la lista de lotes y entonces recibirás el aprobacionId (o la negativa) y seguirás con la edición completa.
+- Este lote SÍ admite gastos de IA (clips, imágenes, avatar, voces, edición con IA…), siempre con aprobación: si el pedido o el video lo necesitan, calcula el costo TOTAL de todo lo que vas a generar con las herramientas *_costo, pídelo UNA vez con pedir_aprobacion (concepto claro y monto total). Si vuelve aprobada (aprobación automática por presupuesto diario), sigue en este mismo turno con ese aprobacionId. Si vuelve pendiente, TERMINA tu turno explicando en pocas líneas qué vas a generar y para qué: la persona lo aprueba o rechaza en la lista de lotes y entonces recibirás el aprobacionId (o la negativa) y seguirás con la edición completa.
 - Si no hace falta gastar, no pidas nada: haz la edición con lo gratis.
 - Cuando tengas lo aprobado, termina el pedido completo en ese turno: genera, integra, renderiza, revisa y corrige.
 - Sé eficiente: el cupo de Claude se comparte con otros videos del lote.`;

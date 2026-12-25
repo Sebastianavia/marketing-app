@@ -36,6 +36,7 @@ node .agents/skills/archify/bin/archify.mjs code-analysis check . --config .arch
 
 ## 3. Reglas de Arquitectura y Seguridad (No negociables)
 1. **Aprobación obligatoria de gastos IA:** ninguna herramienta de pago (Runway, Muse, Seedance, ElevenLabs, Apimart, Avatar, UGC, Doblaje) se ejecuta sin aprobación explícita del usuario validada por `assertAppUiRequest` (`lib/director/local-guard.ts`).
+   - **Excepción configurada por la persona — aprobación automática del editor** (`lib/editor/auto-approval.ts`): en **Costos** la persona puede fijar un presupuesto diario (y opcionalmente un tope por pedido) con el que los `pedir_aprobacion` de Edición de video y Lotes se aprueban solos (monto + 10 % de margen; el límite diario sigue mandando). Apagada por defecto (0); solo se cambia desde la ventana de la app (`/api/settings/profile`, protegida con `assertAppUiRequest`), nunca desde Claude/MCP. Cada aprobación automática queda marcada (`automatica: true`) y anotada en `<dataDir>/aprobaciones-automaticas.json`. Lo que no cabe sigue esperando a la persona. Director Mode y Estudio Claude no la usan.
 2. **Eficiencia y aislamiento de agentes Claude Code (`lib/ai/claude-code/agent-runner.ts`):**
    - `ENABLE_TOOL_SEARCH=auto` para carga perezosa de herramientas MCP, descripciones MCP compactas y catálogos no duplicados.
    - `--max-turns` y *circuit breaker* de 3 errores consecutivos iguales para proteger el cupo.

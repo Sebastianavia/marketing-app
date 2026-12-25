@@ -197,6 +197,22 @@ export function EditDetail({ id, perfiles, onBack, onChanged }: Props) {
         </div>
       ))}
 
+      {(edit.aprobaciones ?? []).some((x) => x.automatica) && (
+        <div className="rounded-xl border border-line bg-surface-2 px-4 py-2.5 text-[12px] text-fg-muted">
+          <p className="font-medium text-fg">Gastos aprobados automáticamente (presupuesto diario de Costos)</p>
+          <ul className="mt-1 space-y-0.5">
+            {(edit.aprobaciones ?? [])
+              .filter((x) => x.automatica)
+              .slice(-5)
+              .map((ap) => (
+                <li key={ap.id} className="tabular-nums">
+                  ${ap.montoUSD.toFixed(2)} · {ap.concepto} · usado ${ap.usadoUSD.toFixed(2)}
+                </li>
+              ))}
+          </ul>
+        </div>
+      )}
+
       {/* Con borrador: video a la izquierda y chat de Claude a la derecha; acciones y calidad debajo */}
       {showDraft && showChat && (
         <div className="grid gap-5 lg:grid-cols-[minmax(260px,340px)_minmax(0,1fr)]">
