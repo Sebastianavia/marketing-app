@@ -6,6 +6,7 @@ import { errorMessage } from '@/lib/errors';
 import { isInside } from '@/lib/fs/inside';
 import { getStorageBasePath } from '@/lib/storage/project-storage';
 import { getMaterialFolder, getTaggedMaterialFolders } from '@/lib/material/material';
+import { probeMedia, runFfmpeg } from '@/lib/video/ffmpeg';
 import { getEdit, updateEdit } from '../edit-store';
 import { PaidError, assertDailyLimit, checkApprovalBalance, spendApproval } from '../paid';
 import type { EditProject } from '../types';
@@ -75,6 +76,61 @@ export async function fileToDataUrl(file: string): Promise<string> {
   const pic = await photoForUpload(file);
   const mime = pic.name.toLowerCase().endsWith('.png') ? 'png' : pic.name.toLowerCase().endsWith('.webp') ? 'webp' : 'jpeg';
   return `data:image/${mime};base64,${pic.buffer.toString('base64')}`;
+}
+
+export async function prepareVoiceAudioForUpload(
+  p: EditProject,
+  srcPath: string,
+  opts: { desde?: number; hasta?: number; minSec?: number; maxSec?: number } = {}
+): Promise<{ path: string; durationSec: number; temp: boolean }> {
+  const minSec = opts.minSec ?? 2;
+  const maxSec = opts.maxSec ?? 30;
+  const total = (await probeMedia(srcPath).catch(() => null))?.duration ?? 0;
+  if (!total) throw new BridgeToolError(`No pude leer el audio de «${path.basename(srcPath)}».`);
+
+  const start = Math.max(0, opts.desde ?? 0);
+  const rawEnd = opts.hasta !== undefined ? Math.min(total, opts.hasta) : total;
+  const dur = Math.min(maxSec, rawEnd - start);
+  if (dur < minSec - 0.05) {
+    throw new BridgeToolError(`El audio dura ${Math.max(0, rawEnd - start).toFixed(1)} s y este modelo exige al menos ${minSec} s (máx. ${maxSec} s).`);
+  }
+
+  const ext = path.extname(srcPath).toLowerCase();
+  const stat = await fs.stat(srcPath);
+  const needsConvert =
+    !['.mp3', '.wav'].includes(ext) ||
+    start > 0.01 ||
+    rawEnd < total - 0.01 ||
+    rawEnd - start > maxSec + 0.05 ||
+    stat.size > 14 * 1024 * 1024;
+
+  if (!needsConvert) {
+    return { path: srcPath, durationSec: dur, temp: false };
+  }
+
+  const out = path.join(/*turbopackIgnore: true*/ p.carpeta, 'claude', `voz-sync-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mp3`);
+  await fs.mkdir(path.dirname(out), { recursive: true });
+  await runFfmpeg([
+    '-y',
+    '-ss',
+    start.toFixed(3),
+    '-i',
+    srcPath,
+    '-t',
+    dur.toFixed(3),
+    '-vn',
+    '-ac',
+    '1',
+    '-ar',
+    '44100',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    '128k',
+    out,
+  ]);
+  const realDur = (await probeMedia(out).catch(() => null))?.duration ?? dur;
+  return { path: out, durationSec: realDur, temp: true };
 }
 
 export async function copyIntoClaude(p: EditProject, src: string, filename: string): Promise<string> {

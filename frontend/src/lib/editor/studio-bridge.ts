@@ -39,6 +39,7 @@ import {
   copyIntoClaude,
   fileToDataUrl,
   photoForUpload,
+  prepareVoiceAudioForUpload,
   resolveEditFile,
   sleep,
   verifyBeforeSpend,
@@ -442,28 +443,58 @@ const clipIaCosto = tool({
 const clipIaGenerar = tool({
   name: 'clip_ia_generar',
   description:
-    'Genera un clip de video IA (texto→video o imagen→video con `imagenInicial`/`avatarId`/`referencias`) en `claude/`. Para cara exacta crea primero el fotograma con `imagen_crear`. DE PAGO: requiere aprobacionId (clip_ia_costo → pedir_aprobacion).',
+    'Genera un clip de video IA (texto→video, imagen→video o con voz sincronizada/lip-sync pasando `audio` en seedance-2-5-flash a 480p o muse-video-2-ext) en `claude/`. Para cara exacta crea primero el fotograma con `imagen_crear`. DE PAGO: requiere aprobacionId (clip_ia_costo → pedir_aprobacion).',
   schema: ClipIaBase.extend({
-    prompt: z.string().trim().min(5).max(4000).describe('Descripción cinematográfica de la escena y movimiento (preferiblemente en inglés para mejor resultado).'),
+    prompt: z.string().trim().min(5).max(4000).describe('Descripción cinematográfica de la escena y movimiento (preferiblemente en inglés; con `audio` en seedance-2-5-flash referencia @音频1).'),
     imagenInicial: z.string().optional().describe('Foto de tu edición/material para usar como primer fotograma (p. ej. una imagen recién creada con imagen_crear).'),
     avatarId: z.string().optional().describe('Avatar guardado: si no das imagenInicial usa su portada; en modelos multi-imagen (Apimart) además envía sus fotos como referencia.'),
     referencias: z.array(z.string()).max(6).default([]).describe('Fotos extra de referencia (solo en modelos Apimart que admiten varias imágenes).'),
+    audio: z.string().optional().describe('Audio (MP3/WAV/M4A o video del que extraer la voz) para lip-sync/voz real en seedance-2-5-flash (2–30 s) o muse-video-2-ext.'),
+    audioDesde: z.number().min(0).optional().describe('Segundo inicial opcional para recortar `audio` (p. ej. una frase del crudo).'),
+    audioHasta: z.number().min(0).optional().describe('Segundo final opcional para recortar `audio`.'),
     aprobacionId: z.string().min(3),
   }),
   run: async (editId, input) => {
-    const plan = planClipIa(input);
-    const p = await verifyBeforeSpend(editId, input.aprobacionId, plan.totalUSD);
+    const p0 = await getEdit(editId);
+    const audioModels = new Set(['seedance-2-5-flash', 'muse-video-2-ext']);
+    const targetModelId = input.modelo || DEFAULT_BROLL_MODEL;
+    if (input.audio && !audioModels.has(targetModelId)) {
+      throw new BridgeToolError(`\`audio\` para lip-sync solo se admite en seedance-2-5-flash (480p → escalar local) o muse-video-2-ext, no en ${targetModelId}.`);
+    }
 
-    const uploaded: { publicId: string; type: 'image' }[] = [];
+    const uploaded: { publicId: string; type: 'image' | 'video' }[] = [];
+    const tmpFiles: string[] = [];
     const upImg = async (file: string) => {
       const pic = await photoForUpload(file);
       const r = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/editor-clips');
       uploaded.push({ publicId: r.publicId, type: 'image' });
       return r.publicUrl;
     };
-    const cleanup = () => Promise.allSettled(uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)));
+    const cleanup = () =>
+      Promise.allSettled([
+        ...uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)),
+        ...tmpFiles.map((f) => fs.rm(f, { force: true })),
+      ]);
 
     try {
+      let preparedAudio: { path: string; durationSec: number; temp: boolean } | undefined;
+      if (input.audio) {
+        const audioSrc = await resolveEditFile(p0, input.audio);
+        const is25 = targetModelId === 'seedance-2-5-flash';
+        preparedAudio = await prepareVoiceAudioForUpload(p0, audioSrc, {
+          desde: input.audioDesde,
+          hasta: input.audioHasta,
+          minSec: is25 ? 2 : 0.5,
+          maxSec: is25 ? 30 : 120,
+        });
+        if (preparedAudio.temp) tmpFiles.push(preparedAudio.path);
+      }
+
+      const effectiveDur = preparedAudio ? Math.max(input.duracionSeg, Math.min(30, Math.ceil(preparedAudio.durationSec))) : input.duracionSeg;
+      const effectiveAudio = Boolean(preparedAudio) || input.conAudio;
+      const plan = planClipIa({ ...input, duracionSeg: effectiveDur, conAudio: effectiveAudio });
+      const p = await verifyBeforeSpend(editId, input.aprobacionId, plan.totalUSD);
+
       let framePath: string | undefined;
       if (input.imagenInicial) framePath = await resolveEditFile(p, input.imagenInicial);
       else if (input.avatarId) {
@@ -471,6 +502,13 @@ const clipIaGenerar = tool({
         const file = a?.cover ?? a?.photos[0]?.file;
         if (!a || !file) throw new BridgeToolError('Ese avatar no existe o no tiene fotos (mira avatares_y_voces).', 404);
         framePath = await avatarPhotoPath(a.id, file);
+      }
+
+      let audioUrls: string[] | undefined;
+      if (preparedAudio) {
+        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(preparedAudio.path), path.basename(preparedAudio.path), 'lulo-studio/audio');
+        uploaded.push({ publicId: r.publicId, type: 'video' });
+        audioUrls = [r.publicUrl];
       }
 
       const imageUrl = framePath ? await upImg(framePath) : '';
@@ -502,8 +540,9 @@ const clipIaGenerar = tool({
           prompt: input.prompt,
           durationSec: plan.duration,
           resolution: plan.resolution,
-          ...(input.conAudio ? { generateAudio: true } : {}),
+          ...(effectiveAudio ? { generateAudio: true } : {}),
           ...(referenceImageUrls.length ? { referenceImageUrls } : {}),
+          ...(audioUrls?.length ? { audioUrls } : {}),
         },
         estimatedCostUSD: plan.totalUSD,
       });

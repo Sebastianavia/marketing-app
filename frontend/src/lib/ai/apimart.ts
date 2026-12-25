@@ -547,13 +547,19 @@ export class ApiMartClient {
           : rawDur === -1
             ? -1
             : Math.min(30, Math.max(4, Math.round(Number(rawDur ?? 5))));
+      const hasAudioRefs = Boolean(payload.audio_urls && payload.audio_urls.length > 0);
+      const rawPrompt = payload.prompt?.trim() || '';
+      const finalPrompt =
+        hasAudioRefs && rawPrompt && !/@音频1|@audio1|lip[- ]?sync|sincroniz|audio 1/i.test(rawPrompt)
+          ? `${rawPrompt} The speaker speaks using the exact voice, cadence, and words from @音频1, with natural accurate lip-sync and facial expressions matching @音频1.`
+          : rawPrompt;
       body = {
         model: payload.model === 'doubao-seedance-2-5-flash' ? 'doubao-seedance-2-5-flash' : 'seedance-2-5-flash',
-        prompt: payload.prompt?.trim() || '',
+        prompt: finalPrompt,
         resolution: rawRes === '720p' ? '720p' : '480p',
         size: forceAdaptive ? 'adaptive' : payload.size || 'adaptive',
         duration: dur,
-        generate_audio: payload.generate_audio ?? true,
+        generate_audio: hasAudioRefs ? true : payload.generate_audio ?? true,
         output_format: payload.output_format || 'mp4',
         watermark: payload.watermark ?? false,
         nsfw_check: payload.nsfw_check ?? false,

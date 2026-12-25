@@ -22,6 +22,7 @@ import {
   chargeApproval,
   copyIntoClaude,
   photoForUpload,
+  prepareVoiceAudioForUpload,
   resolveEditFile,
   sleep,
   verifyBeforeSpend,
@@ -36,7 +37,9 @@ const ClonInput = z.object({
   cara: z.string().optional().describe('O una foto de la edición/material con la cara nueva.'),
   objeto: z.string().optional().describe('Foto opcional de un producto/objeto que reemplaza al que sostiene.'),
   extras: z.array(z.string()).max(6).default([]).describe('Más fotos de referencia (ropa, lugar, estilo).'),
-  audio: z.string().optional().describe('Audio opcional (≤ 15 s) con la voz nueva; sincroniza la boca.'),
+  audio: z.string().optional().describe('Audio (MP3/WAV/M4A o video del que extraer la voz) para sincronizar labios y voz (2–30 s en seedance-2-5-flash, ≤15 s en Seedance 2.0).'),
+  audioDesde: z.number().min(0).optional().describe('Segundo inicial opcional para recortar `audio`.'),
+  audioHasta: z.number().min(0).optional().describe('Segundo final opcional para recortar `audio`.'),
   prompt: z.string().max(3000).optional().describe('Indicaciones extra en inglés (lo que debe cambiar o mantenerse).'),
   modelo: z.enum(['muse-video-2-ext', 'seedance-2-5-flash', 'seedance-2.0', 'seedance-2.0-fast', 'seedance-2.0-mini']).default('muse-video-2-ext'),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
@@ -74,8 +77,13 @@ async function clonPlan(p: EditProject, input: z.infer<typeof ClonInput>) {
   }
   let audioSec: number | undefined;
   if (audio) {
-    audioSec = (await probeMedia(audio)).duration ?? undefined;
-    if (is25Flash && audioSec && (audioSec < 2 || audioSec > 30)) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance 2.5 Flash acepta 2–30 s.`);
+    const totalAud = (await probeMedia(audio)).duration ?? undefined;
+    if (totalAud !== undefined) {
+      const a0 = Math.max(0, input.audioDesde ?? 0);
+      const a1 = input.audioHasta !== undefined ? Math.min(totalAud, input.audioHasta) : totalAud;
+      audioSec = Math.max(0, a1 - a0);
+    }
+    if (is25Flash && audioSec && (audioSec < 2 || audioSec > 30)) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance 2.5 Flash acepta 2–30 s (usa audioDesde/audioHasta).`);
     if (!isMuse && !is25Flash && audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
   }
   const maxDur = isMuse || is25Flash ? 30 : 15;
@@ -114,13 +122,18 @@ const clonacionVideo = bridgeTool({
     const p = await verifyBeforeSpend(editId, input.aprobacionId, plan.totalUSD);
 
     const uploaded: { publicId: string; type: 'image' | 'video' }[] = [];
+    const tmpFiles: string[] = [];
     const upImg = async (file: string) => {
       const pic = await photoForUpload(file);
       const r = await cloudinaryStorageService.uploadImage(pic.buffer, pic.name, 'lulo-studio/portraits');
       uploaded.push({ publicId: r.publicId, type: 'image' });
       return r.publicUrl;
     };
-    const cleanup = () => Promise.allSettled(uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)));
+    const cleanup = () =>
+      Promise.allSettled([
+        ...uploaded.map((u) => cloudinaryStorageService.deleteAsset(u.publicId, u.type)),
+        ...tmpFiles.map((f) => fs.rm(f, { force: true })),
+      ]);
 
     try {
       const faceUrl = plan.face ? await upImg(plan.face) : undefined;
@@ -134,8 +147,19 @@ const clonacionVideo = bridgeTool({
         videoUrl = r.publicUrl;
       }
       let audioUrl: string | undefined;
+      let preparedAudioSec = plan.audioSec;
       if (plan.audio) {
-        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(plan.audio), path.basename(plan.audio), 'lulo-studio/audio');
+        const is25 = input.modelo === SEEDANCE_25_FLASH;
+        const isMuse = input.modelo === MUSE_MODEL;
+        const prep = await prepareVoiceAudioForUpload(p, plan.audio, {
+          desde: input.audioDesde,
+          hasta: input.audioHasta,
+          minSec: is25 ? 2 : 0.5,
+          maxSec: isMuse ? 120 : is25 ? 30 : 15,
+        });
+        if (prep.temp) tmpFiles.push(prep.path);
+        preparedAudioSec = prep.durationSec;
+        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(prep.path), path.basename(prep.path), 'lulo-studio/audio');
         uploaded.push({ publicId: r.publicId, type: 'video' });
         audioUrl = r.publicUrl;
       }
@@ -152,9 +176,9 @@ const clonacionVideo = bridgeTool({
           size: input.formato as SeedanceSize,
           resolution: plan.resolution as SeedanceResolution,
           duration: plan.duration,
-          generateAudio: input.generarAudio,
+          generateAudio: audioUrl ? true : input.generarAudio,
           videoDurationSec: plan.videoSec,
-          audioDurationSec: plan.audioSec,
+          audioDurationSec: preparedAudioSec,
           waitForCompletion: true,
           timeoutMs: 15 * 60_000,
           pollIntervalMs: 5_000,
@@ -216,7 +240,10 @@ const VideoIaBase = z.object({
   hasta: z.number().min(0).optional(),
   imagenes: z.array(z.string()).max(20).default([]),
   avatarId: z.string().optional(),
-  audio: z.string().optional(),
+  audio: z.string().optional().describe('Audio (MP3/WAV/M4A o video del que extraer voz) para lip-sync/voz real (@音频1 en seedance-2-5-flash, @Audio1 en Muse).'),
+  audioDesde: z.number().min(0).optional().describe('Segundo inicial opcional para recortar `audio`.'),
+  audioHasta: z.number().min(0).optional().describe('Segundo final opcional para recortar `audio`.'),
+  usarVozDelTramo: z.boolean().default(false).describe('true: extrae la voz del tramo `desde..hasta` de `video` y la sube como audio_urls para sincronizar labios con la voz original.'),
   duracion: z.number().int().min(4).max(30).optional(),
   formato: z.enum(['adaptive', '9:16', '16:9', '1:1', '4:3', '3:4', '21:9']).default('adaptive'),
   resolucion: z.enum(['480p', '720p', '1080p', '4k']).optional().describe('Vacío = 480p en seedance-2-5-flash/Seedance (escalar luego gratis en local) o 720p en Muse/Omni.'),
@@ -254,33 +281,45 @@ async function videoIaPlan(p: EditProject, input: VideoIaInput) {
       throw new BridgeToolError(`El tramo dura ${videoSec.toFixed(1)} s y ${label} acepta ${min}–${max} s: indica \`desde\`/\`hasta\`.`);
     }
   }
-  const audio = input.audio ? await resolveEditFile(p, input.audio) : undefined;
+  const audio = input.audio ? await resolveEditFile(p, input.audio) : input.usarVozDelTramo && video ? video : undefined;
+  const audioTramo = input.audio
+    ? { desde: input.audioDesde, hasta: input.audioHasta }
+    : input.usarVozDelTramo && video
+      ? { desde: input.desde, hasta: input.hasta }
+      : undefined;
   let audioSec: number | undefined;
   if (audio) {
-    audioSec = (await probeMedia(audio)).duration ?? undefined;
-    if (flash25 && audioSec && (audioSec < 2 || audioSec > 30)) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance 2.5 Flash acepta 2–30 s.`);
+    const totalAud = (await probeMedia(audio)).duration ?? undefined;
+    if (totalAud !== undefined) {
+      const a0 = Math.max(0, audioTramo?.desde ?? 0);
+      const a1 = audioTramo?.hasta !== undefined ? Math.min(totalAud, audioTramo.hasta) : totalAud;
+      audioSec = Math.max(0, a1 - a0);
+    }
+    if (flash25 && audioSec && (audioSec < 2 || audioSec > 30)) {
+      throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance 2.5 Flash acepta 2–30 s (usa audioDesde/audioHasta).`);
+    }
     if (!muse && !flash25 && audioSec && audioSec > 15) throw new BridgeToolError(`El audio dura ${audioSec.toFixed(1)} s; Seedance acepta hasta 15 s.`);
   }
   const maxImgs = muse ? 20 : omni ? 16 : flash25 ? 10 : 9;
   if (input.imagenes.length > maxImgs) throw new BridgeToolError(`Este modelo acepta hasta ${maxImgs} imágenes.`);
 
   if (muse) {
-    const duration = input.duracion ? Math.min(30, Math.max(4, input.duracion)) : Math.min(30, Math.max(4, Math.round(videoSec ?? 8)));
+    const duration = input.duracion ? Math.min(30, Math.max(4, input.duracion)) : Math.min(30, Math.max(4, Math.round(videoSec ?? audioSec ?? 8)));
     const totalUSD = await apimartVideoCostLive(MUSE_MODEL, '720p', duration, 0);
-    return { muse, omni, flash25, video, videoSec, tramo, audio, audioSec, duration, resolution: '720p', totalUSD, maxImgs, spec: null };
+    return { muse, omni, flash25, video, videoSec, tramo, audio, audioTramo, audioSec, duration, resolution: '720p', totalUSD, maxImgs, spec: null };
   }
   if (omni) {
     const seconds = 10;
     const totalUSD = await apimartVideoCostLive(OMNI_MODEL, '720p', seconds, videoSec ?? 0);
-    return { muse, omni, flash25, video, videoSec, tramo, audio, audioSec, duration: seconds, resolution: '720p', totalUSD, maxImgs, spec: null };
+    return { muse, omni, flash25, video, videoSec, tramo, audio, audioTramo, audioSec, duration: seconds, resolution: '720p', totalUSD, maxImgs, spec: null };
   }
   const spec = SEEDANCE_MODELS.find((m) => m.id === input.modelo)!;
   const resolution = input.resolucion ?? '480p';
   if (!spec.resolutions.includes(resolution)) throw new BridgeToolError(`${spec.name} solo admite ${spec.resolutions.join(', ')}.`);
   const maxDur = flash25 ? 30 : 15;
-  const duration = input.duracion ? Math.min(maxDur, Math.max(4, input.duracion)) : Math.min(maxDur, Math.max(4, Math.round(videoSec ?? 5)));
+  const duration = input.duracion ? Math.min(maxDur, Math.max(4, input.duracion)) : Math.min(maxDur, Math.max(4, Math.round(videoSec ?? audioSec ?? 5)));
   const totalUSD = await apimartVideoCostLive(spec.id, resolution, duration, videoSec ?? 0);
-  return { muse, omni, flash25, video, videoSec, tramo, audio, audioSec, duration, resolution: resolution as string, totalUSD, maxImgs, spec };
+  return { muse, omni, flash25, video, videoSec, tramo, audio, audioTramo, audioSec, duration, resolution: resolution as string, totalUSD, maxImgs, spec };
 }
 
 const videoIaCosto = bridgeTool({
@@ -460,7 +499,14 @@ const videoIaEditar = bridgeTool({
       }
       let audioUrl: string | undefined;
       if (plan.audio) {
-        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(plan.audio), path.basename(plan.audio), 'lulo-studio/audio');
+        const prep = await prepareVoiceAudioForUpload(p, plan.audio, {
+          desde: plan.audioTramo?.desde,
+          hasta: plan.audioTramo?.hasta,
+          minSec: plan.flash25 ? 2 : 0.5,
+          maxSec: plan.muse ? 120 : plan.flash25 ? 30 : 15,
+        });
+        if (prep.temp) tmpFiles.push(prep.path);
+        const r = await cloudinaryStorageService.uploadAudio(await fs.readFile(prep.path), path.basename(prep.path), 'lulo-studio/audio');
         uploaded.push({ publicId: r.publicId, type: 'video' });
         audioUrl = r.publicUrl;
       }
@@ -468,14 +514,18 @@ const videoIaEditar = bridgeTool({
       let taskId: string;
       if (plan.muse) {
         const aspectRatio = input.formato === 'adaptive' ? 'auto' : input.formato;
+        const musePrompt =
+          audioUrl && !/@audio1|@音频1|lip[- ]?sync|sincroniz/i.test(input.prompt)
+            ? `${input.prompt} The speaker speaks using the exact voice, cadence, and words from @Audio1, with natural accurate lip-sync matching @Audio1.`
+            : input.prompt;
         const body: Record<string, unknown> = {
           model: MUSE_MODEL,
-          prompt: input.prompt,
+          prompt: musePrompt,
           resolution: '720p',
           aspect_ratio: aspectRatio,
           duration: plan.duration,
           output_format: 'mp4',
-          generate_audio: input.generarAudio,
+          generate_audio: audioUrl ? true : input.generarAudio,
           nsfw_check: false,
           ...(input.negativePrompt?.trim() ? { negative_prompt: input.negativePrompt.trim() } : {}),
           ...(input.modo && input.modo !== 'auto' ? { generation_type: input.modo } : {}),
@@ -507,7 +557,7 @@ const videoIaEditar = bridgeTool({
           size: input.formato as SeedanceSize,
           resolution: plan.resolution as SeedanceResolution,
           duration: flash25TaskType === 'edit' ? -1 : plan.duration,
-          generate_audio: input.generarAudio,
+          generate_audio: audioUrl ? true : input.generarAudio,
           ...(flash25TaskType ? { omni_reference_task_type: flash25TaskType } : {}),
           ...(imageUrls.length ? { image_urls: imageUrls } : {}),
           ...(videoUrl ? { video_urls: [videoUrl] } : {}),

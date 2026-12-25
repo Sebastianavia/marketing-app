@@ -66,6 +66,11 @@ function publicUrls(urls: Array<string | undefined>): string[] {
   return out;
 }
 
+function ensureLipSyncPrompt(prompt: string, tag: '@音频1' | '@Audio1'): string {
+  if (prompt.includes(tag) || /@audio1|@音频1|lip[- ]?sync|sincroniz/i.test(prompt)) return prompt;
+  return `${prompt} The speaker speaks using the exact voice, cadence, and words from ${tag}, with natural accurate lip-sync and facial expressions matching ${tag}.`;
+}
+
 export function buildApimartVideoBody(input: ApimartClipInput): Record<string, unknown> {
   if (!isApimartClipModel(input.model)) throw new ClipRequestError(`"${input.model}" no es un modelo de toma de apoyo de Apimart.`);
   const spec = getBrollModel(input.model);
@@ -86,14 +91,15 @@ export function buildApimartVideoBody(input: ApimartClipInput): Record<string, u
       const images = [first, ...refs].filter(Boolean).slice(0, spec.maxImages) as string[];
       const audios = publicUrls(input.audioUrls ?? []).slice(0, 5);
       const docs = publicUrls(input.documentUrls ?? []).slice(0, 10);
+      const finalPrompt = audios.length ? ensureLipSyncPrompt(prompt, '@Audio1') : prompt;
       const body: Record<string, unknown> = {
         model: input.model,
-        prompt,
+        prompt: finalPrompt,
         resolution: '720p',
         aspect_ratio: input.aspectRatio,
         duration,
         output_format: 'mp4',
-        generate_audio: input.generateAudio ?? true,
+        generate_audio: audios.length ? true : input.generateAudio ?? true,
         nsfw_check: false,
       };
       if (input.negativePrompt?.trim()) body.negative_prompt = input.negativePrompt.trim();
@@ -119,14 +125,15 @@ export function buildApimartVideoBody(input: ApimartClipInput): Record<string, u
         hasRefs && rawType && ['auto', 'reference', 'edit', 'extend'].includes(rawType) ? rawType : undefined;
       const useFirstFrameRole = Boolean(first && !video && !audios.length);
       const forceAdaptive = useFirstFrameRole || taskType === 'edit' || taskType === 'extend';
+      const finalPrompt = audios.length ? ensureLipSyncPrompt(prompt, '@音频1') : prompt;
       const body: Record<string, unknown> = {
         model: 'seedance-2-5-flash',
-        prompt,
+        prompt: finalPrompt,
         resolution: resolution === '720p' ? '720p' : '480p',
         size: forceAdaptive ? 'adaptive' : input.aspectRatio,
         duration: taskType === 'edit' ? -1 : duration,
         output_format: 'mp4',
-        generate_audio: input.generateAudio ?? true,
+        generate_audio: audios.length ? true : input.generateAudio ?? true,
         watermark: false,
         nsfw_check: false,
       };
