@@ -23,7 +23,8 @@ import { probeMedia } from '@/lib/video/ffmpeg';
 
 export const VS_APP_PORT = 3900;
 export const VS_LULO_PORT = 3910;
-const START_TIMEOUT_MS = 3 * 60_000;
+// Primer arranque lento con antivirus/Windows o PCs modestos (VoiceStudio también duplica su margen)
+const START_TIMEOUT_MS = 5 * 60_000;
 const GENERATE_TIMEOUT_MS = 20 * 60_000;
 
 export class VoiceStudioError extends Error {
@@ -40,6 +41,8 @@ export interface VoiceStudioInstall {
   python: string;
   /** Carpeta Resources de la app (binarios GGUF/ASR y uv), si se encontró. */
   recursos: string | null;
+  /** Variables de la ubicación elegida en la instalación (datos/modelos junto al entorno). */
+  env: Record<string, string>;
 }
 
 export interface VoiceStudioStatus {
@@ -63,51 +66,102 @@ export interface VoiceStudioVoice {
 }
 
 // ── Dónde está instalado ────────────────────────────────────────────────────
+//
+// Copia la lógica de la app de VoiceStudio 0.6.3 (electron/src/main/backend.ts y storage-scope.ts):
+//  - userData = carpeta de Electron: macOS ~/Library/Application Support/VoiceStudio, Windows %APPDATA%\VoiceStudio,
+//    Linux ~/.config/VoiceStudio.
+//  - Entorno por defecto: <userData>/runtime/project (con .venv: bin/python o Scripts\python.exe).
+//  - Si en la instalación se eligió otra carpeta (p. ej. D:\VoiceStudio en Windows), queda en
+//    <userData>/runtime-location.json → { root, scoped }: el entorno es <root>/project y, con scoped, los datos,
+//    modelos y temporales viven al lado (<root>/data, <root>/models, <root>/tmp). Hay que pasarlos al servidor
+//    o vería otras voces y volvería a descargar los modelos.
+//  - Programa (binarios GGUF/ASR y uv): macOS /Applications/VoiceStudio.app/Contents/Resources;
+//    Windows (instalación por usuario) %LOCALAPPDATA%\Programs\VoiceStudio\resources.
 
-function candidateDirs(): { proyecto: string; recursos: string[] }[] {
-  const home = os.homedir();
-  if (process.platform === 'darwin') {
-    return [
-      {
-        proyecto: path.join(/*turbopackIgnore: true*/ home, 'Library', 'Application Support', 'VoiceStudio', 'runtime', 'project'),
-        recursos: ['/Applications/VoiceStudio.app/Contents/Resources', path.join(/*turbopackIgnore: true*/ home, 'Applications', 'VoiceStudio.app', 'Contents', 'Resources')],
-      },
-    ];
-  }
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA ?? path.join(/*turbopackIgnore: true*/ home, 'AppData', 'Roaming');
-    const local = process.env.LOCALAPPDATA ?? path.join(/*turbopackIgnore: true*/ home, 'AppData', 'Local');
-    return [
-      {
-        proyecto: path.join(/*turbopackIgnore: true*/ appData, 'VoiceStudio', 'runtime', 'project'),
-        recursos: [path.join(/*turbopackIgnore: true*/ local, 'Programs', 'VoiceStudio', 'resources'), path.join(/*turbopackIgnore: true*/ process.env.ProgramFiles ?? 'C:\\Program Files', 'VoiceStudio', 'resources')],
-      },
-    ];
-  }
-  const cfg = process.env.XDG_CONFIG_HOME ?? path.join(/*turbopackIgnore: true*/ home, '.config');
-  return [{ proyecto: path.join(/*turbopackIgnore: true*/ cfg, 'VoiceStudio', 'runtime', 'project'), recursos: [] }];
+export interface VoiceStudioLayout {
+  userData: string;
+  /** Carpetas `project` posibles, en orden. */
+  proyectos: { proyecto: string; env: Record<string, string> }[];
+  recursos: string[];
+  python: (proyecto: string) => string;
 }
 
-function venvPython(proyecto: string) {
-  return process.platform === 'win32'
-    ? path.join(/*turbopackIgnore: true*/ proyecto, '.venv', 'Scripts', 'python.exe')
-    : path.join(/*turbopackIgnore: true*/ proyecto, '.venv', 'bin', 'python');
-}
-
-/** Busca la instalación (o la indicada en VOICESTUDIO_RUNTIME_DIR). */
-export function findVoiceStudio(): { install: VoiceStudioInstall | null; sinPreparar: boolean } {
-  const override = process.env.VOICESTUDIO_RUNTIME_DIR?.trim();
-  const list = override ? [{ proyecto: override, recursos: [] as string[] }] : candidateDirs();
-  let sinPreparar = false;
-  for (const c of list) {
-    const backend = path.join(/*turbopackIgnore: true*/ c.proyecto, 'backend', 'main.py');
-    const python = venvPython(c.proyecto);
-    if (fsSync.existsSync(backend) && fsSync.existsSync(python)) {
-      return { install: { proyecto: c.proyecto, python, recursos: c.recursos.find((r) => fsSync.existsSync(r)) ?? null }, sinPreparar: false };
+/** Rutas de VoiceStudio para un sistema (pura, para poder probar Windows desde cualquier PC). */
+export function voiceStudioLayout(o: {
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+  home: string;
+  readText?: (file: string) => string | null;
+}): VoiceStudioLayout {
+  const win = o.platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  const userData =
+    o.platform === 'darwin'
+      ? P.join(o.home, 'Library', 'Application Support', 'VoiceStudio')
+      : win
+        ? P.join(o.env.APPDATA || P.join(o.home, 'AppData', 'Roaming'), 'VoiceStudio')
+        : P.join(o.env.XDG_CONFIG_HOME || P.join(o.home, '.config'), 'VoiceStudio');
+  const proyectos: VoiceStudioLayout['proyectos'] = [];
+  const override = o.env.VOICESTUDIO_RUNTIME_DIR?.trim();
+  if (override) proyectos.push({ proyecto: override, env: {} });
+  const raw = o.readText?.(P.join(userData, 'runtime-location.json'));
+  if (raw) {
+    try {
+      const loc = JSON.parse(raw) as { root?: unknown; scoped?: unknown };
+      if (typeof loc.root === 'string' && loc.root.trim() && P.isAbsolute(loc.root)) {
+        const root = loc.root.trim();
+        const isDefault = P.resolve(root).toLowerCase() === P.resolve(P.join(userData, 'runtime')).toLowerCase();
+        const env: Record<string, string> = {};
+        if (loc.scoped === true && !isDefault) {
+          env.OMNIVOICE_DATA_DIR = P.join(root, 'data');
+          env.OMNIVOICE_CACHE_DIR = P.join(root, 'models');
+          for (const k of ['TEMP', 'TMP', 'TMPDIR']) env[k] = P.join(root, 'tmp');
+        }
+        proyectos.push({ proyecto: P.join(root, 'project'), env });
+      }
+    } catch {
+      // runtime-location.json dañado: se sigue con la carpeta por defecto
     }
-    if (c.recursos.some((r) => fsSync.existsSync(r))) sinPreparar = true;
   }
-  return { install: null, sinPreparar };
+  proyectos.push({ proyecto: P.join(userData, 'runtime', 'project'), env: {} });
+  const recursos =
+    o.platform === 'darwin'
+      ? ['/Applications/VoiceStudio.app/Contents/Resources', P.join(o.home, 'Applications', 'VoiceStudio.app', 'Contents', 'Resources')]
+      : win
+        ? [
+            P.join(o.env.LOCALAPPDATA || P.join(o.home, 'AppData', 'Local'), 'Programs', 'VoiceStudio', 'resources'),
+            P.join(o.env.ProgramFiles || 'C:\\Program Files', 'VoiceStudio', 'resources'),
+          ]
+        : [];
+  if (o.env.VOICESTUDIO_APP_RESOURCES?.trim()) recursos.unshift(o.env.VOICESTUDIO_APP_RESOURCES.trim());
+  return {
+    userData,
+    proyectos,
+    recursos,
+    python: (proyecto) => (win ? P.join(proyecto, '.venv', 'Scripts', 'python.exe') : P.join(proyecto, '.venv', 'bin', 'python')),
+  };
+}
+
+const readText = (file: string) => {
+  try {
+    return fsSync.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+};
+
+/** Busca la instalación de VoiceStudio en este PC. */
+export function findVoiceStudio(): { install: VoiceStudioInstall | null; sinPreparar: boolean } {
+  const layout = voiceStudioLayout({ platform: process.platform, env: process.env, home: os.homedir(), readText });
+  const recursos = layout.recursos.find((r) => fsSync.existsSync(r)) ?? null;
+  for (const c of layout.proyectos) {
+    const python = layout.python(c.proyecto);
+    if (fsSync.existsSync(path.join(/*turbopackIgnore: true*/ c.proyecto, 'backend', 'main.py')) && fsSync.existsSync(python)) {
+      return { install: { proyecto: c.proyecto, python, recursos, env: c.env }, sinPreparar: false };
+    }
+  }
+  // Programa instalado (o su carpeta de datos existe) pero sin entorno preparado
+  return { install: null, sinPreparar: Boolean(recursos) || fsSync.existsSync(layout.userData) };
 }
 
 // ── Servidor ────────────────────────────────────────────────────────────────
@@ -162,12 +216,19 @@ export async function voiceStudioStatus(): Promise<VoiceStudioStatus> {
 }
 
 function spawnServer(install: VoiceStudioInstall, logFile: string) {
+  // Igual que la app de VoiceStudio: sin PYTHONHOME/PYTHONPATH heredados (romperían su .venv)
+  const { PYTHONHOME: _h, PYTHONPATH: _p, ...base } = process.env;
+  void _h;
+  void _p;
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...base,
+    ...install.env,
     OMNIVOICE_PORT: String(VS_LULO_PORT),
     PYTHONUNBUFFERED: '1',
     PYTHONUTF8: '1',
+    ORT_DISABLE_TELEMETRY: '1',
   };
+  if (install.env.TEMP) fsSync.mkdirSync(install.env.TEMP, { recursive: true });
   if (install.recursos) {
     env.OMNIVOICE_GGUF_BIN_DIR = path.join(/*turbopackIgnore: true*/ install.recursos, 'bin');
     env.OMNIVOICE_ASR_BIN_DIR = path.join(/*turbopackIgnore: true*/ install.recursos, 'tools', 'asr');
@@ -208,7 +269,7 @@ export async function ensureVoiceStudio(): Promise<number> {
       await new Promise((r) => setTimeout(r, 1500));
       if (await health(VS_LULO_PORT)) return VS_LULO_PORT;
     }
-    throw new VoiceStudioError(`VoiceStudio no arrancó en 3 min. Mira el registro: ${logFile}`);
+    throw new VoiceStudioError(`VoiceStudio no arrancó en 5 min. Mira el registro: ${logFile}`);
   })().finally(() => {
     state.starting = undefined;
   });
@@ -313,8 +374,6 @@ export interface LocalSpeechRequest {
   idioma?: string;
   /** 0,5–2 (1 = normal). */
   velocidad?: number;
-  /** Indicaciones de estilo de VoiceStudio (p. ej. etiquetas [laughter]). */
-  instruccion?: string;
   semilla?: number;
   /** Herramienta que aparece en Costos. */
   tool?: string;
@@ -335,12 +394,15 @@ export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeec
   if (!texto) return Promise.reject(new VoiceStudioError('El texto está vacío.', 400));
   if (texto.length > 8000) return Promise.reject(new VoiceStudioError('El texto es muy largo (máx. 8000 caracteres por audio).', 400));
   return serialized(async () => {
+    // VoiceStudio no falla con un profile_id desconocido: generaría con otra voz sin avisar
+    if (req.vozId && !(await listVoices()).some((v) => v.id === req.vozId)) {
+      throw new VoiceStudioError(`No existe la voz «${req.vozId}» en VoiceStudio. Mira las voces disponibles (voz_local_voces) o clónala primero.`, 404);
+    }
     const form = new FormData();
     form.set('text', texto);
     form.set('language', vsLanguage(req.idioma));
     if (req.vozId) form.set('profile_id', req.vozId);
     if (req.velocidad) form.set('speed', String(Math.min(2, Math.max(0.5, req.velocidad))));
-    if (req.instruccion?.trim()) form.set('instruct', req.instruccion.trim());
     if (req.semilla !== undefined) form.set('seed', String(Math.trunc(req.semilla)));
     const res = await vsFetch('/generate', { method: 'POST', body: form, timeoutMs: GENERATE_TIMEOUT_MS });
     const wav = Buffer.from(await res.arrayBuffer());

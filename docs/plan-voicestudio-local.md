@@ -52,7 +52,7 @@ Rama: `feat/voice-studio-audio-local` · Fecha: 2026-12-26
 ### 3.1 Servidor (Lulo)
 - `lib/voice/voicestudio.ts`: cliente de VoiceStudio.
   - `voiceStudioStatus()`: instalado, servidor activo, versión, dispositivo y motor.
-  - `ensureVoiceStudio()`: usa el 3900 o el 3910. Si ninguno responde, arranca el servidor sin ventana (proceso desacoplado, registro en `<dataDir>/voicestudio-server.log`) y espera hasta 3 min.
+  - `ensureVoiceStudio()`: usa el 3900 o el 3910. Si ninguno responde, arranca el servidor sin ventana (proceso desacoplado, registro en `<dataDir>/voicestudio-server.log`) y espera hasta 5 min.
   - `listVoices()`, `cloneVoice()`, `deleteVoice()`.
   - `generateSpeech()`: una a la vez, WAV → MP3 con FFmpeg, guardado en la biblioteca y registro en Costos con $0.
 - Rutas `app/api/voicestudio/`:
@@ -101,6 +101,23 @@ Rama: `feat/voice-studio-audio-local` · Fecha: 2026-12-26
 - **App:**
   - Voice Studio en modo local: genera 5,8 s de audio (84 s de cálculo, con el modelo recién cargado), con reproductor, descarga y guardado en la biblioteca. Sin errores en la consola.
   - Validación: `tsc`, lint (0 errores), `verify-improvements` 12/12 y `npm run build` OK.
+
+### Revisión de errores y Windows (2026-12-26)
+- **Bug corregido:** con un `vozId` inexistente, VoiceStudio no falla y genera con otra voz. Ahora Lulo valida la voz antes y devuelve un error claro.
+- **Bug corregido:** `instruccion` mandaba `instruct`, que en VoiceStudio sirve para *diseñar* voces y podía cambiar la voz clonada. Se quitó; las etiquetas como `[laughter]` van dentro del texto.
+- **Windows:** las rutas se sacaron del código fuente de VoiceStudio 0.6.3 (`electron/src/main/backend.ts`, `storage-scope.ts`, `electron-builder.config.mjs`), no supuestas.
+  - **Entorno:** `%APPDATA%\VoiceStudio\runtime\project\.venv\Scripts\python.exe`.
+  - **Programa:** instalación por usuario en `%LOCALAPPDATA%\Programs\VoiceStudio\resources`. El usuario puede cambiar la carpeta; los binarios son opcionales.
+  - **Carpeta elegida al instalar:** si se eligió otra (p. ej. `D:\VoiceStudio`), se lee `runtime-location.json`. Con `scoped`, al servidor se le pasan `OMNIVOICE_DATA_DIR`, `OMNIVOICE_CACHE_DIR` y `TEMP`/`TMP`, igual que la app; si no, vería otras voces y volvería a descargar los modelos.
+  - **Variables de Python:** se quitan `PYTHONHOME`/`PYTHONPATH` heredados.
+  - **Arranque:** espera hasta 5 min (antivirus en el primer arranque). Sin las variables de la app de escritorio, el servidor arranca normal (`backend_drain_fd` devuelve `None`), igual que en Docker.
+- **Límite de tiempo:** las herramientas MCP del editor tienen 20 min, así que `voz_local_generar` acepta hasta 1500 caracteres por llamada (~1,5 min de audio).
+- **Pruebas:**
+  - 12 de rutas (Windows por defecto, Windows con `D:` *scoped* y sin *scoped*, JSON dañado, Linux, Mac real).
+  - 12 de punta a punta con casos de error: muestra corta, `hasta < desde`, archivo fuera de la edición, id inválido, texto vacío, voz inexistente, idioma automático y dos generaciones a la vez.
+  - Las 4 rutas que escriben devuelven 403 si la llamada no viene de la ventana de Lulo.
+  - Archify: 0 errores y 0 ciclos.
+  - Lo que no se pudo: ejecutar en un Windows real desde este Mac. **Falta probarlo en el PC de Sebastian.**
 
 ## 5. Pendiente / riesgos
 - **Windows (PC de Sebastian):** rutas deducidas, sin probar. Si VoiceStudio no está instalado o nunca se abrió (su entorno no existe), Lulo lo dice y ofrece abrirlo una vez para que se prepare.

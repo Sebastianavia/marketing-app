@@ -29,7 +29,7 @@ export function VoiceStudioScreen() {
       // Primera vez: local si VoiceStudio está instalado en este PC
       fetch('/api/voicestudio/status', { cache: 'no-store' })
         .then((r) => r.json())
-        .then((s: { instalado?: boolean }) => setProvider(s.instalado ? 'local' : 'elevenlabs'))
+        .then((s: { instalado?: boolean; activo?: boolean }) => setProvider(s.instalado || s.activo ? 'local' : 'elevenlabs'))
         .catch(() => setProvider('elevenlabs'));
     }, 0);
     return () => clearTimeout(t);

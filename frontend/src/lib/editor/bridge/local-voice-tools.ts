@@ -60,13 +60,12 @@ const vozLocalGenerar = tool({
   description:
     'Genera GRATIS una locución MP3 con VoiceStudio en este PC (voz clonada con voz_local_clonar o de voz_local_voces) y la guarda en `claude/`. ' +
     'Sirve para locuciones, frases nuevas con la voz de la persona y el audio de lip-sync (pásalo en `audio` a seedance-2-5-flash). ' +
-    'Lento: ~4–7 s de cálculo por segundo de audio; agrupa el texto en pocas llamadas. Escucha el resultado (escuchar_audio) antes de montarlo. $0.',
+    'Lento: ~4–7 s de cálculo por segundo de audio; máx. 1500 caracteres (~1,5 min de audio) por llamada: parte los textos largos por párrafos. Escucha el resultado (escuchar_audio) antes de montarlo. $0.',
   schema: z.object({
-    texto: z.string().trim().min(1).max(5000).describe('Lo que se dice, con la puntuación que marque las pausas.'),
+    texto: z.string().trim().min(1).max(1500).describe('Lo que se dice, con la puntuación que marque las pausas. Admite etiquetas dentro del texto: [laughter], [sigh].'),
     vozId: z.string().min(2).max(64).describe('id de voz_local_voces / voz_local_clonar.'),
     idioma: z.string().max(10).default('es'),
     velocidad: z.number().min(0.7).max(1.4).optional().describe('1 = normal.'),
-    instruccion: z.string().max(300).optional().describe('Opcional: etiquetas de expresión de VoiceStudio como [laughter] o [sigh].'),
   }),
   run: async (editId, input) => {
     const p = await getEdit(editId);
