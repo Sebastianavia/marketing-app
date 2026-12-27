@@ -109,9 +109,9 @@ if (port) {
   console.log('\n3. Motores y voces');
   const eng = await getJson(`http://127.0.0.1:${port}/engines/tts`, 8000);
   const avail = (eng.backends || []).filter((b) => b.available && b.supports_cloning).map((b) => b.id);
-  if (avail.includes('omnivoice')) ok('OmniVoice instalado (etiquetas [laughter], [sigh]…; pesos CC-BY-NC: uso no comercial).');
+  if (avail.includes('omnivoice')) ok('OmniVoice instalado (etiquetas [laughter], [sigh]…).');
   else warn('OmniVoice no aparece disponible.');
-  if (avail.includes('voxcpm2')) ok('VoxCPM2 instalado (48 kHz, emoción por descripción, Apache-2.0).');
+  if (avail.includes('voxcpm2')) ok('VoxCPM2 instalado (48 kHz, emoción por descripción).');
   else {
     warn('VoxCPM2 no está instalado (emociones por descripción).');
     steps.push('Instala VoxCPM2 (pide permiso a la persona: ~10 GB de paquetes + 12 GB de modelo): con Lulo abierto y VoiceStudio respondiendo, POST http://127.0.0.1:<puerto>/engines/sidecar/voxcpm2/install y sigue GET …/install/status (ver docs/setup-voicestudio.md §4).');

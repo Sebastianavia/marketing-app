@@ -440,17 +440,18 @@ export async function deleteVoice(id: string) {
  * y guarda VoiceStudio en su carpeta de datos; Lulo solo elige cuál usar.
  *  - pasos: «pasos de cálculo» con la mejor calidad (más = mejor y más lento). OmniVoice usa 32, el preset de
  *    calidad de VoiceStudio para audiolibros (por defecto 16); VoxCPM2 usa 25 (por defecto 10, máx. 64).
- *  - comercial: licencia de los pesos según el registro de licencias de VoiceStudio 0.6.3.
+ *  (Uso actual: videos propios sin ánimo de lucro. Si la app se publica, revisar las licencias de los pesos
+ *   en docs/plan-voicestudio-local.md §5 — OmniVoice es CC-BY-NC.)
  */
-const ENGINE_INFO: Record<string, { pasos: number; rapido: number; hz: number; comercial: boolean; nota: string }> = {
-  voxcpm2: { pasos: 25, rapido: 10, hz: 48000, comercial: true, nota: 'Calidad de estudio 48 kHz; emoción y estilo por descripción (Apache-2.0).' },
-  omnivoice: { pasos: 32, rapido: 16, hz: 24000, comercial: false, nota: 'Rápido, 600+ idiomas, etiquetas de expresión. Pesos CC-BY-NC: uso NO comercial.' },
-  'omnivoice-mlx': { pasos: 32, rapido: 16, hz: 24000, comercial: false, nota: 'OmniVoice optimizado para Apple Silicon (CC-BY-NC: uso NO comercial).' },
-  'omnivoice-gguf': { pasos: 32, rapido: 16, hz: 24000, comercial: false, nota: 'OmniVoice cuantizado (CC-BY-NC: uso NO comercial).' },
-  cosyvoice: { pasos: 0, rapido: 0, hz: 24000, comercial: true, nota: 'CosyVoice 3: estilo por descripción (Apache-2.0).' },
-  indextts2: { pasos: 0, rapido: 0, hz: 24000, comercial: false, nota: 'IndexTTS 2.5: emociones graduadas (licencia propia, revisar).' },
+const ENGINE_INFO: Record<string, { pasos: number; rapido: number; hz: number; nota: string }> = {
+  voxcpm2: { pasos: 25, rapido: 10, hz: 48000, nota: 'Calidad de estudio 48 kHz; emoción y estilo por descripción.' },
+  omnivoice: { pasos: 32, rapido: 16, hz: 24000, nota: 'Rápido, 600+ idiomas, etiquetas de expresión.' },
+  'omnivoice-mlx': { pasos: 32, rapido: 16, hz: 24000, nota: 'OmniVoice optimizado para Apple Silicon.' },
+  'omnivoice-gguf': { pasos: 32, rapido: 16, hz: 24000, nota: 'OmniVoice cuantizado (más liviano).' },
+  cosyvoice: { pasos: 0, rapido: 0, hz: 24000, nota: 'CosyVoice 3: estilo por descripción.' },
+  indextts2: { pasos: 0, rapido: 0, hz: 24000, nota: 'IndexTTS 2.5: emociones graduadas.' },
 };
-/** Orden de preferencia para «mejor calidad»: primero los de uso comercial y mayor calidad. */
+/** Orden de preferencia por calidad (si no hay predeterminado guardado). */
 const ENGINE_PREFERENCE = ['voxcpm2', 'cosyvoice', 'omnivoice', 'omnivoice-mlx', 'omnivoice-gguf', 'indextts2'];
 
 export interface VoiceStudioEngine {
@@ -463,7 +464,6 @@ export interface VoiceStudioEngine {
   /** Emociones graduadas (IndexTTS). */
   emociones: boolean;
   hz: number;
-  usoComercial: boolean;
   nota: string;
   /** Motor predeterminado guardado en Lulo (Voice Studio → «Guardar como predeterminado»). */
   predeterminado?: boolean;
@@ -500,7 +500,6 @@ export async function listEngines(force = false): Promise<VoiceStudioEngine[]> {
         estilo: b.instruct_vocabulary === 'freeform' && (emo === 'direction' || emo === 'graded'),
         emociones: Boolean(b.supports_emotion),
         hz: info.hz,
-        usoComercial: info.comercial,
         nota: info.nota,
       };
     });

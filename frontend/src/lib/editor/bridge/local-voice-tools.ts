@@ -17,7 +17,7 @@ const GUIA = {
   motor: {
     predeterminado: 'Locución normal, frases nuevas o corregidas, lip-sync, risas, suspiros, sorpresa o preguntas expresivas: usa etiquetas dentro del texto.',
     estilo:
-      'Si la parte necesita una EMOCIÓN o entrega sostenida que las etiquetas no dan (susurro, emoción intensa, tono dramático, narración cálida, enfado, tristeza), usa un motor con estilo (voxcpm2) con `estilo` descrito en palabras. También si el video es para un cliente/anuncio comercial y el predeterminado no es de uso comercial (usoComercial: false).',
+      'Si la parte necesita una EMOCIÓN o entrega sostenida que las etiquetas no dan (susurro, emoción intensa, tono dramático, narración cálida, enfado, tristeza), usa un motor con estilo (voxcpm2) con `estilo` descrito en palabras.',
   },
   acabado: {
     broadcast: 'Por defecto: locución para Reels/TikTok, volumen parejo y claro sobre música.',

@@ -17,9 +17,7 @@
 - **Qué queda funcionando:**
   - **Voice Studio → «Local · gratis»** en Lulo: clonar, generar (motor, acabado, emoción y etiquetas) y el historial por voz.
   - **Claude del editor:** herramientas `voz_local_voces`, `voz_local_clonar` y `voz_local_generar` ($0, sin aprobación).
-- **Predeterminado del equipo:** motor **OmniVoice** + acabado **Broadcast**, siempre a calidad máxima. Claude elige otro motor o acabado cuando el caso lo pide. Ejemplos:
-  - Una emoción descrita con palabras → VoxCPM2.
-  - Un anuncio para un cliente → VoxCPM2, porque OmniVoice no es de uso comercial.
+- **Predeterminado del equipo:** motor **OmniVoice** + acabado **Broadcast**, siempre a calidad máxima. Claude elige otro motor o acabado cuando el caso lo pide (p. ej. una emoción descrita con palabras → VoxCPM2).
 
 ## 1. Requisitos
 
@@ -63,7 +61,7 @@ Versión probada: **0.6.3** (estable, 2026-12-24). La 0.6.4 está en beta: no la
 **Comprobar:** existe `%APPDATA%\VoiceStudio\runtime\project\.venv\Scripts\python.exe`, o `<carpeta elegida>\project\...`.
 `node scripts/voicestudio-doctor.mjs` lo marca con ✅ en «1. Instalación».
 
-## 4. Instalar VoxCPM2 (emociones por descripción, calidad 48 kHz, uso comercial)
+## 4. Instalar VoxCPM2 (emociones por descripción, calidad 48 kHz)
 
 Pide permiso a la persona: son **~10 GB de paquetes**, y la primera generación descarga **12 GB de modelo**.
 
@@ -83,7 +81,7 @@ Pide permiso a la persona: son **~10 GB de paquetes**, y la primera generación 
 **IndexTTS 2.5 (opcional):** las emociones más finas (intensidad, mezcla, emoción copiada de un audio), ~12 GB.
 - Solo vale la pena con **NVIDIA**; en Mac va por CPU y es muy lento.
 - Se instala igual, con `.../engines/sidecar/indextts2/install`.
-- Lulo ya lo reconoce si está instalado. Su licencia es propia: revísala antes de usarlo en trabajos comerciales.
+- Lulo ya lo reconoce si está instalado.
 
 ## 5. Traer el código y comprobar Lulo
 
@@ -105,7 +103,7 @@ Pide permiso a la persona: son **~10 GB de paquetes**, y la primera generación 
 
    Claude debe usar, en orden, `voz_local_voces` → `voz_local_clonar` → `voz_local_generar`, y dejar el MP3 en `claude/`.
 
-**Ojo con la licencia:** OmniVoice (el predeterminado) tiene pesos **CC-BY-NC (no comercial)** según el registro de licencias de VoiceStudio. Para anuncios o videos de clientes, usa VoxCPM2 (Apache-2.0). Claude ya lo sabe; si el equipo decide que todo es comercial, cambien el predeterminado a VoxCPM2.
+**Licencias:** hoy Lulo se usa solo para videos propios sin ánimo de lucro, así que no se limita a Claude por licencia. **Si algún día la app se publica o se usa para clientes, revisar antes las licencias de los modelos** (OmniVoice: pesos CC-BY-NC; ver [plan-voicestudio-local.md](plan-voicestudio-local.md) §5).
 
 ## 7. Cómo funciona por dentro (para depurar)
 

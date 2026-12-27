@@ -152,7 +152,16 @@ Rama: `feat/voice-studio-audio-local` · Fecha: 2026-12-26
   - 4 de regresión real: arranque, reutilizar voz, un solo servidor durante la generación y cambio a VoxCPM2.
   - Validación: `tsc`, lint (0 errores), `verify-improvements` 12/12, `npm run build`, Archify con 0 errores y 0 ciclos, y navegador sin errores en la consola.
 
+### Sin restricciones por licencia (2026-12-26)
+- Decisión del dueño: hoy la app es **solo para videos propios, sin ánimo de lucro**. Se quitaron los avisos y la regla que hacía cambiar a Claude de motor por «uso comercial»; Claude elige solo por calidad y por el caso.
+
 ## 5. Pendiente / riesgos
+- **Antes de publicar la app o usarla para clientes:** revisar las licencias de los pesos según `backend/config/model_licenses.json` de VoiceStudio.
+  - OmniVoice (y sus variantes MLX/GGUF): CC-BY-NC, no comercial.
+  - VoxCPM2 y CosyVoice: Apache-2.0.
+  - IndexTTS 2.5: licencia propia.
+  - Además, la AGPL de VoiceStudio si se distribuye junto con Lulo.
+  - Volver a poner avisos y reglas de motor por licencia en `lib/voice/voicestudio.ts` (ENGINE_INFO) y en la guía de `local-voice-tools.ts`.
 - **Windows (PC de Sebastian):** rutas deducidas, sin probar. Si VoiceStudio no está instalado o nunca se abrió (su entorno no existe), Lulo lo dice y ofrece abrirlo una vez para que se prepare.
 - **Dos servidores a la vez:** si la app de VoiceStudio se abre mientras corre el de Lulo (3910), hay dos procesos con el modelo en memoria (~2,5 GB cada uno). Se descargan solos a los 15 min sin uso.
 - **Velocidad:** el local es más lento que ElevenLabs. Para lotes largos de locución, conviene generar todo de una vez.

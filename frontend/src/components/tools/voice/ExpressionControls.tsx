@@ -11,7 +11,6 @@ export interface Engine {
   estilo: boolean;
   emociones: boolean;
   hz: number;
-  usoComercial: boolean;
   nota: string;
   predeterminado?: boolean;
 }
@@ -70,7 +69,7 @@ export function ExpressionControls({ engines, motor, setMotor, estilo, setEstilo
         </label>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <p className={`min-w-0 flex-1 text-[11px] ${engine.usoComercial ? 'text-fg-subtle' : 'text-amber-600 dark:text-amber-400'}`}>
+        <p className="min-w-0 flex-1 text-[11px] text-fg-subtle">
           {engine.nota} · {Math.round(engine.hz / 1000)} kHz
         </p>
         {saved && saved.motor === engine.id && saved.efecto === efecto ? (
