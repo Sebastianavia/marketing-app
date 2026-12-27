@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Cpu, Download, Loader2, Mic, Power, RefreshCw, Trash2, Upload, Volume2 } from 'lucide-react';
 import { errorMessage } from '@/lib/errors';
 import { ExpressionControls, type Engine } from './ExpressionControls';
+import { VoiceHistory } from './VoiceHistory';
 
 /**
  * Voice Studio · VoiceStudio local (gratis): clona y genera voz en este PC con el servidor de VoiceStudio
@@ -60,6 +61,7 @@ export function LocalVoiceStudio() {
   const [estilo, setEstilo] = useState('');
   const [efecto, setEfecto] = useState('broadcast');
   const [saved, setSaved] = useState<{ motor: string; efecto: string } | null>(null);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const [generating, setGenerating] = useState(false);
   const [elapsed, setElapsed] = useState(0);
@@ -153,6 +155,7 @@ export function LocalVoiceStudio() {
       const lost = res.headers.get('X-Dropped-Text');
       if (lost) setError(`El motor se saltó parte del texto: «${decodeURIComponent(lost).slice(0, 160)}». Vuelve a generar esa parte.`);
       setNotice('Audio guardado en tu biblioteca (Proyectos → Generados). Costo: $0.');
+      setHistoryVersion((v) => v + 1);
       void loadStatus();
     } catch (e) {
       setError(errorMessage(e));
@@ -371,6 +374,8 @@ export function LocalVoiceStudio() {
           </section>
         </div>
       )}
+
+      {status && (status.activo || status.instalado) && <VoiceHistory version={historyVersion} />}
     </div>
   );
 }

@@ -80,7 +80,7 @@ const vozLocalGenerar = tool({
   run: async (editId, input) => {
     const p = await getEdit(editId);
     const rel = path.join('claude', `voz-local-${Date.now()}.mp3`);
-    const r = await generateLocalSpeech({ ...input, tool: EDITOR_TOOL_ID, destino: path.join(/*turbopackIgnore: true*/ p.carpeta, rel) }).catch(wrap);
+    const r = await generateLocalSpeech({ ...input, tool: EDITOR_TOOL_ID, editId, destino: path.join(/*turbopackIgnore: true*/ p.carpeta, rel) }).catch(wrap);
     await updateEdit(editId, (q) => logActivity(q, `Claude generó una locución local con VoiceStudio · ${r.motor} (${r.segundos.toFixed(1)} s, gratis).`));
     return {
       audio: rel.replace(/\\/g, '/'),

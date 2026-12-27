@@ -11,6 +11,7 @@ import { saveGenerated } from '@/lib/storage/generated-library';
 import { recordUsage } from '@/lib/usage/usage-store';
 import { ffmpeg } from '@/lib/editor/media';
 import { probeMedia } from '@/lib/video/ffmpeg';
+import { appendLocalHistory, groupHistory, readLocalHistory, type HistoryGroup, type VsHistoryRow } from './voice-history';
 
 /**
  * Voz local con VoiceStudio (github.com/debpalash/VoiceStudio, AGPL-3.0) — gratis, en este PC.
@@ -518,6 +519,8 @@ export interface LocalSpeechRequest {
   tool?: string;
   /** Si se da, el MP3 se escribe aquí; si no, en la biblioteca de Lulo. */
   destino?: string;
+  /** Edición del editor que lo pidió (historial). */
+  editId?: string;
 }
 
 export interface LocalSpeechResult {
@@ -607,6 +610,18 @@ export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeec
       description: `Locución local (gratis) · ${motor} · "${texto.slice(0, 60)}${texto.length > 60 ? '…' : ''}"`,
       units: texto.length, unit: 'caracteres', costUSD: 0, estimated: false, filePath: archivo,
     }).catch(() => null);
+    await appendLocalHistory({
+      id: res.headers.get('x-audio-id') || crypto.randomUUID().slice(0, 8),
+      fecha: new Date().toISOString(),
+      vozId: req.vozId ?? null,
+      texto,
+      archivo,
+      motor,
+      segundos: Number(segundos.toFixed(2)),
+      origen: req.editId ? 'editor' : 'voice-studio',
+      ...(req.editId ? { editId: req.editId } : {}),
+      idioma: req.idioma,
+    });
     return {
       archivo,
       segundos: Number(segundos.toFixed(2)),
@@ -616,4 +631,39 @@ export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeec
       textoPerdido: droppedText(res),
     };
   });
+}
+
+// ── Historial ───────────────────────────────────────────────────────────────
+
+/** Historial agrupado por el dueño de la voz: lo de Lulo y lo hecho en la app de VoiceStudio (si responde). */
+export async function localVoiceHistory(): Promise<HistoryGroup[]> {
+  const lulo = await readLocalHistory();
+  let app: VsHistoryRow[] = [];
+  let voices: VoiceStudioVoice[] = [];
+  if (await runningPort()) {
+    [app, voices] = await Promise.all([
+      vsFetch('/history?text_limit=2000').then((r) => r.json() as Promise<VsHistoryRow[]>).catch(() => []),
+      listVoices().catch(() => []),
+    ]);
+  }
+  return groupHistory(lulo, Array.isArray(app) ? app : [], voices);
+}
+
+/**
+ * Audio de un elemento del historial: el MP3 de Lulo (solo si ese archivo está anotado en el historial, nunca
+ * una ruta cualquiera) o el de la app de VoiceStudio (Ogg).
+ */
+export async function historyAudio(id: string): Promise<{ data: Buffer; tipo: string; nombre: string }> {
+  if (!/^[\w-]{4,64}$/.test(id)) throw new VoiceStudioError('Audio no válido.', 400);
+  const entry = (await readLocalHistory()).reverse().find((e) => e.id === id && e.archivo);
+  if (entry?.archivo) {
+    try {
+      return { data: await fs.readFile(entry.archivo), tipo: 'audio/mpeg', nombre: path.basename(entry.archivo) };
+    } catch {
+      throw new VoiceStudioError('El archivo de ese audio ya no existe.', 404);
+    }
+  }
+  if (!/^[0-9a-f]{8}$/.test(id)) throw new VoiceStudioError('Audio no encontrado.', 404);
+  const res = await vsFetch(`/audio/${id}.ogg`);
+  return { data: Buffer.from(await res.arrayBuffer()), tipo: 'audio/ogg', nombre: `voicestudio-${id}.ogg` };
 }
