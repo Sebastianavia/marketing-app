@@ -138,7 +138,7 @@ export interface AgentSpec {
   usage: { tool: string; description: string };
   /** Se antepone al mensaje si la sesión anterior se perdió. */
   lostSessionNote: string;
-  /** Techo de turnos por ejecución (--max-turns) para proteger la ventana de cupo. */
+  /** Techo opcional de pasos por ejecución (--max-turns). Sin valor = sin límite (ver turnModelOptions). */
   maxTurns?: number;
   /**
    * Skills de video (plugin lulo-video, ver video-skills.ts). `renderTool`: herramienta MCP que
@@ -518,7 +518,9 @@ async function turnModelOptions(spec: AgentSpec) {
   const userSettings = await getSettings().catch(() => ({ claudeModel: undefined, claudeEffort: undefined, orchestrator: undefined }));
   const model = process.env.CLAUDE_CODE_MODEL?.trim() || userSettings.claudeModel || CLAUDE_SUBSCRIPTION_MODEL;
   const effort = process.env.CLAUDE_CODE_EFFORT?.trim() || userSettings.claudeEffort || CLAUDE_DEFAULT_EFFORT;
-  const maxTurns = spec.maxTurns ?? (Number(process.env.CLAUDE_CODE_MAX_TURNS) || 40);
+  // Sin límite de pasos por defecto: una edición completa necesita muchos más de 40 y cortaba a Claude a la mitad.
+  // Los bucles los frena el circuit breaker (3 errores iguales seguidos). CLAUDE_CODE_MAX_TURNS=N lo vuelve a poner.
+  const maxTurns = spec.maxTurns ?? (Number(process.env.CLAUDE_CODE_MAX_TURNS) || 0);
   const useApiKey = (await getSettings().catch(() => ({ orchestrator: undefined }))).orchestrator === 'claude-apikey';
   if (useApiKey && !hasClaudeApiKey()) {
     throw new ClaudeCodeError('not_logged_in', 'Falta ANTHROPIC_AUTH_TOKEN en frontend/.env.local para usar Claude · API Key.');
