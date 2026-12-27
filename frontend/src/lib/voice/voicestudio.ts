@@ -6,6 +6,7 @@ import http from 'http';
 import os from 'os';
 import path from 'path';
 import { ensureDataDir } from '@/lib/data/data-dir';
+import { getSettings, updateSettings } from '@/lib/data/settings';
 import { saveGenerated } from '@/lib/storage/generated-library';
 import { recordUsage } from '@/lib/usage/usage-store';
 import { ffmpeg } from '@/lib/editor/media';
@@ -430,6 +431,8 @@ export interface VoiceStudioEngine {
   hz: number;
   usoComercial: boolean;
   nota: string;
+  /** Motor predeterminado guardado en Lulo (Voice Studio → «Guardar como predeterminado»). */
+  predeterminado?: boolean;
 }
 
 type RawEngine = {
@@ -446,7 +449,7 @@ let enginesCache: { at: number; list: VoiceStudioEngine[] } | null = null;
 
 /** Motores instalados en VoiceStudio que clonan voces, ordenados del mejor al más básico. */
 export async function listEngines(force = false): Promise<VoiceStudioEngine[]> {
-  if (!force && enginesCache && Date.now() - enginesCache.at < 60_000) return enginesCache.list;
+  if (!force && enginesCache && Date.now() - enginesCache.at < 60_000) return markDefault(enginesCache.list, (await localVoiceDefaults()).motor);
   const res = await vsFetch('/engines/tts');
   const j = (await res.json()) as { backends?: RawEngine[] };
   const rank = (id: string) => (ENGINE_PREFERENCE.indexOf(id) + 1 || 99);
@@ -468,7 +471,27 @@ export async function listEngines(force = false): Promise<VoiceStudioEngine[]> {
       };
     });
   enginesCache = { at: Date.now(), list };
-  return list;
+  return markDefault(list, (await localVoiceDefaults()).motor);
+}
+
+/** El predeterminado va primero y marcado; si no está instalado, manda el orden de calidad. */
+function markDefault(list: VoiceStudioEngine[], motor: string | null): VoiceStudioEngine[] {
+  const def = list.find((e) => e.id === motor) ?? list[0];
+  return def ? [{ ...def, predeterminado: true }, ...list.filter((e) => e !== def).map((e) => ({ ...e, predeterminado: false }))] : list;
+}
+
+/** Motor y acabado predeterminados (Lulo · settings.json). */
+export async function localVoiceDefaults(): Promise<{ motor: string | null; efecto: EffectPreset }> {
+  const s = await getSettings().catch(() => ({}) as Awaited<ReturnType<typeof getSettings>>);
+  const efecto = (EFFECT_PRESETS as readonly string[]).includes(s.voiceStudioEfecto ?? '') ? (s.voiceStudioEfecto as EffectPreset) : 'broadcast';
+  return { motor: s.voiceStudioMotor?.trim() || null, efecto };
+}
+
+export async function setLocalVoiceDefaults(o: { motor: string; efecto: EffectPreset }) {
+  if (!(o.motor in ENGINE_INFO)) throw new VoiceStudioError('Motor no válido.', 400);
+  if (!(EFFECT_PRESETS as readonly string[]).includes(o.efecto)) throw new VoiceStudioError('Acabado no válido.', 400);
+  await updateSettings({ voiceStudioMotor: o.motor, voiceStudioEfecto: o.efecto });
+  return localVoiceDefaults();
 }
 
 // ── Generar ─────────────────────────────────────────────────────────────────
@@ -483,11 +506,11 @@ export interface LocalSpeechRequest {
   /** 0,5–2 (1 = normal). */
   velocidad?: number;
   semilla?: number;
-  /** Motor de VoiceStudio (listEngines). Vacío = el mejor instalado. */
+  /** Motor de VoiceStudio (listEngines). Vacío = el predeterminado (o el mejor instalado). */
   motor?: string;
   /** Emoción/estilo por descripción ("alegre y enérgico", "susurrando") — solo motores con `estilo`. */
   estilo?: string;
-  /** Acabado de audio de VoiceStudio. Por defecto broadcast (volumen parejo, claro: ideal para redes). */
+  /** Acabado de audio de VoiceStudio. Vacío = el predeterminado (broadcast si no se guardó otro). */
   efecto?: EffectPreset;
   /** maxima (por defecto) o rapida. */
   calidad?: 'maxima' | 'rapida';
@@ -529,7 +552,7 @@ async function generationForm(req: LocalSpeechRequest, texto: string): Promise<{
   form.set('guidance_scale', '2.0');
   form.set('denoise', 'true');
   form.set('wav_bits', '24');
-  form.set('effect_preset', req.efecto ?? 'broadcast');
+  form.set('effect_preset', req.efecto ?? (await localVoiceDefaults()).efecto);
   form.set('verify_speech', 'true');
   if (req.estilo?.trim()) form.set('instruct', req.estilo.trim().slice(0, 300));
   return { form, motor: engine.id };

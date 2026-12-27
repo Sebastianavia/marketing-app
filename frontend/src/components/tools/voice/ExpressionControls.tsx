@@ -13,6 +13,7 @@ export interface Engine {
   hz: number;
   usoComercial: boolean;
   nota: string;
+  predeterminado?: boolean;
 }
 
 export const EFFECTS = [
@@ -36,9 +37,12 @@ interface Props {
   setEfecto: (v: string) => void;
   onTag: (tag: string) => void;
   field: string;
+  /** Motor y acabado guardados como predeterminados (los usa Claude del editor). */
+  saved: { motor: string; efecto: string } | null;
+  onSaveDefault: () => void;
 }
 
-export function ExpressionControls({ engines, motor, setMotor, estilo, setEstilo, efecto, setEfecto, onTag, field }: Props) {
+export function ExpressionControls({ engines, motor, setMotor, estilo, setEstilo, efecto, setEfecto, onTag, field, saved, onSaveDefault }: Props) {
   const engine = engines.find((e) => e.id === motor) ?? engines[0];
   if (!engine) return null;
   return (
@@ -65,9 +69,18 @@ export function ExpressionControls({ engines, motor, setMotor, estilo, setEstilo
           </select>
         </label>
       </div>
-      <p className={`text-[11px] ${engine.usoComercial ? 'text-fg-subtle' : 'text-amber-600 dark:text-amber-400'}`}>
-        {engine.nota} · {Math.round(engine.hz / 1000)} kHz
-      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className={`min-w-0 flex-1 text-[11px] ${engine.usoComercial ? 'text-fg-subtle' : 'text-amber-600 dark:text-amber-400'}`}>
+          {engine.nota} · {Math.round(engine.hz / 1000)} kHz
+        </p>
+        {saved && saved.motor === engine.id && saved.efecto === efecto ? (
+          <span className="text-[11px] text-emerald-600 dark:text-emerald-400">✓ Predeterminado (lo usa Claude)</span>
+        ) : (
+          <button type="button" onClick={onSaveDefault} className="rounded-md border border-line px-2 py-0.5 text-[11px] text-fg-muted hover:bg-surface-2 hover:text-fg">
+            Guardar como predeterminado
+          </button>
+        )}
+      </div>
       {engine.estilo && (
         <div className="space-y-1.5">
           <input value={estilo} onChange={(e) => setEstilo(e.target.value)} maxLength={300} placeholder="Emoción o estilo (opcional): p. ej. alegre y enérgico" className={field} aria-label="Emoción o estilo" />

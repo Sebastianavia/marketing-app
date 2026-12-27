@@ -59,6 +59,7 @@ export function LocalVoiceStudio() {
   const [motor, setMotor] = useState('');
   const [estilo, setEstilo] = useState('');
   const [efecto, setEfecto] = useState('broadcast');
+  const [saved, setSaved] = useState<{ motor: string; efecto: string } | null>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const [generating, setGenerating] = useState(false);
   const [elapsed, setElapsed] = useState(0);
@@ -79,6 +80,11 @@ export function LocalVoiceStudio() {
     setVoices(j.voces);
     setEngines(j.motores ?? []);
     setMotor((cur) => (cur && (j.motores ?? []).some((m) => m.id === cur) ? cur : (j.motores?.[0]?.id ?? '')));
+    const d = await fetch('/api/voicestudio/defaults', { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+    if (d?.efecto) {
+      setSaved(d.motor ? { motor: d.motor, efecto: d.efecto } : null);
+      setEfecto((cur) => (cur === 'broadcast' ? d.efecto : cur));
+    }
     setVoiceId((cur) => (cur && j.voces.some((v) => v.id === cur) ? cur : (j.voces[0]?.id ?? '')));
   }, []);
 
@@ -197,6 +203,16 @@ export function LocalVoiceStudio() {
 
   const ready = Boolean(status?.activo);
   const canStyle = Boolean((engines.find((e) => e.id === motor) ?? engines[0])?.estilo);
+  const saveDefault = async () => {
+    setError(null);
+    const m = motor || engines[0]?.id;
+    if (!m) return;
+    const res = await fetch('/api/voicestudio/defaults', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ motor: m, efecto }) });
+    if (!res.ok) return setError(await readError(res, 'No se pudo guardar el predeterminado.'));
+    const d = (await res.json()) as { motor: string; efecto: string };
+    setSaved(d);
+    setNotice('Guardado: Voice Studio y Claude del editor usarán este motor y acabado por defecto.');
+  };
   const insertTag = (tag: string) => {
     const el = textRef.current;
     const at = el ? el.selectionStart : texto.length;
@@ -280,7 +296,7 @@ export function LocalVoiceStudio() {
               </label>
             </div>
             <textarea ref={textRef} value={texto} onChange={(e) => setTexto(e.target.value)} rows={7} maxLength={8000} className={`${field} resize-y leading-relaxed`} aria-label="Texto a locutar" />
-            <ExpressionControls engines={engines} motor={motor} setMotor={setMotor} estilo={estilo} setEstilo={setEstilo} efecto={efecto} setEfecto={setEfecto} onTag={insertTag} field={field} />
+            <ExpressionControls engines={engines} motor={motor} setMotor={setMotor} estilo={estilo} setEstilo={setEstilo} efecto={efecto} setEfecto={setEfecto} onTag={insertTag} field={field} saved={saved} onSaveDefault={() => void saveDefault()} />
             <div className="flex flex-wrap items-center gap-3">
               <button type="button" onClick={() => void generate()} disabled={generating || !texto.trim() || !voiceId} className="btn-primary h-9 px-4 text-[13px]">
                 {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Volume2 className="h-4 w-4" />} {generating ? `Generando… ${elapsed} s` : 'Generar (gratis)'}

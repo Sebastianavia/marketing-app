@@ -19,7 +19,7 @@ const vozLocalVoces = tool({
   name: 'voz_local_voces',
   description:
     'VoiceStudio local (GRATIS, en este PC): estado, voces clonadas (id, nombre, idioma) y MOTORES instalados con sus etiquetas de expresión ' +
-    'y si aceptan emoción por descripción (estilo). El primero es el de mejor calidad. Úsalo antes de voz_local_generar. $0.',
+    'y si aceptan emoción por descripción (estilo). El primero (predeterminado: true) es el que eligió la persona: úsalo salvo que pida otro. Úsalo antes de voz_local_generar. $0.',
   schema: z.object({}),
   run: async () => {
     const estado = await voiceStudioStatus();
@@ -72,9 +72,9 @@ const vozLocalGenerar = tool({
     texto: z.string().trim().min(1).max(600).describe('Lo que se dice, con puntuación que marque las pausas y, si el motor las tiene, etiquetas como [laughter] donde ocurren.'),
     vozId: z.string().min(2).max(64).describe('id de voz_local_voces / voz_local_clonar.'),
     idioma: z.string().max(10).default('es'),
-    motor: z.string().max(40).optional().describe('id de motor de voz_local_voces. Vacío = el de mejor calidad instalado.'),
+    motor: z.string().max(40).optional().describe('id de motor de voz_local_voces. Vacío = el predeterminado de la persona (recomendado).'),
     estilo: z.string().max(300).optional().describe('Emoción/entrega en lenguaje natural (solo motores con estilo).'),
-    efecto: z.enum(EFFECT_PRESETS).optional().describe('Acabado: broadcast (por defecto, parejo y claro para redes), podcast (íntimo), cinematic (con aire), warm, bright, raw (sin procesar, si vas a mezclar tú).'),
+    efecto: z.enum(EFFECT_PRESETS).optional().describe('Acabado. Vacío = el predeterminado de la persona. Opciones: broadcast (parejo y claro para redes), podcast (íntimo), cinematic (con aire), warm, bright, raw (sin procesar, si vas a mezclar tú).'),
     velocidad: z.number().min(0.7).max(1.4).optional().describe('1 = normal.'),
   }),
   run: async (editId, input) => {

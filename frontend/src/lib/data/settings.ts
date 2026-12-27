@@ -14,6 +14,9 @@ export interface AppSettings {
   autoApproveDailyUSD?: number;
   /** Tope por pedido de la aprobación automática (0 o vacío = sin tope por pedido). */
   autoApproveMaxUSD?: number;
+  /** Voz local (VoiceStudio): motor y acabado predeterminados para Voice Studio y Claude del editor. */
+  voiceStudioMotor?: string;
+  voiceStudioEfecto?: string;
   /** Quién maneja guiones y escenas: gratis (Gemini) o Claude. */
   orchestrator?: 'free' | 'claude-subscription' | 'claude-apikey' | 'claude-cheap' | 'claude-quality';
   /** Modelo de Claude Code: opus, sonnet, haiku. */
