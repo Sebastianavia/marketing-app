@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import fsSync from 'fs';
 import http from 'http';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { ensureDataDir } from '@/lib/data/data-dir';
@@ -185,6 +186,20 @@ async function health(port: number, timeoutMs = 2500): Promise<Health | null> {
 const g = globalThis as unknown as { __luloVoiceStudio?: { starting?: Promise<number>; port?: number; queue: Promise<unknown> } };
 const state = (g.__luloVoiceStudio ??= { queue: Promise.resolve() });
 
+/** ¿Hay algo escuchando en el puerto? (un VoiceStudio ocupado puede tardar en contestar /health) */
+function portOpen(port: number, timeoutMs = 1500): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port });
+    const done = (v: boolean) => {
+      sock.destroy();
+      resolve(v);
+    };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
+}
+
 /** Puerto de un servidor que ya responde (la app primero, luego el de Lulo), o null. */
 async function runningPort(): Promise<{ port: number; h: Health } | null> {
   for (const port of [VS_APP_PORT, VS_LULO_PORT]) {
@@ -218,7 +233,7 @@ export async function voiceStudioStatus(): Promise<VoiceStudioStatus> {
   return { ...base, mensaje };
 }
 
-function spawnServer(install: VoiceStudioInstall, logFile: string) {
+function spawnServer(install: VoiceStudioInstall, logFile: string): { exited: () => number | null } {
   // Igual que la app de VoiceStudio: sin PYTHONHOME/PYTHONPATH heredados (romperían su .venv)
   const { PYTHONHOME: _h, PYTHONPATH: _p, ...base } = process.env;
   void _h;
@@ -246,8 +261,20 @@ function spawnServer(install: VoiceStudioInstall, logFile: string) {
     windowsHide: true,
     stdio: ['ignore', out, out],
   });
+  let code: number | null = null;
+  child.once('exit', (c) => (code = c ?? -1));
+  child.once('error', () => (code = -1));
   child.unref();
   fsSync.closeSync(out);
+  return { exited: () => code };
+}
+
+function logTail(file: string) {
+  try {
+    return fsSync.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-4).join(' · ').slice(-400);
+  } catch {
+    return '';
+  }
 }
 
 /** Devuelve el puerto de un servidor de VoiceStudio listo; lo arranca sin ventana si hace falta. */
@@ -255,6 +282,10 @@ export async function ensureVoiceStudio(): Promise<number> {
   const run = await runningPort();
   if (run) return run.port;
   if (state.starting) return state.starting;
+  // Ocupado generando: el puerto está abierto aunque /health tarde. No se lanza un segundo servidor.
+  for (const port of [VS_APP_PORT, VS_LULO_PORT]) {
+    if ((await portOpen(port)) && (await health(port, 15_000))) return port;
+  }
   const { install, sinPreparar } = findVoiceStudio();
   if (!install) {
     throw new VoiceStudioError(
@@ -266,11 +297,13 @@ export async function ensureVoiceStudio(): Promise<number> {
   }
   state.starting = (async () => {
     const logFile = path.join(/*turbopackIgnore: true*/ await ensureDataDir(), 'voicestudio-server.log');
-    spawnServer(install, logFile);
+    const child = spawnServer(install, logFile);
     const until = Date.now() + START_TIMEOUT_MS;
     while (Date.now() < until) {
       await new Promise((r) => setTimeout(r, 1500));
       if (await health(VS_LULO_PORT)) return VS_LULO_PORT;
+      const code = child.exited();
+      if (code !== null) throw new VoiceStudioError(`El servidor de VoiceStudio se cerró al arrancar (código ${code}). ${logTail(logFile)}`, 502);
     }
     throw new VoiceStudioError(`VoiceStudio no arrancó en 5 min. Mira el registro: ${logFile}`);
   })().finally(() => {
@@ -537,14 +570,21 @@ export interface LocalSpeechResult {
 async function generationForm(req: LocalSpeechRequest, texto: string): Promise<{ form: FormData; motor: string }> {
   const engines = await listEngines();
   if (!engines.length) throw new VoiceStudioError('VoiceStudio no tiene ningún motor de clonación listo.', 503);
-  const engine = req.motor ? engines.find((e) => e.id === req.motor) : engines[0];
+  // Sin motor pedido: el predeterminado; pero si se pide una emoción por descripción y el predeterminado no la
+  // entiende, el mejor motor que sí (en vez de fallar)
+  const wantsStyle = Boolean(req.estilo?.trim());
+  const engine = req.motor
+    ? engines.find((e) => e.id === req.motor)
+    : wantsStyle && !engines[0].estilo
+      ? (engines.find((e) => e.estilo) ?? engines[0])
+      : engines[0];
   if (!engine) throw new VoiceStudioError(`El motor «${req.motor}» no está instalado en VoiceStudio. Instalados: ${engines.map((e) => e.id).join(', ')}.`, 404);
   if (req.estilo?.trim() && !engine.estilo) {
     throw new VoiceStudioError(`El motor ${engine.id} no entiende emociones por descripción: usa sus etiquetas (${engine.etiquetas.join(' ') || 'ninguna'}) o un motor con estilo.`, 400);
   }
   const info = ENGINE_INFO[engine.id];
   const form = new FormData();
-  form.set('text', texto);
+  form.set('text', stripUnsupportedTags(texto, engine, engines));
   form.set('engine', engine.id);
   form.set('language', vsLanguage(req.idioma));
   if (req.vozId) form.set('profile_id', req.vozId);
@@ -559,6 +599,20 @@ async function generationForm(req: LocalSpeechRequest, texto: string): Promise<{
   form.set('verify_speech', 'true');
   if (req.estilo?.trim()) form.set('instruct', req.estilo.trim().slice(0, 300));
   return { form, motor: engine.id };
+}
+
+/**
+ * Quita las etiquetas de expresión ([laughter]…) que el motor elegido no entiende: si no, las leería en voz
+ * alta. Solo toca etiquetas conocidas de algún motor; cualquier otro corchete del texto se deja igual.
+ */
+export function stripUnsupportedTags(texto: string, engine: Pick<VoiceStudioEngine, 'etiquetas'>, all: Pick<VoiceStudioEngine, 'etiquetas'>[]): string {
+  const known = new Set(all.flatMap((e) => e.etiquetas.map((t) => t.toLowerCase())));
+  const ok = new Set(engine.etiquetas.map((t) => t.toLowerCase()));
+  const out = texto.replace(/\s*\[[^\]\n]{1,40}\]/g, (m) => {
+    const tag = m.trim().toLowerCase();
+    return known.has(tag) && !ok.has(tag) ? '' : m;
+  });
+  return out.replace(/ {2,}/g, ' ').trim() || texto;
 }
 
 function droppedText(res: Response): string | null {
@@ -596,7 +650,8 @@ export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeec
   if (texto.length > 8000) return Promise.reject(new VoiceStudioError('El texto es muy largo (máx. 8000 caracteres por audio).', 400));
   return serialized(async () => {
     // VoiceStudio no falla con un profile_id desconocido: generaría con otra voz sin avisar
-    if (req.vozId && !(await listVoices()).some((v) => v.id === req.vozId)) {
+    const voz = req.vozId ? (await listVoices()).find((v) => v.id === req.vozId) : undefined;
+    if (req.vozId && !voz) {
       throw new VoiceStudioError(`No existe la voz «${req.vozId}» en VoiceStudio. Mira las voces disponibles (voz_local_voces) o clónala primero.`, 404);
     }
     const { form, motor } = await generationForm(req, texto);
@@ -614,6 +669,7 @@ export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeec
       id: res.headers.get('x-audio-id') || crypto.randomUUID().slice(0, 8),
       fecha: new Date().toISOString(),
       vozId: req.vozId ?? null,
+      ...(voz ? { vozNombre: voz.nombre } : {}),
       texto,
       archivo,
       motor,

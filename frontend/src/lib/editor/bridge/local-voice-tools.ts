@@ -70,6 +70,9 @@ const vozLocalClonar = tool({
   }),
   run: async (editId, input) => {
     const p = await getEdit(editId);
+    // No duplicar: si ya hay una voz con ese nombre, se reutiliza (borrarla en Voice Studio para volver a clonar)
+    const existing = (await listVoices().catch(wrap)).find((v) => v.nombre.trim().toLowerCase() === input.nombre.trim().toLowerCase());
+    if (existing) return { vozId: existing.id, nombre: existing.nombre, reutilizada: true, nota: 'Ya existía una voz con ese nombre: se reutiliza. Para clonar de nuevo, usa otro nombre.' };
     const src = input.archivo ? await resolveEditFile(p, input.archivo) : editFile(p, p.original.archivo);
     if (input.hasta !== undefined && input.desde !== undefined && input.hasta <= input.desde) throw new BridgeToolError('`hasta` debe ser mayor que `desde`.');
     const voz = await cloneVoice({ nombre: input.nombre, audioPath: src, idioma: input.idioma, transcripcion: input.transcripcion, desde: input.desde, hasta: input.hasta }).catch(wrap);

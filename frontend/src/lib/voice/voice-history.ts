@@ -18,6 +18,8 @@ export interface LocalHistoryEntry {
   id: string;
   fecha: string;
   vozId: string | null;
+  /** Nombre de la voz al generar (por si VoiceStudio está apagado o la voz se borró). */
+  vozNombre?: string;
   texto: string;
   /** MP3 guardado por Lulo (null en lo hecho en la app de VoiceStudio). */
   archivo: string | null;
@@ -117,10 +119,13 @@ export function groupHistory(lulo: LocalHistoryEntry[], app: VsHistoryRow[], voi
     let gr = groups.get(key);
     if (!gr) {
       const nombre = e.vozId ? names.get(e.vozId) : undefined;
+      // Con VoiceStudio apagado no hay lista de voces: se usa el nombre guardado y no se da por borrada
+      const sinLista = names.size === 0;
+      const guardado = e.vozNombre ?? [...lulo].reverse().find((x) => x.vozId === e.vozId && x.vozNombre)?.vozNombre;
       gr = {
         vozId: e.vozId,
-        dueno: nombre ?? (e.vozId ? 'Voz borrada' : 'Sin voz clonada'),
-        existe: Boolean(nombre),
+        dueno: nombre ?? (e.vozId ? (guardado ? `${guardado}${sinLista ? '' : ' (borrada)'}` : sinLista ? `Voz ${e.vozId}` : 'Voz borrada') : 'Sin voz clonada'),
+        existe: Boolean(nombre) || (sinLista && Boolean(e.vozId)),
         total: 0,
         segundos: 0,
         ultimo: e.fecha,

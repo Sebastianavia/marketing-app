@@ -139,6 +139,19 @@ Rama: `feat/voice-studio-audio-local` · Fecha: 2026-12-26
   - OmniVoice a 32 pasos: 5,1 s en 185 s, recargando el modelo tras cambiar de motor.
   - Por eso la herramienta de Claude acepta hasta 600 caracteres por llamada y le pide no alternar motores.
 
+### Revisión de bugs 2 (2026-12-26)
+- **Historial con VoiceStudio apagado:** los audios de Lulo salían como «Voz borrada». Ahora cada entrada guarda `vozNombre` y solo se marca «(borrada)» si VoiceStudio responde y la voz ya no existe.
+- **Etiquetas leídas en voz alta:** al cambiar a un motor sin etiquetas (VoxCPM2), `[laughter]` se habría leído. Ahora se quitan las etiquetas conocidas que el motor elegido no entiende; otros corchetes se respetan.
+- **Servidor duplicado:** si VoiceStudio tardaba más de 2,5 s en `/health` mientras generaba, Lulo lanzaba otro servidor. Ahora, si el puerto está abierto, espera hasta 15 s antes de arrancar uno nuevo.
+- **Arranque fallido:** si el servidor se cierra al arrancar, Lulo lo detecta en segundos y muestra el final del registro, en vez de esperar 5 min.
+- **Voces duplicadas:** `voz_local_clonar` reutiliza una voz con el mismo nombre en vez de crear otra.
+- **Emoción sin motor:** si Claude pide `estilo` sin motor y el predeterminado no lo acepta, se usa el mejor motor que sí lo acepta, en vez de fallar.
+- **Complejidad:** `LocalVoiceStudio` (50) se separó en `VoiceLibraryPanel` (clonar y lista de voces).
+- **Pruebas:**
+  - 7 unitarias, incluida la de un servidor simulado que se cierra al arrancar.
+  - 4 de regresión real: arranque, reutilizar voz, un solo servidor durante la generación y cambio a VoxCPM2.
+  - Validación: `tsc`, lint (0 errores), `verify-improvements` 12/12, `npm run build`, Archify con 0 errores y 0 ciclos, y navegador sin errores en la consola.
+
 ## 5. Pendiente / riesgos
 - **Windows (PC de Sebastian):** rutas deducidas, sin probar. Si VoiceStudio no está instalado o nunca se abrió (su entorno no existe), Lulo lo dice y ofrece abrirlo una vez para que se prepare.
 - **Dos servidores a la vez:** si la app de VoiceStudio se abre mientras corre el de Lulo (3910), hay dos procesos con el modelo en memoria (~2,5 GB cada uno). Se descargan solos a los 15 min sin uso.
