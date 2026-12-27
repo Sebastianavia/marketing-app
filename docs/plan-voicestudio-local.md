@@ -1,0 +1,110 @@
+# Plan · Voz local con VoiceStudio en Lulo Studio
+
+Rama: `feat/voice-studio-audio-local` · Fecha: 2026-12-26
+
+## 1. Qué es VoiceStudio y cómo funciona (análisis del programa instalado)
+
+- **Programa:** VoiceStudio (github.com/debpalash/VoiceStudio), alternativa local a ElevenLabs: clonación de voz,
+  diseño de voz, doblaje, transcripción y audiolibros. Licencia **AGPL-3.0** (hay licencia comercial aparte).
+- **Versión:** el Mac tenía la **0.5.7**; se actualizó a la **0.6.3** (última estable, 2026-12-24; la 0.6.4 está en beta).
+  DMG descargado de los releases oficiales, SHA256 verificado contra `SHA256SUMS.txt`, firma Developer ID
+  «YUPCHA SOFTWARES PRIVATE LIMITED (CR8M2NTH2K)» notarizada por Apple (mismo equipo que la 0.5.7). La 0.5.7 quedó en la Papelera.
+- **Arquitectura:**
+  - App de escritorio (Electron) + **servidor FastAPI** en `127.0.0.1:3900`.
+  - El servidor corre en un entorno Python propio, que la app prepara con `uv`:
+    - **macOS:** `~/Library/Application Support/VoiceStudio/runtime/project/.venv` (unos 3,8 GB con PyTorch y los motores).
+    - **Windows:** `%APPDATA%\VoiceStudio\runtime\project\.venv\Scripts\python.exe` (sin verificar todavía en Windows).
+  - Comando con que la app lo arranca:
+    `.venv/bin/python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 3900` (cwd = `runtime/project`).
+  - **Datos:** voces, historial y base SQLite en `~/Library/Application Support/OmniVoice`
+    (Windows: `%APPDATA%\OmniVoice`; Linux: `~/.omnivoice`).
+  - Motores en `<datos>/engines`; los modelos en la caché de Hugging Face.
+  - Sin clave de API en local: confía en las conexiones de loopback.
+- **Motor por defecto:** `omnivoice` (k2-fsa/OmniVoice, Apache-2.0), más de 600 idiomas, clonación *zero-shot* con
+  referencia de hasta 20 s y GPU Apple (MPS) en este Mac. Otros motores instalables: IndexTTS2 (emociones),
+  CosyVoice, VoxCPM2, MOSS, Supertonic…
+- **Clonación (lo que hace el programa):**
+  1. `POST /profiles` (multipart) con `name`, `ref_audio`, `language` y `kind=clone`.
+  2. Si no se le pasa `ref_text`, transcribe la referencia sola (Whisper) y guarda el perfil. Elige la mejor ventana de 20 s (`ref_strategy: best_window`).
+- **Generación:** `POST /generate` (multipart) con:
+  - Parámetros principales: `text`, `language`, `profile_id` (o `ref_audio`), `speed`, `instruct`, `seed`, `effect_preset` (por defecto `broadcast`).
+  - Textos largos: los parte por frases (`max_chunk_chars`, por defecto 800) y une los trozos con *crossfade*.
+  - Respuesta: WAV mono de 24 kHz con cabeceras `x-audio-id`, `x-audio-duration`, `x-gen-time` y `x-seed`.
+  - También expone `/v1/audio/speech` compatible con OpenAI y un servidor MCP propio.
+- **Medido en este Mac (M-series, MPS):** con el modelo cargado, unos 3,5–7 s de cálculo por segundo de audio
+  (7,7 s de audio en 57 s; 2 s en 27 s con la carga incluida). La primera llamada carga el modelo (~2,5 GB).
+  El modelo se descarga de memoria tras 15 min sin uso (`OMNIVOICE_IDLE_TIMEOUT`, 900 s).
+- **Sin ventana:** probado. Con la app cerrada, el mismo comando arranca el servidor, ve las voces guardadas, clona y genera.
+
+## 2. Decisiones
+
+| Tema | Decisión | Por qué |
+|---|---|---|
+| Integración | **Lulo habla con el servidor local de VoiceStudio por HTTP.** No se copia su código. | Clona y genera exactamente igual que el programa, con sus motores y modelos, y se actualiza con él. Al ser un proceso separado, Lulo no queda bajo AGPL. |
+| ¿Hay que abrir VoiceStudio? | **No.** Si el servidor no responde, Lulo lo arranca sin ventana con el entorno de VoiceStudio. | Se usa todo desde Lulo. Si la app de VoiceStudio ya está abierta (puerto 3900), Lulo usa ese servidor. Si no, arranca el suyo en el **3910**, para no chocar si luego abres la app. |
+| Voces | **Las mismas voces de VoiceStudio.** | Una voz clonada en VoiceStudio sirve en Lulo y al revés. |
+| Costo | **$0.** | No pasa por aprobaciones ni por el límite diario. Queda en Costos con $0 y proveedor `voicestudio`, para saber qué se generó. |
+| Dónde se guarda | WAV de VoiceStudio convertido a **MP3**: en la biblioteca de Lulo (Voice Studio) o en `claude/` (editor). | Igual que los audios de ElevenLabs. |
+| Consentimiento | Claude solo clona la voz de la persona que aparece en el material de la edición, o una muestra que la persona dio. | Clonar voces ajenas sin permiso no se permite. |
+
+## 3. Qué se construye
+
+### 3.1 Servidor (Lulo)
+- `lib/voice/voicestudio.ts`: cliente de VoiceStudio.
+  - `voiceStudioStatus()`: instalado, servidor activo, versión, dispositivo y motor.
+  - `ensureVoiceStudio()`: usa el 3900 o el 3910. Si ninguno responde, arranca el servidor sin ventana (proceso desacoplado, registro en `<dataDir>/voicestudio-server.log`) y espera hasta 3 min.
+  - `listVoices()`, `cloneVoice()`, `deleteVoice()`.
+  - `generateSpeech()`: una a la vez, WAV → MP3 con FFmpeg, guardado en la biblioteca y registro en Costos con $0.
+- Rutas `app/api/voicestudio/`:
+  - `GET status`.
+  - `POST start`.
+  - `GET|POST|DELETE voices`: clonar con multipart.
+  - `POST tts`.
+  - Todas las que escriben o arrancan procesos van protegidas con `assertAppUiRequest`, para que solo las llame la ventana de Lulo.
+
+### 3.2 Voice Studio en Lulo (UI)
+- Selector de proveedor: **«ElevenLabs (de pago)» / «VoiceStudio · local (gratis)»**.
+- Panel local:
+  - Estado del servidor, con botón «Arrancar» si hace falta.
+  - Voces de VoiceStudio.
+  - Clonar: nombre + audio de 5–20 s + idioma; la transcripción es automática.
+  - Borrar voz, con confirmación.
+  - Generar: texto, voz, idioma y velocidad, con reproductor y descarga.
+  - Aviso de que tarda (unos 5 s de cálculo por segundo de audio).
+
+### 3.3 Claude en el editor (herramientas MCP, $0, sin aprobación)
+- `voz_local_voces`: voces de VoiceStudio y estado del servidor.
+- `voz_local_clonar`: clona desde un audio o video de la edición, o desde el original con `desde`/`hasta`. Recorta 5–20 s con FFmpeg y lo sube como referencia. Solo la voz de la persona del material.
+- `voz_local_generar`: texto + `vozId` + idioma/velocidad → `claude/voz-local-*.mp3` con la duración real. Sirve para locuciones, correcciones de palabras con la voz de la persona y audio para lip-sync con `seedance-2-5-flash`.
+- Prompt del editor: para voces, **primero VoiceStudio local** (gratis). ElevenLabs solo si la persona lo pide, si VoiceStudio no está o si hace falta algo que el local no tiene (doblaje completo de ElevenLabs).
+
+## 4. Pruebas
+- **Cliente:**
+  - Estado con el servidor arriba y abajo; arranque sin ventana.
+  - Clonar → generar → borrar con una voz de prueba.
+  - Conversión a MP3 y duración.
+- **Herramientas de Claude:**
+  - `voz_local_clonar` desde un tramo de video.
+  - `voz_local_generar` guarda en `claude/` dentro de la carpeta de la edición.
+- **App:**
+  - Validación: `tsc`, lint, `verify-improvements`, `npm run build`.
+  - Navegador: Voice Studio en modo local.
+
+### Resultados (2026-12-26, Mac M-series)
+- **Cliente:** con VoiceStudio apagado, Lulo arrancó el servidor sin ventana en el 3910 en unos 2 s. Leyó las 3 voces del programa, clonó una voz de prueba (transcripción automática), generó un MP3 de 3,4 s en 30 s y borró la voz.
+- **Herramientas de Claude:**
+  - `voz_local_voces` OK.
+  - `voz_local_clonar` desde el original con desde/hasta OK.
+  - `voz_local_generar` → `claude/voz-local-*.mp3` (3,1 s) OK.
+  - Rechaza rutas fuera de la edición.
+  - Deja el registro en el historial de la edición.
+- **App:**
+  - Voice Studio en modo local: genera 5,8 s de audio (84 s de cálculo, con el modelo recién cargado), con reproductor, descarga y guardado en la biblioteca. Sin errores en la consola.
+  - Validación: `tsc`, lint (0 errores), `verify-improvements` 12/12 y `npm run build` OK.
+
+## 5. Pendiente / riesgos
+- **Windows (PC de Sebastian):** rutas deducidas, sin probar. Si VoiceStudio no está instalado o nunca se abrió (su entorno no existe), Lulo lo dice y ofrece abrirlo una vez para que se prepare.
+- **Dos servidores a la vez:** si la app de VoiceStudio se abre mientras corre el de Lulo (3910), hay dos procesos con el modelo en memoria (~2,5 GB cada uno). Se descargan solos a los 15 min sin uso.
+- **Velocidad:** el local es más lento que ElevenLabs. Para lotes largos de locución, conviene generar todo de una vez.
+- **Cambios de la API de VoiceStudio:** se usa la API de la 0.6.3. Si una versión futura la cambia, el cliente lo detecta por la versión de `/health` y avisa.
+- **Licencia:** si algún día Lulo se distribuye con VoiceStudio incluido, hay que revisar la AGPL o pedir su licencia comercial.

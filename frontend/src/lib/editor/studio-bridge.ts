@@ -47,6 +47,7 @@ import {
 } from './bridge/shared';
 import { BRIDGE_VIDEO_AI_TOOLS } from './bridge/video-ai-tools';
 import { BRIDGE_UGC_TOOLS } from './bridge/ugc-tools';
+import { BRIDGE_LOCAL_VOICE_TOOLS } from './bridge/local-voice-tools';
 
 export { BridgeToolError, type EditorBridgeTool };
 
@@ -55,6 +56,7 @@ export { BridgeToolError, type EditorBridgeTool };
  *  - `bridge/shared.ts`: resolución de archivos, aprobaciones y helpers de pago
  *  - `bridge/video-ai-tools.ts`: Clonación Seedance, Video IA (Omni/Seedance) y Escalar Video
  *  - `bridge/ugc-tools.ts`: UGC Studio (storyboard → render → montaje)
+ *  - `bridge/local-voice-tools.ts`: voz local gratis con VoiceStudio (clonar y generar)
  *  - Este archivo: Avatares/Voces, Imágenes IA, Voz TTS, Avatar Studio y Clips IA
  */
 
@@ -588,6 +590,7 @@ export const EDITOR_STUDIO_BRIDGE_TOOLS: EditorBridgeTool[] = [
   clipIaGenerar,
   ...BRIDGE_VIDEO_AI_TOOLS,
   ...BRIDGE_UGC_TOOLS,
+  ...BRIDGE_LOCAL_VOICE_TOOLS,
 ].filter(Boolean);
 
 export { refundApproval };

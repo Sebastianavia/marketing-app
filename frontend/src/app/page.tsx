@@ -10,7 +10,7 @@ import { AvatarStudioView } from '@/components/tools/AvatarStudioView';
 import { UgcGeneratorView } from '@/components/tools/UgcGeneratorView';
 import { DeepSwapView } from '@/components/tools/DeepSwapView';
 import { TextToVideoModes } from '@/components/tools/TextToVideoModes';
-import { VoiceStudioView } from '@/components/tools/VoiceStudioView';
+import { VoiceStudioScreen } from '@/components/tools/voice/VoiceStudioScreen';
 import { ImageStudioView } from '@/components/tools/ImageStudioView';
 import { AvatarsView } from '@/components/tools/AvatarsView';
 import { useNavStore } from '@/store/useNavStore';
@@ -130,7 +130,7 @@ export default function Home() {
               {activeTool === 'avatar-studio' && <AvatarStudioView />}
               {activeTool === 'deep-swap' && <DeepSwapView />}
               {activeTool === 'text-to-video' && <TextToVideoModes />}
-              {activeTool === 'voice-studio' && <VoiceStudioView />}
+              {activeTool === 'voice-studio' && <VoiceStudioScreen />}
               {activeTool === 'image-studio' && <ImageStudioView />}
               {activeTool === 'avatars' && <AvatarsView />}
               {activeTool === 'prompt-library' && <PromptLibraryView />}
