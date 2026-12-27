@@ -1,7 +1,7 @@
 import path from 'path';
 import { z } from 'zod';
 import { errorMessage } from '@/lib/errors';
-import { EFFECT_PRESETS, cloneVoice, generateLocalSpeech, listEngines, listVoices, voiceStudioStatus, VoiceStudioError } from '@/lib/voice/voicestudio';
+import { EFFECT_PRESETS, cloneVoice, generateLocalSpeech, listEngines, listVoices, localVoiceDefaults, voiceStudioStatus, VoiceStudioError } from '@/lib/voice/voicestudio';
 import { editFile, getEdit, logActivity, updateEdit } from '../edit-store';
 import { BridgeToolError, EDITOR_TOOL_ID, bridgeTool as tool, resolveEditFile, type EditorBridgeTool } from './shared';
 
@@ -9,6 +9,26 @@ import { BridgeToolError, EDITOR_TOOL_ID, bridgeTool as tool, resolveEditFile, t
  * Voz local GRATIS con VoiceStudio (lib/voice/voicestudio.ts): Claude clona la voz de la persona del video
  * y genera las locuciones que necesite en `claude/`. $0, sin aprobación. Lulo arranca VoiceStudio sin ventana.
  */
+
+/** Cómo elegir motor y acabado por caso. La calidad siempre es la máxima (no se puede bajar desde aquí). */
+const GUIA = {
+  regla:
+    'Parte del predeterminado de la persona y cámbialo solo si el caso lo pide claramente. Dentro de un mismo video usa UNA sola combinación de motor para la misma voz (cambiar de motor cambia el timbre); el acabado puede variar por pieza.',
+  motor: {
+    predeterminado: 'Locución normal, frases nuevas o corregidas, lip-sync, risas, suspiros, sorpresa o preguntas expresivas: usa etiquetas dentro del texto.',
+    estilo:
+      'Si la parte necesita una EMOCIÓN o entrega sostenida que las etiquetas no dan (susurro, emoción intensa, tono dramático, narración cálida, enfado, tristeza), usa un motor con estilo (voxcpm2) con `estilo` descrito en palabras. También si el video es para un cliente/anuncio comercial y el predeterminado no es de uso comercial (usoComercial: false).',
+  },
+  acabado: {
+    broadcast: 'Por defecto: locución para Reels/TikTok, volumen parejo y claro sobre música.',
+    podcast: 'Voz íntima, confesional, cercana al micrófono (testimonio, ASMR suave).',
+    cinematic: 'Tráiler, intro dramática, narración épica.',
+    warm: 'Narración cálida o emotiva, marca cercana.',
+    bright: 'Voz enérgica de producto/tecnología, mucha presencia.',
+    raw: 'Si tú vas a procesar la voz (doblaje que debe coincidir con el audio original, mezcla especial) o para lip-sync.',
+  },
+  etiquetas: 'Solo las que lista el motor elegido, donde la persona realmente lo haría, 1–3 por audio. Para un cambio de emoción a mitad del texto, genera por partes.',
+};
 
 function wrap(err: unknown): never {
   if (err instanceof VoiceStudioError) throw new BridgeToolError(err.message, err.status);
@@ -19,14 +39,15 @@ const vozLocalVoces = tool({
   name: 'voz_local_voces',
   description:
     'VoiceStudio local (GRATIS, en este PC): estado, voces clonadas (id, nombre, idioma) y MOTORES instalados con sus etiquetas de expresión ' +
-    'y si aceptan emoción por descripción (estilo). El primero (predeterminado: true) es el que eligió la persona: úsalo salvo que pida otro. Úsalo antes de voz_local_generar. $0.',
+    'y si aceptan emoción por descripción (estilo), más una GUÍA para elegir motor y acabado según el caso. El primero (predeterminado: true) es el punto de partida que eligió la persona. Úsalo antes de voz_local_generar. $0.',
   schema: z.object({}),
   run: async () => {
     const estado = await voiceStudioStatus();
     if (!estado.instalado && !estado.activo) return { disponible: false, nota: estado.mensaje };
     try {
       const [voces, motores] = await Promise.all([listVoices(), listEngines()]);
-      return { disponible: true, estado: estado.mensaje, voces, motores, motorRecomendado: motores[0]?.id ?? null };
+      const def = motores.find((m) => m.predeterminado) ?? motores[0];
+      return { disponible: true, estado: estado.mensaje, voces, motores, motorPredeterminado: def?.id ?? null, efectoPredeterminado: (await localVoiceDefaults()).efecto, guia: GUIA };
     } catch (err) {
       return { disponible: false, nota: errorMessage(err) };
     }
@@ -62,7 +83,7 @@ const vozLocalGenerar = tool({
   description:
     'Genera GRATIS una locución MP3 con VoiceStudio en este PC (voz clonada con voz_local_clonar o de voz_local_voces) y la guarda en `claude/`. ' +
     'Sirve para locuciones, frases nuevas con la voz de la persona y el audio de lip-sync (pásalo en `audio` a seedance-2-5-flash). ' +
-    'Siempre con la mejor calidad configurada (máximos pasos, 24 bits, sin ruido, revisión de texto perdido). ' +
+    'Siempre con la mejor calidad (máximos pasos, 24 bits, sin ruido, revisión de texto perdido); tú eliges motor, acabado, estilo y etiquetas según el caso (guía en voz_local_voces). ' +
     'EXPRESIÓN: (1) `estilo` = emoción/entrega en lenguaje natural ("alegre y enérgico", "susurrando con suspenso", "serio y pausado") en motores con estilo (VoxCPM2); ' +
     '(2) etiquetas DENTRO del texto donde ocurren, solo las que lista voz_local_voces para ese motor (OmniVoice: [laughter], [sigh], [surprise-oh], [question-ah]…). ' +
     'Úsalas con medida: 1–3 por audio, donde la persona realmente lo haría. ' +
@@ -72,7 +93,7 @@ const vozLocalGenerar = tool({
     texto: z.string().trim().min(1).max(600).describe('Lo que se dice, con puntuación que marque las pausas y, si el motor las tiene, etiquetas como [laughter] donde ocurren.'),
     vozId: z.string().min(2).max(64).describe('id de voz_local_voces / voz_local_clonar.'),
     idioma: z.string().max(10).default('es'),
-    motor: z.string().max(40).optional().describe('id de motor de voz_local_voces. Vacío = el predeterminado de la persona (recomendado).'),
+    motor: z.string().max(40).optional().describe('id de motor de voz_local_voces. Vacío = el predeterminado de la persona. Cámbialo según la guía de voz_local_voces.'),
     estilo: z.string().max(300).optional().describe('Emoción/entrega en lenguaje natural (solo motores con estilo).'),
     efecto: z.enum(EFFECT_PRESETS).optional().describe('Acabado. Vacío = el predeterminado de la persona. Opciones: broadcast (parejo y claro para redes), podcast (íntimo), cinematic (con aire), warm, bright, raw (sin procesar, si vas a mezclar tú).'),
     velocidad: z.number().min(0.7).max(1.4).optional().describe('1 = normal.'),
