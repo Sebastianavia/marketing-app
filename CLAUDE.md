@@ -9,6 +9,7 @@
 - **Edición de Video con Claude Code (Opus 5.5) + FFmpeg + HyperFrames** (`frontend/src/lib/editor/`, `frontend/src/components/editor/`)
 - **Estilos de Edición reutilizables** (`editing-styles.ts`, `style-extractor.ts`, `EditingStylesPanel.tsx`) — extraen técnica de edición (animaciones, cambios de fondo, cortes, SFX, hooks) vía `yt-dlp` / MP4 + Contact Sheet + Gemini Flash, preservando siempre colores y fuentes de la marca del cliente.
 - **Lotes de videos (con selección múltiple *Marcar/Desmarcar todos*), Director Mode, Estudio Claude, Avatar Studio, UGC Studio, Voice Studio, Image Studio, Clonación IA y Text-to-Video (incluyendo Muse Video 2.0 Ext a ~$0.015/s)**.
+- **Voz local gratis con VoiceStudio** (`lib/voice/voicestudio.ts`, Voice Studio → «Local · gratis», herramientas `voz_local_*` del editor): clona y genera voz en el PC hablando con el servidor local de VoiceStudio (AGPL: **no copiar su código**). Predeterminado OmniVoice + Broadcast a calidad máxima. **Instalación y configuración paso a paso: [docs/setup-voicestudio.md](docs/setup-voicestudio.md)**; diagnóstico: `cd frontend && node scripts/voicestudio-doctor.mjs`.
 - **Integración con Lulo Feedback (`video-feedback`)** vía bucket compartido **Cloudflare R2 (`video-feedback`)**: subida con selector de carpeta, compresión inteligente H.264 (`crf 24 + faststart` para >25 MB), `.feedback.json`, `.lulo.json` y documentos compartidos `_lulo/*`. *(Cloudflare D1 permanece desactivado en producción por decisión del equipo; el almacenamiento activo es R2.)*
 - **Backend auxiliar Python** (`backend/`): utilidades FastAPI/CrewAI/HeyGen aisladas.
 
@@ -21,6 +22,9 @@ cd frontend && npm run dev
 
 # Verificar TypeScript y ESLint (objetivo: 0 errores)
 cd frontend && npx tsc --noEmit && npm run lint
+
+# Diagnóstico de la voz local (VoiceStudio): solo lee, dice qué falta
+cd frontend && node scripts/voicestudio-doctor.mjs
 
 # Suite de verificación rápida (11/11 checks + Contact Sheet real FFmpeg)
 cd frontend && node scripts/verify-improvements.mjs
