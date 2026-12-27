@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { NextRequest, NextResponse } from 'next/server';
 import { assertAppUiRequest } from '@/lib/director/local-guard';
-import { cloneVoice, deleteVoice, listVoices, VoiceStudioError } from '@/lib/voice/voicestudio';
+import { cloneVoice, deleteVoice, listEngines, listVoices, VoiceStudioError } from '@/lib/voice/voicestudio';
 import { vsError } from '../http';
 
 export const runtime = 'nodejs';
@@ -12,10 +12,11 @@ export const maxDuration = 300;
 
 const MAX_BYTES = 200 * 1024 * 1024;
 
-/** Voces de VoiceStudio (las mismas que en el programa). */
+/** Voces de VoiceStudio (las mismas que en el programa) y motores instalados. */
 export async function GET() {
   try {
-    return NextResponse.json({ voces: await listVoices() });
+    const [voces, motores] = await Promise.all([listVoices(), listEngines(true)]);
+    return NextResponse.json({ voces, motores });
   } catch (err) {
     return vsError(err, 'No se pudieron leer las voces de VoiceStudio.');
   }

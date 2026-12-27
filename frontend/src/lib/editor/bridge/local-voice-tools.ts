@@ -1,7 +1,7 @@
 import path from 'path';
 import { z } from 'zod';
 import { errorMessage } from '@/lib/errors';
-import { cloneVoice, generateLocalSpeech, listVoices, voiceStudioStatus, VoiceStudioError } from '@/lib/voice/voicestudio';
+import { EFFECT_PRESETS, cloneVoice, generateLocalSpeech, listEngines, listVoices, voiceStudioStatus, VoiceStudioError } from '@/lib/voice/voicestudio';
 import { editFile, getEdit, logActivity, updateEdit } from '../edit-store';
 import { BridgeToolError, EDITOR_TOOL_ID, bridgeTool as tool, resolveEditFile, type EditorBridgeTool } from './shared';
 
@@ -18,13 +18,15 @@ function wrap(err: unknown): never {
 const vozLocalVoces = tool({
   name: 'voz_local_voces',
   description:
-    'VoiceStudio local (GRATIS, en este PC): estado y voces clonadas disponibles (id, nombre, idioma). Úsalo antes de voz_local_generar. $0.',
+    'VoiceStudio local (GRATIS, en este PC): estado, voces clonadas (id, nombre, idioma) y MOTORES instalados con sus etiquetas de expresión ' +
+    'y si aceptan emoción por descripción (estilo). El primero es el de mejor calidad. Úsalo antes de voz_local_generar. $0.',
   schema: z.object({}),
   run: async () => {
     const estado = await voiceStudioStatus();
     if (!estado.instalado && !estado.activo) return { disponible: false, nota: estado.mensaje };
     try {
-      return { disponible: true, estado: estado.mensaje, voces: await listVoices() };
+      const [voces, motores] = await Promise.all([listVoices(), listEngines()]);
+      return { disponible: true, estado: estado.mensaje, voces, motores, motorRecomendado: motores[0]?.id ?? null };
     } catch (err) {
       return { disponible: false, nota: errorMessage(err) };
     }
@@ -60,19 +62,33 @@ const vozLocalGenerar = tool({
   description:
     'Genera GRATIS una locución MP3 con VoiceStudio en este PC (voz clonada con voz_local_clonar o de voz_local_voces) y la guarda en `claude/`. ' +
     'Sirve para locuciones, frases nuevas con la voz de la persona y el audio de lip-sync (pásalo en `audio` a seedance-2-5-flash). ' +
-    'Lento: ~4–7 s de cálculo por segundo de audio; máx. 1500 caracteres (~1,5 min de audio) por llamada: parte los textos largos por párrafos. Escucha el resultado (escuchar_audio) antes de montarlo. $0.',
+    'Siempre con la mejor calidad configurada (máximos pasos, 24 bits, sin ruido, revisión de texto perdido). ' +
+    'EXPRESIÓN: (1) `estilo` = emoción/entrega en lenguaje natural ("alegre y enérgico", "susurrando con suspenso", "serio y pausado") en motores con estilo (VoxCPM2); ' +
+    '(2) etiquetas DENTRO del texto donde ocurren, solo las que lista voz_local_voces para ese motor (OmniVoice: [laughter], [sigh], [surprise-oh], [question-ah]…). ' +
+    'Úsalas con medida: 1–3 por audio, donde la persona realmente lo haría. ' +
+    'MUY lento con calidad máxima: ~15–20 s de cálculo por segundo de audio (la primera llamada de un motor carga el modelo; no alternes motores sin necesidad). Máx. 600 caracteres (~40 s de audio) por llamada: parte por frases o por cambio de emoción. ' +
+    'Si vuelve `textoPerdido`, regenera esa parte. Escucha el resultado (escuchar_audio) antes de montarlo. $0.',
   schema: z.object({
-    texto: z.string().trim().min(1).max(1500).describe('Lo que se dice, con la puntuación que marque las pausas. Admite etiquetas dentro del texto: [laughter], [sigh].'),
+    texto: z.string().trim().min(1).max(600).describe('Lo que se dice, con puntuación que marque las pausas y, si el motor las tiene, etiquetas como [laughter] donde ocurren.'),
     vozId: z.string().min(2).max(64).describe('id de voz_local_voces / voz_local_clonar.'),
     idioma: z.string().max(10).default('es'),
+    motor: z.string().max(40).optional().describe('id de motor de voz_local_voces. Vacío = el de mejor calidad instalado.'),
+    estilo: z.string().max(300).optional().describe('Emoción/entrega en lenguaje natural (solo motores con estilo).'),
+    efecto: z.enum(EFFECT_PRESETS).optional().describe('Acabado: broadcast (por defecto, parejo y claro para redes), podcast (íntimo), cinematic (con aire), warm, bright, raw (sin procesar, si vas a mezclar tú).'),
     velocidad: z.number().min(0.7).max(1.4).optional().describe('1 = normal.'),
   }),
   run: async (editId, input) => {
     const p = await getEdit(editId);
     const rel = path.join('claude', `voz-local-${Date.now()}.mp3`);
     const r = await generateLocalSpeech({ ...input, tool: EDITOR_TOOL_ID, destino: path.join(/*turbopackIgnore: true*/ p.carpeta, rel) }).catch(wrap);
-    await updateEdit(editId, (q) => logActivity(q, `Claude generó una locución local con VoiceStudio (${r.segundos.toFixed(1)} s, gratis).`));
-    return { audio: rel.replace(/\\/g, '/'), segundos: r.segundos, costoUSD: 0 };
+    await updateEdit(editId, (q) => logActivity(q, `Claude generó una locución local con VoiceStudio · ${r.motor} (${r.segundos.toFixed(1)} s, gratis).`));
+    return {
+      audio: rel.replace(/\\/g, '/'),
+      segundos: r.segundos,
+      motor: r.motor,
+      ...(r.textoPerdido ? { textoPerdido: r.textoPerdido, aviso: 'El motor se saltó este texto: regenéralo.' } : {}),
+      costoUSD: 0,
+    };
   },
 });
 

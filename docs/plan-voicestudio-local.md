@@ -119,6 +119,26 @@ Rama: `feat/voice-studio-audio-local` · Fecha: 2026-12-26
   - Archify: 0 errores y 0 ciclos.
   - Lo que no se pudo: ejecutar en un Windows real desde este Mac. **Falta probarlo en el PC de Sebastian.**
 
+### Emociones, etiquetas y calidad máxima (2026-12-26)
+- **Todo vive dentro de VoiceStudio:** motores, modelos y entornos los instala VoiceStudio en su carpeta (`OmniVoice/engines`, caché de Hugging Face). Lulo solo elige motor y parámetros.
+- **Motor instalado: VoxCPM2** (`POST /engines/sidecar/voxcpm2/install`). Pesos Apache-2.0, 48 kHz y 30 idiomas con español; emoción y estilo por descripción (`instruct`). Los pesos ocupan **12 GB** en `~/.cache/huggingface`.
+- **Licencias según el registro de VoiceStudio:**
+  - **OmniVoice (el motor por defecto): pesos CC-BY-NC, uso NO comercial.** Por eso Lulo prefiere VoxCPM2 y marca OmniVoice con aviso.
+  - **VoxCPM2 y CosyVoice:** Apache-2.0.
+- **Calidad máxima, siempre:**
+  - OmniVoice: `num_step` 32, el preset de calidad de VoiceStudio (por defecto 16). VoxCPM2: 25 (por defecto 10).
+  - `guidance_scale` 2.0, `denoise`, `wav_bits` 24 y `verify_speech`: Whisper revisa si el motor se saltó texto y Lulo lo informa (`textoPerdido`).
+  - MP3 a 320 kbps (48 kHz en VoxCPM2). `effect_preset` elegible; por defecto `broadcast`.
+- **Expresión:**
+  - `estilo` (descripción libre) en motores que lo aceptan. Si un motor no lo acepta, se rechaza con un mensaje que lista sus etiquetas.
+  - Etiquetas dentro del texto: `voz_local_voces` las lista por motor (OmniVoice: `[laughter]`, `[sigh]`, `[surprise-oh]`…).
+  - En la UI: selector de motor y acabado, ideas de estilo y botones que insertan la etiqueta donde está el cursor.
+- **Bug corregido:** `fetch` de Node (undici) corta a los 5 min sin cabeceras aunque se pida más. Las llamadas a VoiceStudio ahora usan `node:http` con el tiempo configurado (20 min).
+- **Medido en este Mac:**
+  - VoxCPM2: 4,2 s de audio en 615 s la primera vez (descarga y carga del modelo) y 3,8 s en 72 s con el modelo cargado.
+  - OmniVoice a 32 pasos: 5,1 s en 185 s, recargando el modelo tras cambiar de motor.
+  - Por eso la herramienta de Claude acepta hasta 600 caracteres por llamada y le pide no alternar motores.
+
 ## 5. Pendiente / riesgos
 - **Windows (PC de Sebastian):** rutas deducidas, sin probar. Si VoiceStudio no está instalado o nunca se abrió (su entorno no existe), Lulo lo dice y ofrece abrirlo una vez para que se prepare.
 - **Dos servidores a la vez:** si la app de VoiceStudio se abre mientras corre el de Lulo (3910), hay dos procesos con el modelo en memoria (~2,5 GB cada uno). Se descargan solos a los 15 min sin uso.

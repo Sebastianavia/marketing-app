@@ -2,6 +2,7 @@ import { spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import fsSync from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
 import { ensureDataDir } from '@/lib/data/data-dir';
@@ -276,9 +277,38 @@ export async function ensureVoiceStudio(): Promise<number> {
   return state.starting;
 }
 
-async function vsFetch(pathname: string, init: RequestInit & { timeoutMs?: number } = {}) {
+/**
+ * Petición al servidor de VoiceStudio con node:http. No se usa `fetch` aquí: su cliente (undici) corta a los
+ * 5 min sin cabeceras (headersTimeout) aunque se pida más, y una generación larga o la primera de un motor
+ * (descarga su modelo) tarda más que eso. Devuelve un Response normal.
+ */
+async function vsFetch(pathname: string, init: { method?: string; body?: FormData; timeoutMs?: number } = {}): Promise<Response> {
   const port = await ensureVoiceStudio();
-  const res = await fetch(`http://127.0.0.1:${port}${pathname}`, { ...init, signal: AbortSignal.timeout(init.timeoutMs ?? 60_000), cache: 'no-store' });
+  let payload: Buffer | undefined;
+  const headers: Record<string, string> = {};
+  if (init.body) {
+    const req = new Request('http://127.0.0.1/', { method: 'POST', body: init.body });
+    payload = Buffer.from(await req.arrayBuffer());
+    headers['content-type'] = req.headers.get('content-type') ?? 'application/octet-stream';
+    headers['content-length'] = String(payload.length);
+  }
+  const timeoutMs = init.timeoutMs ?? 60_000;
+  const res = await new Promise<Response>((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port, path: pathname, method: init.method ?? 'GET', headers }, (incoming) => {
+      const chunks: Buffer[] = [];
+      incoming.on('data', (c: Buffer) => chunks.push(c));
+      incoming.on('end', () => {
+        const h = new Headers();
+        for (const [k, v] of Object.entries(incoming.headers)) if (v !== undefined) h.set(k, Array.isArray(v) ? v.join(', ') : v);
+        const status = incoming.statusCode ?? 502;
+        resolve(new Response(status === 204 || status === 304 ? null : new Uint8Array(Buffer.concat(chunks)), { status, headers: h }));
+      });
+      incoming.on('error', reject);
+    });
+    r.setTimeout(timeoutMs, () => r.destroy(new VoiceStudioError(`VoiceStudio no respondió en ${Math.round(timeoutMs / 60_000)} min.`, 504)));
+    r.on('error', reject);
+    r.end(payload);
+  });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     let detail = body.slice(0, 300);
@@ -368,6 +398,84 @@ export async function deleteVoice(id: string) {
 
 // ── Generar ─────────────────────────────────────────────────────────────────
 
+// ── Motores (todos viven dentro de VoiceStudio) ─────────────────────────────
+
+/**
+ * Lo que Lulo sabe de cada motor de VoiceStudio que clona voces. Los motores, modelos y entornos los instala
+ * y guarda VoiceStudio en su carpeta de datos; Lulo solo elige cuál usar.
+ *  - pasos: «pasos de cálculo» con la mejor calidad (más = mejor y más lento). OmniVoice usa 32, el preset de
+ *    calidad de VoiceStudio para audiolibros (por defecto 16); VoxCPM2 usa 25 (por defecto 10, máx. 64).
+ *  - comercial: licencia de los pesos según el registro de licencias de VoiceStudio 0.6.3.
+ */
+const ENGINE_INFO: Record<string, { pasos: number; rapido: number; hz: number; comercial: boolean; nota: string }> = {
+  voxcpm2: { pasos: 25, rapido: 10, hz: 48000, comercial: true, nota: 'Calidad de estudio 48 kHz; emoción y estilo por descripción (Apache-2.0).' },
+  omnivoice: { pasos: 32, rapido: 16, hz: 24000, comercial: false, nota: 'Rápido, 600+ idiomas, etiquetas de expresión. Pesos CC-BY-NC: uso NO comercial.' },
+  'omnivoice-mlx': { pasos: 32, rapido: 16, hz: 24000, comercial: false, nota: 'OmniVoice optimizado para Apple Silicon (CC-BY-NC: uso NO comercial).' },
+  'omnivoice-gguf': { pasos: 32, rapido: 16, hz: 24000, comercial: false, nota: 'OmniVoice cuantizado (CC-BY-NC: uso NO comercial).' },
+  cosyvoice: { pasos: 0, rapido: 0, hz: 24000, comercial: true, nota: 'CosyVoice 3: estilo por descripción (Apache-2.0).' },
+  indextts2: { pasos: 0, rapido: 0, hz: 24000, comercial: false, nota: 'IndexTTS 2.5: emociones graduadas (licencia propia, revisar).' },
+};
+/** Orden de preferencia para «mejor calidad»: primero los de uso comercial y mayor calidad. */
+const ENGINE_PREFERENCE = ['voxcpm2', 'cosyvoice', 'omnivoice', 'omnivoice-mlx', 'omnivoice-gguf', 'indextts2'];
+
+export interface VoiceStudioEngine {
+  id: string;
+  nombre: string;
+  /** Etiquetas que entiende dentro del texto, p. ej. [laughter]. */
+  etiquetas: string[];
+  /** Acepta emoción/estilo por descripción libre (campo `estilo`). */
+  estilo: boolean;
+  /** Emociones graduadas (IndexTTS). */
+  emociones: boolean;
+  hz: number;
+  usoComercial: boolean;
+  nota: string;
+}
+
+type RawEngine = {
+  id: string;
+  display_name?: string;
+  available?: boolean;
+  supports_cloning?: boolean;
+  supports_emotion?: boolean;
+  instruct_vocabulary?: string;
+  expression_caps?: { emotion?: string; tags?: string[] };
+};
+
+let enginesCache: { at: number; list: VoiceStudioEngine[] } | null = null;
+
+/** Motores instalados en VoiceStudio que clonan voces, ordenados del mejor al más básico. */
+export async function listEngines(force = false): Promise<VoiceStudioEngine[]> {
+  if (!force && enginesCache && Date.now() - enginesCache.at < 60_000) return enginesCache.list;
+  const res = await vsFetch('/engines/tts');
+  const j = (await res.json()) as { backends?: RawEngine[] };
+  const rank = (id: string) => (ENGINE_PREFERENCE.indexOf(id) + 1 || 99);
+  const list = (j.backends ?? [])
+    .filter((b) => b.available && b.supports_cloning && b.id in ENGINE_INFO)
+    .sort((a, b) => rank(a.id) - rank(b.id))
+    .map((b) => {
+      const info = ENGINE_INFO[b.id];
+      const emo = b.expression_caps?.emotion ?? 'none';
+      return {
+        id: b.id,
+        nombre: b.display_name ?? b.id,
+        etiquetas: b.expression_caps?.tags ?? [],
+        estilo: b.instruct_vocabulary === 'freeform' && (emo === 'direction' || emo === 'graded'),
+        emociones: Boolean(b.supports_emotion),
+        hz: info.hz,
+        usoComercial: info.comercial,
+        nota: info.nota,
+      };
+    });
+  enginesCache = { at: Date.now(), list };
+  return list;
+}
+
+// ── Generar ─────────────────────────────────────────────────────────────────
+
+export const EFFECT_PRESETS = ['broadcast', 'raw', 'podcast', 'cinematic', 'warm', 'bright'] as const;
+export type EffectPreset = (typeof EFFECT_PRESETS)[number];
+
 export interface LocalSpeechRequest {
   texto: string;
   vozId?: string;
@@ -375,6 +483,14 @@ export interface LocalSpeechRequest {
   /** 0,5–2 (1 = normal). */
   velocidad?: number;
   semilla?: number;
+  /** Motor de VoiceStudio (listEngines). Vacío = el mejor instalado. */
+  motor?: string;
+  /** Emoción/estilo por descripción ("alegre y enérgico", "susurrando") — solo motores con `estilo`. */
+  estilo?: string;
+  /** Acabado de audio de VoiceStudio. Por defecto broadcast (volumen parejo, claro: ideal para redes). */
+  efecto?: EffectPreset;
+  /** maxima (por defecto) o rapida. */
+  calidad?: 'maxima' | 'rapida';
   /** Herramienta que aparece en Costos. */
   tool?: string;
   /** Si se da, el MP3 se escribe aquí; si no, en la biblioteca de Lulo. */
@@ -386,9 +502,68 @@ export interface LocalSpeechResult {
   segundos: number;
   segundosCalculo: number | null;
   semilla: number | null;
+  motor: string;
+  /** Texto que el motor se saltó (VoiceStudio lo revisa con transcripción); vacío = completo. */
+  textoPerdido: string | null;
 }
 
-/** Locución con VoiceStudio en este PC ($0). Devuelve un MP3 (biblioteca o `destino`). */
+/** Elige el motor y arma el formulario de /generate con la mejor calidad. */
+async function generationForm(req: LocalSpeechRequest, texto: string): Promise<{ form: FormData; motor: string }> {
+  const engines = await listEngines();
+  if (!engines.length) throw new VoiceStudioError('VoiceStudio no tiene ningún motor de clonación listo.', 503);
+  const engine = req.motor ? engines.find((e) => e.id === req.motor) : engines[0];
+  if (!engine) throw new VoiceStudioError(`El motor «${req.motor}» no está instalado en VoiceStudio. Instalados: ${engines.map((e) => e.id).join(', ')}.`, 404);
+  if (req.estilo?.trim() && !engine.estilo) {
+    throw new VoiceStudioError(`El motor ${engine.id} no entiende emociones por descripción: usa sus etiquetas (${engine.etiquetas.join(' ') || 'ninguna'}) o un motor con estilo.`, 400);
+  }
+  const info = ENGINE_INFO[engine.id];
+  const form = new FormData();
+  form.set('text', texto);
+  form.set('engine', engine.id);
+  form.set('language', vsLanguage(req.idioma));
+  if (req.vozId) form.set('profile_id', req.vozId);
+  if (req.velocidad) form.set('speed', String(Math.min(2, Math.max(0.5, req.velocidad))));
+  if (req.semilla !== undefined) form.set('seed', String(Math.trunc(req.semilla)));
+  const pasos = req.calidad === 'rapida' ? info.rapido : info.pasos;
+  if (pasos > 0) form.set('num_step', String(pasos));
+  form.set('guidance_scale', '2.0');
+  form.set('denoise', 'true');
+  form.set('wav_bits', '24');
+  form.set('effect_preset', req.efecto ?? 'broadcast');
+  form.set('verify_speech', 'true');
+  if (req.estilo?.trim()) form.set('instruct', req.estilo.trim().slice(0, 300));
+  return { form, motor: engine.id };
+}
+
+function droppedText(res: Response): string | null {
+  const raw = res.headers.get('x-omnivoice-dropped-text');
+  if (!raw) return Number(res.headers.get('x-omnivoice-dropped-chunks')) > 0 ? '(parte del texto)' : null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** WAV de VoiceStudio → MP3 320 kbps (misma frecuencia del motor) en `destino` o la biblioteca. */
+async function saveAsMp3(wav: Buffer, destino?: string): Promise<string> {
+  const tmpDir = await fs.mkdtemp(path.join(/*turbopackIgnore: true*/ os.tmpdir(), 'lulo-vs-'));
+  try {
+    const wavPath = path.join(/*turbopackIgnore: true*/ tmpDir, 'voz.wav');
+    const mp3Path = path.join(/*turbopackIgnore: true*/ tmpDir, 'voz.mp3');
+    await fs.writeFile(wavPath, wav);
+    await ffmpeg({ args: ['-y', '-i', wavPath, '-c:a', 'libmp3lame', '-b:a', '320k', mp3Path] });
+    const mp3 = await fs.readFile(mp3Path);
+    if (!destino) return saveGenerated('audio', mp3, 'mp3', crypto.randomUUID());
+    await fs.mkdir(path.dirname(destino), { recursive: true });
+    await fs.writeFile(destino, mp3);
+    return destino;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** Locución con VoiceStudio en este PC ($0), con la mejor calidad configurada. Devuelve un MP3. */
 export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeechResult> {
   const texto = req.texto.trim();
   if (!texto) return Promise.reject(new VoiceStudioError('El texto está vacío.', 400));
@@ -398,44 +573,24 @@ export function generateLocalSpeech(req: LocalSpeechRequest): Promise<LocalSpeec
     if (req.vozId && !(await listVoices()).some((v) => v.id === req.vozId)) {
       throw new VoiceStudioError(`No existe la voz «${req.vozId}» en VoiceStudio. Mira las voces disponibles (voz_local_voces) o clónala primero.`, 404);
     }
-    const form = new FormData();
-    form.set('text', texto);
-    form.set('language', vsLanguage(req.idioma));
-    if (req.vozId) form.set('profile_id', req.vozId);
-    if (req.velocidad) form.set('speed', String(Math.min(2, Math.max(0.5, req.velocidad))));
-    if (req.semilla !== undefined) form.set('seed', String(Math.trunc(req.semilla)));
+    const { form, motor } = await generationForm(req, texto);
     const res = await vsFetch('/generate', { method: 'POST', body: form, timeoutMs: GENERATE_TIMEOUT_MS });
     const wav = Buffer.from(await res.arrayBuffer());
     if (wav.length < 1000) throw new VoiceStudioError('VoiceStudio devolvió un audio vacío.', 502);
-    const tmpDir = await fs.mkdtemp(path.join(/*turbopackIgnore: true*/ os.tmpdir(), 'lulo-vs-'));
-    try {
-      const wavPath = path.join(/*turbopackIgnore: true*/ tmpDir, 'voz.wav');
-      const mp3Path = path.join(/*turbopackIgnore: true*/ tmpDir, 'voz.mp3');
-      await fs.writeFile(wavPath, wav);
-      await ffmpeg({ args: ['-y', '-i', wavPath, '-c:a', 'libmp3lame', '-b:a', '192k', mp3Path] });
-      const mp3 = await fs.readFile(mp3Path);
-      let archivo: string;
-      if (req.destino) {
-        await fs.mkdir(path.dirname(req.destino), { recursive: true });
-        await fs.writeFile(req.destino, mp3);
-        archivo = req.destino;
-      } else {
-        archivo = await saveGenerated('audio', mp3, 'mp3', crypto.randomUUID());
-      }
-      const segundos = Number(res.headers.get('x-audio-duration')) || (await probeMedia(archivo).catch(() => null))?.duration || 0;
-      await recordUsage({
-        tool: req.tool ?? 'voice-studio', kind: 'audio', provider: 'voicestudio', model: 'omnivoice',
-        description: `Locución local (gratis) · "${texto.slice(0, 60)}${texto.length > 60 ? '…' : ''}"`,
-        units: texto.length, unit: 'caracteres', costUSD: 0, estimated: false, filePath: archivo,
-      }).catch(() => null);
-      return {
-        archivo,
-        segundos: Number(segundos.toFixed(2)),
-        segundosCalculo: Number(res.headers.get('x-gen-time')) || null,
-        semilla: Number(res.headers.get('x-seed')) || null,
-      };
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    }
+    const archivo = await saveAsMp3(wav, req.destino);
+    const segundos = Number(res.headers.get('x-audio-duration')) || (await probeMedia(archivo).catch(() => null))?.duration || 0;
+    await recordUsage({
+      tool: req.tool ?? 'voice-studio', kind: 'audio', provider: 'voicestudio', model: motor,
+      description: `Locución local (gratis) · ${motor} · "${texto.slice(0, 60)}${texto.length > 60 ? '…' : ''}"`,
+      units: texto.length, unit: 'caracteres', costUSD: 0, estimated: false, filePath: archivo,
+    }).catch(() => null);
+    return {
+      archivo,
+      segundos: Number(segundos.toFixed(2)),
+      segundosCalculo: Number(res.headers.get('x-gen-time')) || null,
+      semilla: Number(res.headers.get('x-seed')) || null,
+      motor,
+      textoPerdido: droppedText(res),
+    };
   });
 }

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Cpu, Download, Loader2, Mic, Power, RefreshCw, Trash2, Upload, Volume2 } from 'lucide-react';
 import { errorMessage } from '@/lib/errors';
+import { ExpressionControls, type Engine } from './ExpressionControls';
 
 /**
  * Voice Studio · VoiceStudio local (gratis): clona y genera voz en este PC con el servidor de VoiceStudio
@@ -54,9 +55,14 @@ export function LocalVoiceStudio() {
   const [texto, setTexto] = useState('Hola, esta es mi voz generada en local con Lulo Studio, gratis y sin salir de mi computador.');
   const [idioma, setIdioma] = useState('es');
   const [velocidad, setVelocidad] = useState(1);
+  const [engines, setEngines] = useState<Engine[]>([]);
+  const [motor, setMotor] = useState('');
+  const [estilo, setEstilo] = useState('');
+  const [efecto, setEfecto] = useState('broadcast');
+  const textRef = useRef<HTMLTextAreaElement>(null);
   const [generating, setGenerating] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [audio, setAudio] = useState<{ url: string; segundos: number; calculo: number | null; nombre: string } | null>(null);
+  const [audio, setAudio] = useState<{ url: string; segundos: number; calculo: number | null; nombre: string; motor: string } | null>(null);
 
   const [cloneName, setCloneName] = useState('');
   const [cloneLang, setCloneLang] = useState('es');
@@ -69,8 +75,10 @@ export function LocalVoiceStudio() {
   const loadVoices = useCallback(async () => {
     const res = await fetch('/api/voicestudio/voices', { cache: 'no-store' });
     if (!res.ok) throw new Error(await readError(res, 'No se pudieron leer las voces.'));
-    const j = (await res.json()) as { voces: Voice[] };
+    const j = (await res.json()) as { voces: Voice[]; motores?: Engine[] };
     setVoices(j.voces);
+    setEngines(j.motores ?? []);
+    setMotor((cur) => (cur && (j.motores ?? []).some((m) => m.id === cur) ? cur : (j.motores?.[0]?.id ?? '')));
     setVoiceId((cur) => (cur && j.voces.some((v) => v.id === cur) ? cur : (j.voces[0]?.id ?? '')));
   }, []);
 
@@ -125,7 +133,7 @@ export function LocalVoiceStudio() {
       const res = await fetch('/api/voicestudio/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ texto, vozId: voiceId || undefined, idioma: idioma || undefined, velocidad }),
+        body: JSON.stringify({ texto, vozId: voiceId || undefined, idioma: idioma || undefined, velocidad, motor: motor || undefined, estilo: canStyle && estilo.trim() ? estilo.trim() : undefined, efecto }),
       });
       if (!res.ok) throw new Error(await readError(res, 'No se pudo generar el audio.'));
       const blob = await res.blob();
@@ -134,7 +142,10 @@ export function LocalVoiceStudio() {
         segundos: Number(res.headers.get('X-Duration-Seconds')) || 0,
         calculo: Number(res.headers.get('X-Gen-Seconds')) || null,
         nombre: `voz-local-${Date.now()}.mp3`,
+        motor: res.headers.get('X-Engine') ?? '',
       });
+      const lost = res.headers.get('X-Dropped-Text');
+      if (lost) setError(`El motor se saltó parte del texto: «${decodeURIComponent(lost).slice(0, 160)}». Vuelve a generar esa parte.`);
       setNotice('Audio guardado en tu biblioteca (Proyectos → Generados). Costo: $0.');
       void loadStatus();
     } catch (e) {
@@ -185,6 +196,14 @@ export function LocalVoiceStudio() {
   };
 
   const ready = Boolean(status?.activo);
+  const canStyle = Boolean((engines.find((e) => e.id === motor) ?? engines[0])?.estilo);
+  const insertTag = (tag: string) => {
+    const el = textRef.current;
+    const at = el ? el.selectionStart : texto.length;
+    const next = `${texto.slice(0, at)}${at > 0 && texto[at - 1] !== ' ' ? ' ' : ''}${tag} ${texto.slice(at)}`;
+    setTexto(next.slice(0, 8000));
+    requestAnimationFrame(() => el?.focus());
+  };
   const field = 'input-clean w-full px-3 py-2 text-[13px]';
 
   return (
@@ -197,7 +216,7 @@ export function LocalVoiceStudio() {
             {status ? status.mensaje : 'Comprobando…'}
             {status?.dispositivo ? ` · ${status.dispositivo}` : ''}
           </p>
-          <p className="mt-0.5 text-[11px] text-fg-subtle">Clona y genera en este PC con el motor de VoiceStudio (OmniVoice). Tarda unos 4–7 s de cálculo por segundo de audio. No necesitas abrir VoiceStudio.</p>
+          <p className="mt-0.5 text-[11px] text-fg-subtle">Clona y genera en este PC con el motor de VoiceStudio (OmniVoice). Siempre con la máxima calidad (más pasos, 24 bits, sin ruido): tarda unos 15–20 s de cálculo por segundo de audio (más la primera vez que se usa un motor). No necesitas abrir VoiceStudio.</p>
         </div>
         {status && !ready && status.instalado && (
           <button type="button" onClick={() => void start()} disabled={starting} className="btn-primary h-8 px-3 text-[12px]">
@@ -260,7 +279,8 @@ export function LocalVoiceStudio() {
                 <input type="range" min={0.7} max={1.4} step={0.05} value={velocidad} onChange={(e) => setVelocidad(Number(e.target.value))} className="w-full accent-[var(--accent)]" />
               </label>
             </div>
-            <textarea value={texto} onChange={(e) => setTexto(e.target.value)} rows={7} maxLength={8000} className={`${field} resize-y leading-relaxed`} aria-label="Texto a locutar" />
+            <textarea ref={textRef} value={texto} onChange={(e) => setTexto(e.target.value)} rows={7} maxLength={8000} className={`${field} resize-y leading-relaxed`} aria-label="Texto a locutar" />
+            <ExpressionControls engines={engines} motor={motor} setMotor={setMotor} estilo={estilo} setEstilo={setEstilo} efecto={efecto} setEfecto={setEfecto} onTag={insertTag} field={field} />
             <div className="flex flex-wrap items-center gap-3">
               <button type="button" onClick={() => void generate()} disabled={generating || !texto.trim() || !voiceId} className="btn-primary h-9 px-4 text-[13px]">
                 {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Volume2 className="h-4 w-4" />} {generating ? `Generando… ${elapsed} s` : 'Generar (gratis)'}
@@ -272,7 +292,7 @@ export function LocalVoiceStudio() {
                 <audio controls src={audio.url} className="w-full" />
                 <div className="flex flex-wrap items-center gap-3 text-[11.5px] tabular-nums text-fg-muted">
                   <span>
-                    {audio.segundos.toFixed(1)} s de audio{audio.calculo ? ` · calculado en ${audio.calculo.toFixed(0)} s` : ''}
+                    {audio.segundos.toFixed(1)} s de audio{audio.motor ? ` · ${audio.motor}` : ''}{audio.calculo ? ` · calculado en ${audio.calculo.toFixed(0)} s` : ''}
                   </span>
                   <a href={audio.url} download={audio.nombre} className="inline-flex items-center gap-1 text-accent hover:underline">
                     <Download className="h-3 w-3" /> Descargar MP3

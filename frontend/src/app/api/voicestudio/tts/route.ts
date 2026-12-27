@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { assertAppUiRequest } from '@/lib/director/local-guard';
-import { generateLocalSpeech, VoiceStudioError } from '@/lib/voice/voicestudio';
+import { EFFECT_PRESETS, generateLocalSpeech, VoiceStudioError } from '@/lib/voice/voicestudio';
 import { vsError } from '../http';
 
 export const runtime = 'nodejs';
@@ -14,6 +14,10 @@ const Body = z.object({
   vozId: z.string().max(64).optional(),
   idioma: z.string().max(40).optional(),
   velocidad: z.number().min(0.5).max(2).optional(),
+  motor: z.string().max(40).optional(),
+  estilo: z.string().max(300).optional(),
+  efecto: z.enum(EFFECT_PRESETS).optional(),
+  calidad: z.enum(['maxima', 'rapida']).optional(),
 });
 
 /** Locución gratis con VoiceStudio en este PC. Devuelve el MP3 (también queda en la biblioteca). Solo desde la app. */
@@ -32,6 +36,8 @@ export async function POST(req: NextRequest) {
         'X-Duration-Seconds': String(r.segundos),
         'X-Saved-Path': encodeURIComponent(r.archivo),
         ...(r.segundosCalculo ? { 'X-Gen-Seconds': String(r.segundosCalculo) } : {}),
+        'X-Engine': r.motor,
+        ...(r.textoPerdido ? { 'X-Dropped-Text': encodeURIComponent(r.textoPerdido) } : {}),
         'Cache-Control': 'no-store',
       },
     });
