@@ -43,6 +43,8 @@ export interface NewEditMeta {
   editing_style_mode?: EditingStyleMode;
   selected_style_id?: string;
   revisarAntes: boolean;
+  /** false = no transcribir la voz (editar sin guion). Por defecto se transcribe si hay audio. */
+  transcribir?: boolean;
   /** Nombre del archivo subido (para la extensión). */
   archivo?: string;
   /** Ruta de un video que ya está en la carpeta de proyectos. */
@@ -58,6 +60,8 @@ export const NewEditMetaSchema = z.object({
   pedido: z.string().trim().max(30000).default(''),
   perfilId: z.string().min(6),
   revisarAntes: z.boolean().default(true),
+  /** Transcribir la voz (por defecto sí, si el video tiene audio). false = editar sin guion ni subtítulos de voz. */
+  transcribir: z.boolean().default(true),
   archivo: z.string().max(260).optional(),
   rutaLocal: z.string().max(1024).optional(),
   /** Carpeta de material para Claude (lib/material); la guarda la ruta al crear. */
@@ -154,7 +158,7 @@ export async function createEdit(
     if (!info.tieneVideo) throw new EditError('El archivo no parece un video válido (no tiene imagen).');
     if (info.duracion < 1) throw new EditError('El video es demasiado corto o está dañado.');
     if (info.duracion > MAX_SECONDS) throw new EditError('El video dura más de 30 minutos. Córtalo en partes más cortas.');
-    if (!info.tieneAudio) throw new EditError('El video no tiene audio: la edición se basa en lo que dices.');
+    // Sin audio también se edita (con lo visual): la transcripción se salta sola (lib/editor/analyze.ts)
 
     const now = new Date().toISOString();
     const p: EditProject = {
@@ -170,6 +174,7 @@ export async function createEdit(
       estado: 'en_cola',
       tarea: 'analizar',
       revisarAntes: meta.revisarAntes,
+      ...(meta.transcribir === false ? { transcribir: false } : {}),
       ...(meta.marcaId ? { marcaId: meta.marcaId } : {}),
       ...(meta.editing_style_mode && meta.editing_style_mode !== 'none' ? { editing_style_mode: meta.editing_style_mode } : {}),
       ...(meta.editing_style_mode === 'manual' && meta.selected_style_id ? { selected_style_id: meta.selected_style_id } : {}),
@@ -244,7 +249,6 @@ async function createMultiEdit(
     }
     const total = partes.reduce((s, x) => s + x.duracion, 0);
     if (total > MAX_SECONDS) throw new EditError(`Entre todos los videos suman ${Math.round(total / 60)} min: el máximo es 30 min.`);
-    if (!partes.some((x) => x.tieneAudio)) throw new EditError('Ninguno de los videos tiene audio: la edición se basa en lo que dices.');
     const canvas = canvasFor(partes);
 
     const now = new Date().toISOString();
@@ -257,12 +261,13 @@ async function createMultiEdit(
       pedido: meta.pedido,
       perfilId: perfil.id,
       perfil,
-      original: { archivo: 'original.mp4', duracion: total, ancho: canvas.ancho, alto: canvas.alto, tieneAudio: true },
+      original: { archivo: 'original.mp4', duracion: total, ancho: canvas.ancho, alto: canvas.alto, tieneAudio: partes.some((x) => x.tieneAudio) },
       partes: placeParts(partes),
       partesUnidas: false,
       estado: 'en_cola',
       tarea: 'analizar',
       revisarAntes: meta.revisarAntes,
+      ...(meta.transcribir === false ? { transcribir: false } : {}),
       ...(meta.marcaId ? { marcaId: meta.marcaId } : {}),
       ...(meta.editing_style_mode && meta.editing_style_mode !== 'none' ? { editing_style_mode: meta.editing_style_mode } : {}),
       ...(meta.editing_style_mode === 'manual' && meta.selected_style_id ? { selected_style_id: meta.selected_style_id } : {}),
@@ -477,15 +482,15 @@ export async function runAction(id: string, raw: unknown): Promise<EditProject> 
         logActivity(p, 'Se quitó el plan de dirección de Claude: el próximo render usa el estilo del perfil.');
         return;
       case 'guardar_revision':
-        if (!p.frases.length) throw new EditError('Todavía no hay guion para revisar.', 409);
+        if (!p.frases.length && !p.sinTranscripcion) throw new EditError('Todavía no hay guion para revisar.', 409);
         assertIdle(p);
         await applyRevision(p, a);
         return;
       case 'renderizar':
-        if (!p.frases.length) throw new EditError('Todavía no hay guion.', 409);
+        if (!p.frases.length && !p.sinTranscripcion) throw new EditError('Todavía no hay guion.', 409);
         assertIdle(p);
         await applyRevision(p, a);
-        if (!p.frases.some((f) => !f.cortar)) throw new EditError('Marcaste todas las frases para cortar: no quedaría video.');
+        if (p.frases.length && !p.frases.some((f) => !f.cortar)) throw new EditError('Marcaste todas las frases para cortar: no quedaría video.');
         p.estado = 'en_cola';
         p.tarea = 'renderizar';
         p.error = undefined;
@@ -516,7 +521,7 @@ export async function runAction(id: string, raw: unknown): Promise<EditProject> 
       }
       case 'volver_a_revisar':
         assertIdle(p);
-        if (!p.frases.length) throw new EditError('Todavía no hay guion.', 409);
+        if (!p.frases.length && !p.sinTranscripcion) throw new EditError('Todavía no hay guion.', 409);
         p.estado = 'por_revisar';
         return;
     }
@@ -529,7 +534,7 @@ export async function runAction(id: string, raw: unknown): Promise<EditProject> 
 async function proposeGraphicsNow(id: string): Promise<EditProject> {
   const current = await getEdit(id);
   assertIdle(current);
-  if (!current.frases.length) throw new EditError('Todavía no hay guion.', 409);
+  if (!current.frases.length) throw new EditError(current.sinTranscripcion ? 'Sin transcripción no hay guion para planear gráficos: pídeselos a Claude en el chat.' : 'Todavía no hay guion.', 409);
   const perfil = normalizeProfile(current.perfil);
   const draft = { ...current, perfil: perfil.graficos.cantidad === 'ninguno' ? { ...perfil, graficos: { ...perfil.graficos, cantidad: 'equilibrado' as const } } : perfil };
   const secs = totalDuration(keptIntervals(draft.frases, draft.perfil.ritmo, draft.original.duracion));

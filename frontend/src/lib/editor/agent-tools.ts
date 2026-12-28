@@ -71,6 +71,7 @@ function snapshot(p: EditProject) {
     carpeta: p.carpeta,
     pedidoOriginal: p.pedido,
     original: p.original,
+    ...(p.sinTranscripcion ? { sinTranscripcion: true, nota_sinTranscripcion: 'Sin transcripción: no hay guion ni subtítulos de voz; por defecto se usa el video completo. Edita con lo visual.' } : {}),
     ...(p.partes?.length
       ? {
           partes: p.partes.map((x, i) => ({

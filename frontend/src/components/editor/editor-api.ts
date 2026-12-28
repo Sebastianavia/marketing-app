@@ -111,6 +111,8 @@ export interface NewEditPayload {
   pedido: string;
   perfilId: string;
   revisarAntes: boolean;
+  /** false = no transcribir la voz (video sin voz o sin subtítulos de voz). */
+  transcribir?: boolean;
   carpetaMaterial?: string;
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
   marcaId?: string;

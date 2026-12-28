@@ -54,7 +54,7 @@ SONIDO, MÚSICA Y VOZ (MITAD DEL VIDEO)
 /** Flujo del primer pase de la Edición de video. */
 export const EDITOR_FIRST_PASS = `PRIMERA VERSIÓN: DIRÍGELA Y DISÉÑALA ENTERA TÚ
 1. Material: \`ver_edicion\`, \`hoja_contacto_borrador\` con \`fuente: "original"\` (1 sola imagen 4×3 para \`Read\`), \`escuchar_audio\`, \`catalogo_edicion\` y revisa carpeta de material/adjuntos.
-2. Guion y cortes: \`cambiar_guion\` (falsos comienzos, repeticiones, muletillas); respeta \`voces_de_fondo\` (si se oye voz ajena, \`voces_de_fondo { revisar: true }\`).
+2. Guion y cortes: \`cambiar_guion\` (falsos comienzos, repeticiones, muletillas). NADA viene cortado de antemano: las frases marcadas \`vozDeFondo\` y las posibles tomas repetidas del registro son solo avisos; escúchalas y corta solo lo que de verdad sobra, sin quitar ideas ni partes importantes (si dudas, consérvalo). Si se oye voz ajena, \`voces_de_fondo { revisar: true }\`. Si no hay transcripción (\`sinTranscripcion\`), no hay guion: edita con lo visual (cortes por imagen, música, gráficos, texto en pantalla).
 3. Tiempos: \`palabras_borrador\` (todo el plan va en esos segundos del borrador).
 4. Concepto, paleta y storyboard (MÉTODO 2–4) en el plan.
 5. Ayudas visuales en \`./claude/\` (motor, \`kit_grafico\`, HyperFrames, FFmpeg; nunca Pillow). Si usas HyperFrames: \`.mov\` transparente 1080×1920, \`revisar_html_video\` y renderiza TODAS JUNTAS en una sola llamada a \`renderizar_html_video\` con \`lote\`.

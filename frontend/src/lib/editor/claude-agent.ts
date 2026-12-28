@@ -152,7 +152,13 @@ export async function startClaudeFirstPass(editId: string): Promise<void> {
   const varios = p.partes?.length
     ? `\n\nOJO: la persona subió ${p.partes.length} videos y la app los unió EN ESTE ORDEN en el original:\n${partsSummary(p)}\nEntiende primero qué es cada uno (mira fotogramas de cada parte y lee sus frases): pueden ser partes seguidas de un mismo mensaje, tomas repetidas de lo mismo (quédate con la mejor y corta las demás), planos distintos o material de apoyo. Edítalo como UN solo video fluido, y si el orden que dio la persona no tiene sentido, díselo en tu respuesta.`
     : '';
-  const instrucciones = `Esta es una edición nueva: el audio ya está transcrito y nadie ha decidido nada todavía. Haz la edición completa según el pedido de la persona, dirigiendo tú cada detalle (si el audio es una canción en vez de voz, no añadas música).${varios}
+  const sinTx = p.sinTranscripcion
+    ? `\n\nOJO: este video NO tiene transcripción (${p.original.tieneAudio ? 'la persona la desactivó' : 'no tiene audio'}): no hay guion, frases ni subtítulos de voz y \`cambiar_guion\`/\`palabras_borrador\` no aplican. Por defecto se usa el video completo; edítalo con lo visual (mira los fotogramas): cortes por imagen o duración, ritmo, música, sonidos, gráficos y texto en pantalla.`
+    : '';
+  const inicio = p.sinTranscripcion
+    ? 'Esta es una edición nueva SIN transcripción y nadie ha decidido nada todavía.'
+    : 'Esta es una edición nueva: el audio ya está transcrito, nada se cortó de antemano (las voces de fondo y tomas repetidas solo están marcadas) y nadie ha decidido nada todavía.';
+  const instrucciones = `${inicio} Haz la edición completa según el pedido de la persona, dirigiendo tú cada detalle (si el audio es una canción en vez de voz, no añadas música).${varios}${sinTx}
 
 ${EDITOR_FIRST_PASS}
 

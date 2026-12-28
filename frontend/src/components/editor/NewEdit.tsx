@@ -69,6 +69,7 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles, onManageE
   const [editingStyleMode, setEditingStyleMode] = useState<EditingStyleMode>('none');
   const [selectedStyleId, setSelectedStyleId] = useState<string>('');
   const [revisarAntes, setRevisarAntes] = useState(true);
+  const [transcribir, setTranscribir] = useState(true);
   const [material, setMaterial] = useState<string | null>(null);
   const [carpetasEtiquetadas, setCarpetasEtiquetadas] = useState<TaggedFolderInput[]>([]);
   // Marca del video: si tiene estándar de edición del cliente, Claude lo sigue por encima del manual
@@ -145,7 +146,8 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles, onManageE
       titulo: titulo.trim(),
       pedido: pedido.trim(),
       perfilId: perfil.id,
-      revisarAntes,
+      revisarAntes: revisarAntes && transcribir,
+      ...(transcribir ? {} : { transcribir: false }),
       ...(material ? { carpetaMaterial: material } : {}),
       ...(carpetasEtiquetadas.length ? { carpetasEtiquetadas } : {}),
       ...(marcaId ? { marcaId } : {}),
@@ -326,10 +328,21 @@ export function NewEdit({ perfiles, system, onCreated, onEditProfiles, onManageE
             <input value={titulo} onChange={(e) => setTitulo(e.target.value)} maxLength={80} placeholder="Ej.: Reel lanzamiento" className="input-clean h-9 w-full px-3 text-[13px]" />
           </label>
 
-          <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-fg">
-            <input type="checkbox" checked={revisarAntes} onChange={(e) => setRevisarAntes(e.target.checked)} className="h-4 w-4 accent-[var(--accent)]" />
-            Enséñame el guion antes de crear el video
-          </label>
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-start gap-2 text-[12px] text-fg">
+              <input type="checkbox" checked={transcribir} onChange={(e) => setTranscribir(e.target.checked)} className="mt-0.5 h-4 w-4 accent-[var(--accent)]" />
+              <span>
+                Transcribir la voz
+                <span className="block text-[11px] text-fg-subtle">
+                  Para subtítulos y para que Claude entienda lo que se dice. Desmárcalo si el video no tiene voz (música, B-roll, producto): se edita con lo visual. Si el video no tiene audio, se salta solo.
+                </span>
+              </span>
+            </label>
+            <label className={`inline-flex items-center gap-2 text-[12px] ${transcribir ? 'cursor-pointer text-fg' : 'text-fg-subtle'}`}>
+              <input type="checkbox" checked={revisarAntes && transcribir} disabled={!transcribir} onChange={(e) => setRevisarAntes(e.target.checked)} className="h-4 w-4 accent-[var(--accent)]" />
+              Enséñame el guion antes de crear el video
+            </label>
+          </div>
         </section>
 
         {/* 2. Perfil */}

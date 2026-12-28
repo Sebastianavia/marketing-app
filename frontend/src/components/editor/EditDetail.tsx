@@ -128,7 +128,8 @@ export function EditDetail({ id, perfiles, onBack, onChanged }: Props) {
 
   const hasScript = edit.frases.length > 0 && !working && !claudeWorking;
   const showDraft = (edit.estado === 'borrador' || edit.estado === 'aprobado') && !!edit.borrador;
-  const showChat = edit.frases.length > 0 || !!edit.borrador;
+  // Sin transcripción no hay guion, pero Claude edita igual con lo visual: el chat se muestra
+  const showChat = edit.frases.length > 0 || !!edit.borrador || (!!edit.sinTranscripcion && !working);
   const chatChanged = () => {
     void load();
     onChanged();

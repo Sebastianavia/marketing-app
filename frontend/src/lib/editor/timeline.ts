@@ -83,6 +83,8 @@ export function keptIntervals(
   ritmo: Pick<RhythmSettings, 'pausaMaxSeg' | 'margenSeg'>,
   duracion: number
 ): KeptInterval[] {
+  // Sin transcripción (video sin voz o transcripción desactivada): se conserva el video completo
+  if (!phrases.length) return duracion > 0 ? [{ s: 0, e: r3(duracion), out: 0 }] : [];
   const all = phrases.flatMap((p) => p.palabras).sort((a, b) => a.s - b.s);
   const index = new Map<EditWord, number>();
   all.forEach((w, i) => index.set(w, i));

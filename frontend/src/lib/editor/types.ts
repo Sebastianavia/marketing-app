@@ -133,6 +133,10 @@ export interface EditProject {
   progresoTexto?: string;
   error?: { mensaje: string; codigo?: string; tarea: EditTask };
   transcripcion?: { palabras: EditWord[]; costoUSD: number; creada: string; modelo: string };
+  /** false = la persona no quiere transcribir la voz (por defecto se transcribe si el video tiene audio). */
+  transcribir?: boolean;
+  /** Se editó sin transcripción (video sin voz o transcripción desactivada): no hay guion ni subtítulos de voz. */
+  sinTranscripcion?: boolean;
   frases: EditPhrase[];
   /** Plan de gráficos (propuesto por la IA, revisado por la persona). */
   graficos?: EditGraphic[];

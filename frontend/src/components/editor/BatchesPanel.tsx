@@ -353,6 +353,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
   const [limite, setLimite] = useState('');
   const [etiquetadas, setEtiquetadas] = useState<TaggedFolderInput[]>([]);
   const [gastosIA, setGastosIA] = useState(true);
+  const [transcribir, setTranscribir] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -442,6 +443,7 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
         ...(porProyecto.length ? { porProyecto } : {}),
         ...(etiquetadas.length ? { carpetasEtiquetadas: etiquetadas } : {}),
         gastosIA,
+        ...(transcribir ? {} : { transcribir: false }),
       });
       onCreated();
     } catch (err) {
@@ -539,6 +541,13 @@ function NewBatch({ perfiles, onCancel, onCreated }: { perfiles: EditProfile[]; 
           <label className="space-y-1" title="A partir de esta hora no empieza turnos nuevos (los que están en curso terminan).">
             <span className="text-fg-muted">Terminar antes de (opcional)</span>
             <input type="time" value={limite} onChange={(e) => setLimite(e.target.value)} className={`${field} w-full`} />
+          </label>
+          <label className="col-span-2 flex cursor-pointer items-start gap-2 rounded-lg border border-line p-2.5">
+            <input type="checkbox" checked={transcribir} onChange={(e) => setTranscribir(e.target.checked)} className="mt-0.5 h-4 w-4 accent-[var(--accent)]" />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-fg">Transcribir la voz</span>
+              <span className="block text-[11px] text-fg-subtle">Para subtítulos y para que Claude entienda lo que se dice. Desmárcalo si los videos no tienen voz: se editan con lo visual. Los videos sin audio se saltan la transcripción solos.</span>
+            </span>
           </label>
           <label className="col-span-2 flex cursor-pointer items-start gap-2 rounded-lg border border-line p-2.5">
             <input type="checkbox" checked={gastosIA} onChange={(e) => setGastosIA(e.target.checked)} className="mt-0.5 h-4 w-4 accent-[var(--accent)]" />

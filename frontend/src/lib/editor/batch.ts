@@ -99,6 +99,8 @@ export interface Batch {
   carpetasEtiquetadas?: Array<{ carpeta: string; etiqueta: string }>;
   /** Claude puede pedir gastos de IA; cada uno se aprueba solo si cabe en el presupuesto automático (Costos) o espera a la persona en la lista de lotes. */
   gastosIA?: boolean;
+  /** false = los videos del lote se editan sin transcripción. */
+  transcribir?: boolean;
   estado: BatchState;
   /** Con estado 'sin_cupo': cuándo se sigue. */
   pausaHasta?: string;
@@ -228,6 +230,8 @@ export const BatchInputSchema = z.object({
     .optional(),
   /** Permitir que Claude pida gastos de IA (clips, imágenes, voces…): cada uno se aprueba en la lista de lotes. */
   gastosIA: z.boolean().default(false),
+  /** Transcribir la voz de los videos (por defecto sí; los que no tienen audio se saltan solos). */
+  transcribir: z.boolean().default(true),
   /** Carpetas con etiqueta (uso condicional por tema) que reciben TODOS los proyectos del lote. */
   carpetasEtiquetadas: z.array(z.object({ carpeta: z.string().min(2).max(1000), etiqueta: z.string().trim().min(1).max(80) })).max(12).optional(),
 });
@@ -268,19 +272,18 @@ const isVideo = (n: string) => VIDEO_EXTENSIONS.includes(path.extname(n).toLower
 /** Instrucciones del proyecto dentro de su carpeta. */
 const INSTR_FILE = /^(instrucciones?|indicaciones|pedido|brief)\.(txt|md)$/i;
 
-async function probeProblem(file: string): Promise<{ duracion: number; problema?: string }> {
+async function probeProblem(file: string): Promise<{ duracion: number; problema?: string; sinAudio?: boolean }> {
   try {
     const info = await probeVideo(file);
+    // Sin audio NO es un problema: se edita con lo visual (sin transcripción)
     const problema = !info.tieneVideo
       ? 'no tiene imagen'
-      : !info.tieneAudio
-        ? 'no tiene audio'
-        : info.duracion < 1
-          ? 'demasiado corto'
-          : info.duracion > 30 * 60
-            ? 'dura más de 30 min'
-            : undefined;
-    return { duracion: Math.round(info.duracion * 10) / 10, ...(problema ? { problema } : {}) };
+      : info.duracion < 1
+        ? 'demasiado corto'
+        : info.duracion > 30 * 60
+          ? 'dura más de 30 min'
+          : undefined;
+    return { duracion: Math.round(info.duracion * 10) / 10, ...(problema ? { problema } : {}), ...(info.tieneAudio ? {} : { sinAudio: true }) };
   } catch {
     return { duracion: 0, problema: 'no se pudo leer' };
   }
@@ -321,7 +324,8 @@ async function projectRow(dir: string, nombre: string, videosOf: string[]): Prom
     .map((x) => ({
       archivo: path.relative(dir, x.f),
       duracion: x.duracion,
-      ...(x.problema === 'no tiene audio' ? { sinAudio: true } : x.problema ? { problema: x.problema } : {}),
+      ...(x.sinAudio ? { sinAudio: true } : {}),
+      ...(x.problema ? { problema: x.problema } : {}),
     }))
     .sort((a, b) => a.archivo.localeCompare(b.archivo, 'es', { numeric: true }));
   return {
@@ -397,7 +401,6 @@ export function joinPlan(
   const list = (elegidos?.length ? elegidos.map((a) => byFile.get(a)).filter((t): t is NonNullable<typeof t> => !!t) : todos).filter((t) => !t.problema);
   if (list.length < 2) return { duracion: list[0]?.duracion ?? 0 };
   if (list.length > MAX_PARTS) return { duracion: 0, problema: `tiene ${list.length} videos para unir (máx. ${MAX_PARTS}): elige cuáles en «Prompt, estilo y marca»` };
-  if (list.every((t) => t.sinAudio)) return { duracion: 0, problema: 'ninguno de sus videos tiene audio' };
   const duracion = list.reduce((s2, t) => s2 + t.duracion, 0);
   if (duracion > 30 * 60) return { duracion, problema: `sus videos suman ${Math.round(duracion / 60)} min (máx. 30)` };
   return { partes: list.map((t) => path.join(/*turbopackIgnore: true*/ dir, t.archivo)), duracion: Math.round(duracion * 10) / 10 };
@@ -456,7 +459,7 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
   if (items.length > BATCH_LIMITS.maxVideos) throw new EditError(`Son ${items.length} proyectos: el máximo por lote es ${BATCH_LIMITS.maxVideos}.`, 400);
   const pv = previews[0];
   // Con videos unidos la transcripción es de todos ellos (no solo del principal)
-  const costo = pv.transcriptor === 'whisper' ? 0 : round(sttCost(ok.reduce((s2, it) => s2 + it.duracion, 0)));
+  const costo = pv.transcriptor === 'whisper' || input.transcribir === false ? 0 : round(sttCost(ok.reduce((s2, it) => s2 + it.duracion, 0)));
   const b: Batch = {
     id: `lote-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`,
     titulo: input.titulo || `Lote ${previews.map((x) => path.basename(x.carpeta)).join(' + ').slice(0, 70)}`,
@@ -474,6 +477,7 @@ export async function createBatch(input: BatchInput): Promise<Batch> {
     fuentes: previews.map((x) => ({ carpeta: x.carpeta, modo: x.modo })),
     ...(tagged.length ? { carpetasEtiquetadas: tagged } : {}),
     ...(input.gastosIA ? { gastosIA: true } : {}),
+    ...(input.transcribir === false ? { transcribir: false } : {}),
     presupuestoUSD: costo,
     transcriptor: pv.transcriptor,
     estado: 'activo',
@@ -637,6 +641,7 @@ async function prepareItem(b: Batch, it: BatchItem) {
     pedido: firstPassPedido(b, it, (await getProfile(it.perfilId ?? b.perfilId).catch(() => null))?.nombre ?? 'el del lote').slice(0, 30000),
     perfilId: it.perfilId ?? b.perfilId,
     revisarAntes: false,
+    ...(b.transcribir === false ? { transcribir: false } : {}),
     ...(it.partes && it.partes.length >= 2
       ? { partes: it.partes.map((r) => ({ nombre: it.carpetaProyecto ? path.relative(it.carpetaProyecto, r) : path.basename(r), rutaLocal: r })) }
       : { rutaLocal: it.ruta }),
@@ -666,7 +671,7 @@ function syncPreparing(b: Batch, it: BatchItem, p: EditSnapshot) {
     it.estado = 'error';
     it.error = p.error?.mensaje ?? 'No se pudo preparar el video.';
     log(b, `${it.nombre}: ${it.error}`);
-  } else if (p.transcripcion && !p.tarea) {
+  } else if ((p.transcripcion || p.sinTranscripcion) && !p.tarea) {
     it.estado = 'esperando';
   }
 }
