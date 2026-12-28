@@ -238,6 +238,8 @@ export interface EditProfile {
   descripcion: string;
   creado: string;
   actualizado: string;
+  /** Dónde vive: solo este PC («local») o compartido con el equipo («nube»). Se calcula al leer. */
+  ambito?: 'local' | 'nube';
   /** Negocio, público y tono: contexto para la IA. */
   sobreTi: string;
   /** Reglas propias de edición que la IA debe seguir siempre. */

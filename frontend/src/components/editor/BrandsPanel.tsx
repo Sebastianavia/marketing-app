@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ScopeBadge, ScopePicker, type Ambito } from './ScopePicker';
 import { BrandFontPicker } from './BrandFontPicker';
 import { AlertCircle, Check, FileText, Loader2, Pencil, Plus, RotateCcw, Stamp, Upload, X } from 'lucide-react';
 import { editorApi } from './editor-api';
@@ -22,8 +23,9 @@ interface Brand {
   actualizada: string;
   quien: string;
   estado: 'activa' | 'retirada';
+  ambito?: Ambito;
 }
-type Data = { marcas: Brand[]; compartidas: boolean; aviso?: string };
+type Data = { marcas: Brand[]; compartidas: boolean; aviso?: string; nubeDisponible?: boolean };
 
 const API = '/api/editor/brands';
 
@@ -47,8 +49,10 @@ interface Draft {
   estandar: string;
   perfilId: string;
   logo: File | null;
+  /** Dónde se guarda: solo este PC o compartida con el equipo. */
+  ambito: Ambito;
 }
-const emptyDraft = (): Draft => ({ nombre: '', primario: '#0B0B0B', acento: '#C6FF3D', texto: '#FFFFFF', fuente: 'Archivo Black', lema: '', usuario: '', cta: '', nota: '', estandar: '', perfilId: '', logo: null });
+const emptyDraft = (ambito: Ambito): Draft => ({ nombre: '', primario: '#0B0B0B', acento: '#C6FF3D', texto: '#FFFFFF', fuente: 'Archivo Black', lema: '', usuario: '', cta: '', nota: '', estandar: '', perfilId: '', logo: null, ambito });
 
 /**
  * Marcas del equipo: logo, colores, tipografía, lema y CTA. Claude las usa para la intro y el cierre
@@ -56,6 +60,7 @@ const emptyDraft = (): Draft => ({ nombre: '', primario: '#0B0B0B', acento: '#C6
  */
 export function BrandsPanel() {
   const [data, setData] = useState<Data | null>(null);
+  const defaultScope: Ambito = data?.nubeDisponible ? 'nube' : 'local';
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -88,6 +93,7 @@ export function BrandsPanel() {
         estandar: b.estandar || '',
         perfilId: b.perfilId || '',
         logo: null,
+        ambito: defaultScope,
       });
       setAviso(`Datos extraídos del documento: ${res.explicacion}`);
     } catch (err) {
@@ -147,6 +153,7 @@ export function BrandsPanel() {
       const fd = new FormData();
       if (draft.id) fd.append('id', draft.id);
       if (draft.logo) fd.append('logo', draft.logo);
+      fd.append('ambito', draft.ambito);
       fd.append(
         'datos',
         JSON.stringify({
@@ -226,7 +233,7 @@ export function BrandsPanel() {
           </h2>
           <p className="text-[12px] text-fg-muted">
             Logo, colores, tipografía y llamada a la acción de cada marca o cliente. Cuando un video es de una marca, Claude hace su intro y su cierre con estos datos (kit de gráficos).
-            {data?.compartidas ? ' Compartidas por todo el equipo.' : ''}
+            {' '}Cada marca puede quedar solo en este PC (Local) o compartida con el equipo (Nube).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -255,7 +262,7 @@ export function BrandsPanel() {
             {docBusy ? 'Analizando documento…' : 'Importar PDF / doc'}
           </button>
           {!draft && (
-            <button type="button" onClick={() => setDraft(emptyDraft())} className="btn-primary h-9 px-3 text-[12px]">
+            <button type="button" onClick={() => setDraft(emptyDraft(defaultScope))} className="btn-primary h-9 px-3 text-[12px]">
               <Plus className="h-3.5 w-3.5" /> Nueva marca
             </button>
           )}
@@ -275,6 +282,7 @@ export function BrandsPanel() {
           <div className="grid gap-2">
             <input value={draft.nombre} onChange={(e) => setDraft({ ...draft, nombre: e.target.value })} maxLength={60} placeholder="Nombre de la marca" className="input-clean h-9 px-3 text-[13px]" />
           </div>
+          <ScopePicker value={draft.ambito} onChange={(ambito) => setDraft({ ...draft, ambito })} nubeDisponible={Boolean(data?.nubeDisponible)} que="la marca" />
           <div className="flex flex-wrap gap-4">
             {color('primario', 'Primario')}
             {color('acento', 'Acento')}
@@ -343,7 +351,9 @@ export function BrandsPanel() {
                 )}
               </div>
               <div className="min-w-0 flex-1 space-y-1">
-                <p className="text-[13px] font-medium text-fg">{m.nombre}</p>
+                <p className="flex items-center gap-2 text-[13px] font-medium text-fg">
+                  {m.nombre} <ScopeBadge ambito={m.ambito} />
+                </p>
                 <p className="flex items-center gap-1.5 text-[11px] text-fg-subtle">
                   {[m.colores.primario, m.colores.acento, m.colores.texto].map((c, i) => (
                     <span key={i} className="inline-block h-3 w-3 rounded-full border border-line" style={{ background: c }} title={c} />
@@ -364,7 +374,7 @@ export function BrandsPanel() {
                   <button
                     type="button"
                     onClick={() =>
-                      setDraft({ id: m.id, nombre: m.nombre, primario: m.colores.primario, acento: m.colores.acento, texto: m.colores.texto, fuente: m.fuente, lema: m.lema ?? '', usuario: m.usuario ?? '', cta: m.cta ?? '', nota: m.nota ?? '', estandar: m.estandar ?? '', perfilId: m.perfilId ?? '', logo: null })
+                      setDraft({ id: m.id, nombre: m.nombre, primario: m.colores.primario, acento: m.colores.acento, texto: m.colores.texto, fuente: m.fuente, lema: m.lema ?? '', usuario: m.usuario ?? '', cta: m.cta ?? '', nota: m.nota ?? '', estandar: m.estandar ?? '', perfilId: m.perfilId ?? '', logo: null, ambito: m.ambito ?? defaultScope })
                     }
                     className="rounded p-1 text-fg-subtle hover:bg-surface-2 hover:text-fg"
                     aria-label={`Editar ${m.nombre}`}

@@ -10,6 +10,7 @@ import { errorMessage } from '@/lib/errors';
 import { getSettings } from '@/lib/data/settings';
 import { profileFromStandard } from '@/lib/editor/profile-from-standard';
 import { ProfileError, createProfile } from '@/lib/editor/profile-store';
+import { ScopeError } from '@/lib/editor/shared-doc';
 import { BrandError, BrandInputSchema, LOGO_EXT, ensureLogo, findBrand, loadBrands, saveBrand, setBrandState } from '@/lib/editor/kit/brands';
 
 export const runtime = 'nodejs';
@@ -19,6 +20,7 @@ function fail(err: unknown, fallback: string) {
   if (err instanceof ForbiddenError) return NextResponse.json({ error: err.message }, { status: 403 });
   if (err instanceof BrandError) return NextResponse.json({ error: err.message }, { status: err.status });
   if (err instanceof ProfileError) return NextResponse.json({ error: err.message }, { status: 400 });
+  if (err instanceof ScopeError) return NextResponse.json({ error: err.message }, { status: 400 });
   if (err instanceof z.ZodError) return NextResponse.json({ error: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') }, { status: 400 });
   return NextResponse.json({ error: errorMessage(err, fallback) }, { status: 500 });
 }
@@ -47,6 +49,8 @@ export async function POST(req: NextRequest) {
     const form = await req.formData();
     const datos = BrandInputSchema.parse(JSON.parse(String(form.get('datos') ?? '{}')));
     const id = form.get('id') ? String(form.get('id')) : undefined;
+    const amb = String(form.get('ambito') ?? '');
+    const ambito = amb === 'local' || amb === 'nube' ? amb : undefined;
     const logo = form.get('logo');
     let logoFile: { tmp: string; name: string } | undefined;
     if (logo instanceof File && logo.size) {
@@ -58,7 +62,7 @@ export async function POST(req: NextRequest) {
       logoFile = { tmp, name: logo.name };
     }
     const quien = ((await getSettings().catch(() => null)) as { personName?: string } | null)?.personName?.trim() || 'Equipo';
-    await saveBrand(datos, quien, id, logoFile);
+    await saveBrand(datos, quien, id, logoFile, ambito);
     return NextResponse.json(await loadBrands());
   } catch (err) {
     return fail(err, 'No se pudo guardar la marca.');
@@ -78,10 +82,11 @@ export async function PUT(req: NextRequest) {
       // La IA convierte el estándar de la marca en un estilo y queda como estilo por defecto de la marca
       const b = await findBrand(parsed.data.id);
       const { perfil, explicacion } = await profileFromStandard(b);
-      const creado = await createProfile(perfil);
+      // El estilo de la marca va donde está la marca: si es compartida, el equipo también lo ve
+      const creado = await createProfile(perfil, b.ambito ?? 'local');
       const quien = ((await getSettings().catch(() => null)) as { personName?: string } | null)?.personName?.trim() || 'Equipo';
-      const { id: _id, logoExt: _l, actualizada: _a, quien: _q, estado: _e, ...input } = b;
-      void _id; void _l; void _a; void _q; void _e;
+      const { id: _id, logoExt: _l, actualizada: _a, quien: _q, estado: _e, ambito: _s, ...input } = b;
+      void _id; void _l; void _a; void _q; void _e; void _s;
       await saveBrand({ ...input, perfilId: creado.id }, quien, b.id);
       return NextResponse.json({ ...(await loadBrands()), estilo: { id: creado.id, nombre: creado.nombre }, explicacion });
     }

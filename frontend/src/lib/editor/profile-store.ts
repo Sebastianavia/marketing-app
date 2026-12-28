@@ -3,13 +3,32 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
 import { ensureDataDir, readJson, writeJsonAtomic } from '@/lib/data/data-dir';
+import { assertScope, cloudReady, sharedDoc, type Ambito } from './shared-doc';
 import { DEFAULT_GRAPHICS, DEFAULT_PROFILES, DEFAULT_SIGNATURE, DEFAULT_SOUND, ProfileInputSchema, type EditProfile, type ProfileInput } from '@/config/editor-looks';
 
 /**
- * Biblioteca de perfiles de edición: <datos>/edit-profiles/<id>.json.
- * La primera vez se crean los perfiles de ejemplo; después son de la persona (los puede cambiar o borrar).
- * Borrar = mover a edit-profiles/_papelera.
+ * Biblioteca de perfiles de edición («Estilos» del editor). Cada perfil vive donde la persona elige:
+ *  - «local» (por defecto): <datos>/edit-profiles/<id>.json, solo este PC. Borrar = mover a edit-profiles/_papelera.
+ *  - «nube»: compartido con el equipo en R2 `_lulo/perfiles-edicion.json` (copia en <datos>/perfiles-edicion-nube.json).
+ * La primera vez se crean los perfiles de ejemplo (locales); después son de la persona.
  */
+
+interface CloudProfiles {
+  version: number;
+  perfiles: EditProfile[];
+}
+const cloud = sharedDoc<CloudProfiles>('_lulo/perfiles-edicion.json', 'perfiles-edicion-nube.json', () => ({ version: 0, perfiles: [] }));
+
+async function cloudProfiles(): Promise<EditProfile[]> {
+  if (!cloudReady()) return [];
+  return (await cloud.load()).data.perfiles ?? [];
+}
+
+const untag = (p: EditProfile): EditProfile => {
+  const { ambito: _a, ...rest } = p;
+  void _a;
+  return rest;
+};
 
 export class ProfileError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -76,7 +95,10 @@ export async function listProfiles(): Promise<EditProfile[]> {
   const out: EditProfile[] = [];
   for (const f of files) {
     const p = await readJson<EditProfile | null>(path.join(/*turbopackIgnore: true*/ d, f), null);
-    if (p?.id && p.nombre) out.push(normalize(p));
+    if (p?.id && p.nombre) out.push({ ...normalize(p), ambito: 'local' });
+  }
+  for (const p of await cloudProfiles().catch(() => [])) {
+    if (p?.id && p.nombre && !out.some((x) => x.id === p.id)) out.push({ ...normalize(p), ambito: 'nube' });
   }
   return out.sort((a, b) => a.creado.localeCompare(b.creado));
 }
@@ -89,8 +111,42 @@ export function normalizeProfile(p: EditProfile): EditProfile {
 export async function getProfile(id: string): Promise<EditProfile> {
   const d = await dir();
   const p = await readJson<EditProfile | null>(path.join(/*turbopackIgnore: true*/ d, `${safeId(id)}.json`), null);
-  if (!p) throw new ProfileError('Ese perfil ya no existe.', 404);
-  return normalize(p);
+  if (p) return { ...normalize(p), ambito: 'local' };
+  const c = (await cloudProfiles().catch(() => [])).find((x) => x.id === id);
+  if (!c) throw new ProfileError('Ese perfil ya no existe.', 404);
+  return { ...normalize(c), ambito: 'nube' };
+}
+
+/** Lee `ambito` del cuerpo de la petición (va aparte del perfil). */
+export function scopeFromBody(raw: unknown): Ambito | undefined {
+  const a = (raw as { ambito?: unknown } | null)?.ambito;
+  return a === 'local' || a === 'nube' ? a : undefined;
+}
+
+async function writeTo(p: EditProfile, ambito: Ambito) {
+  const clean = untag(p);
+  if (ambito === 'local') {
+    await writeJsonAtomic(path.join(/*turbopackIgnore: true*/ await dir(), `${clean.id}.json`), clean);
+    return;
+  }
+  await cloud.update((d) => {
+    d.perfiles = [...(d.perfiles ?? []).filter((x) => x.id !== clean.id), clean];
+  });
+}
+
+async function removeFrom(id: string, ambito: Ambito) {
+  if (ambito === 'nube') {
+    await cloud.update((d) => {
+      d.perfiles = (d.perfiles ?? []).filter((x) => x.id !== id);
+    });
+    return;
+  }
+  const d = await dir();
+  const file = path.join(/*turbopackIgnore: true*/ d, `${safeId(id)}.json`);
+  if (!fsSync.existsSync(file)) return;
+  const trash = path.join(/*turbopackIgnore: true*/ d, '_papelera');
+  await fs.mkdir(trash, { recursive: true });
+  await fs.rename(file, path.join(/*turbopackIgnore: true*/ trash, `${id}-${Date.now()}.json`));
 }
 
 export function parseProfileInput(raw: unknown): ProfileInput {
@@ -102,28 +158,29 @@ export function parseProfileInput(raw: unknown): ProfileInput {
   return r.data;
 }
 
-export async function createProfile(raw: unknown): Promise<EditProfile> {
+/** Crea un perfil. `ambito` vacío = local (como antes). */
+export async function createProfile(raw: unknown, ambito: Ambito = scopeFromBody(raw) ?? 'local'): Promise<EditProfile> {
   const input = parseProfileInput(raw);
-  const d = await dir();
+  assertScope(ambito);
   const p: EditProfile = { ...input, id: crypto.randomUUID(), creado: now(), actualizado: now() };
-  await writeJsonAtomic(path.join(/*turbopackIgnore: true*/ d, `${p.id}.json`), p);
-  return p;
+  await writeTo(p, ambito);
+  return { ...p, ambito };
 }
 
+/** Actualiza un perfil; si `ambito` cambia, lo mueve (lo escribe en el nuevo y lo quita del anterior). */
 export async function updateProfile(id: string, raw: unknown): Promise<EditProfile> {
   const current = await getProfile(id);
   const input = parseProfileInput(raw);
+  const from = current.ambito ?? 'local';
+  const to = scopeFromBody(raw) ?? from;
+  assertScope(to);
   const p: EditProfile = { ...input, id: current.id, creado: current.creado, actualizado: now() };
-  const d = await dir();
-  await writeJsonAtomic(path.join(/*turbopackIgnore: true*/ d, `${p.id}.json`), p);
-  return p;
+  await writeTo(p, to);
+  if (to !== from) await removeFrom(id, from);
+  return { ...p, ambito: to };
 }
 
 export async function deleteProfile(id: string): Promise<void> {
-  const d = await dir();
-  const file = path.join(/*turbopackIgnore: true*/ d, `${safeId(id)}.json`);
-  if (!fsSync.existsSync(file)) throw new ProfileError('Ese perfil ya no existe.', 404);
-  const trash = path.join(/*turbopackIgnore: true*/ d, '_papelera');
-  await fs.mkdir(trash, { recursive: true });
-  await fs.rename(file, path.join(/*turbopackIgnore: true*/ trash, `${id}-${Date.now()}.json`));
+  const current = await getProfile(id);
+  await removeFrom(id, current.ambito ?? 'local');
 }

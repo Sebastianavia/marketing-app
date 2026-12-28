@@ -14,11 +14,12 @@ const UrlBodySchema = z.object({
   url: z.string().trim().min(5).max(1500),
   name: z.string().trim().max(80).optional(),
   brandId: z.string().trim().max(80).optional(),
+  ambito: z.enum(['local', 'nube']).optional(),
 });
 
 /**
  * Extrae un Estilo de Edición desde:
- *  - `multipart/form-data`: campo `video` (archivo MP4/MOV/WEBM...) + opcional `name`, `brandId`
+ *  - `multipart/form-data`: campo `video` (archivo MP4/MOV/WEBM...) + opcional `name`, `brandId`, `ambito` (local|nube)
  *  - `application/json`: `{ url, name?, brandId? }` (Instagram, TikTok, YouTube Shorts, enlace directo)
  */
 export async function POST(req: NextRequest) {
@@ -34,11 +35,14 @@ export async function POST(req: NextRequest) {
       }
       const name = String(form.get('name') ?? '').trim() || undefined;
       const brandId = String(form.get('brandId') ?? '').trim() || undefined;
+      const amb = String(form.get('ambito') ?? '');
+      const ambito = amb === 'local' || amb === 'nube' ? amb : undefined;
       const bytes = Buffer.from(await entry.arrayBuffer());
       const style = await extractEditingStyle({
         file: { name: entry.name || 'referencia.mp4', bytes },
         customName: name,
         brandId,
+        ambito,
       });
       return NextResponse.json({ style }, { status: 201 });
     }
@@ -50,6 +54,7 @@ export async function POST(req: NextRequest) {
       url: parsed.data.url,
       customName: parsed.data.name,
       brandId: parsed.data.brandId,
+      ambito: parsed.data.ambito,
     });
     return NextResponse.json({ style }, { status: 201 });
   } catch (err) {

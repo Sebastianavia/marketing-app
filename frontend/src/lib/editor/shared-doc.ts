@@ -65,3 +65,70 @@ export function sharedDoc<T extends { version?: number }>(key: string, localName
     },
   };
 }
+
+/** Dónde vive un elemento (marca, estilo, perfil): solo en este PC o compartido en la nube (R2). */
+export type Ambito = 'local' | 'nube';
+export const AMBITOS = ['local', 'nube'] as const;
+
+/** ¿Se puede guardar en la nube? (bucket R2 de feedback configurado) */
+export function cloudReady(): boolean {
+  return feedbackConfigured();
+}
+
+export class ScopeError extends Error {
+  readonly status = 400;
+}
+
+/** Lanza si se pide la nube sin R2 configurado. */
+export function assertScope(ambito: Ambito) {
+  if (ambito === 'nube' && !cloudReady()) {
+    throw new ScopeError('La nube no está configurada en este PC (FEEDBACK_R2_* de la app de feedback): guárdalo en «Local».');
+  }
+}
+
+/** Documento JSON SOLO de este PC (mismo contrato que sharedDoc, nunca toca R2). */
+export function localDoc<T extends { version?: number }>(localName: string, empty: () => T): SharedDoc<T> {
+  const local = () => path.join(/*turbopackIgnore: true*/ getDataDir(), localName);
+  const read = async (): Promise<T> => {
+    try {
+      return JSON.parse(await fs.readFile(local(), 'utf8')) as T;
+    } catch {
+      return empty();
+    }
+  };
+  let queue: Promise<unknown> = Promise.resolve();
+  return {
+    async load() {
+      return { data: await read(), compartido: false };
+    },
+    update(fn) {
+      const run = queue.then(async () => {
+        const d = await read();
+        const copy = JSON.parse(JSON.stringify(d)) as T;
+        const result = fn(copy);
+        copy.version = (d.version ?? 0) + 1;
+        await fs.mkdir(path.dirname(local()), { recursive: true });
+        await writeJsonAtomic(local(), copy);
+        return { data: copy, result };
+      });
+      queue = run.catch(() => undefined);
+      return run;
+    },
+  };
+}
+
+/**
+ * Par de documentos «nube» + «local» de una biblioteca. Sin R2, la nube no existe y el documento
+ * compartido de siempre ya vive en este PC: ese pasa a ser el «local» (los datos de antes no se pierden).
+ */
+export function scopedDocs<T extends { version?: number }>(key: string, sharedLocalName: string, localOnlyName: string, empty: () => T) {
+  const shared = sharedDoc<T>(key, sharedLocalName, empty);
+  const onlyLocal = localDoc<T>(localOnlyName, empty);
+  return {
+    nube: shared,
+    local: (): SharedDoc<T> => (cloudReady() ? onlyLocal : shared),
+    /** Documentos a leer, cada uno con su ámbito. */
+    all: (): { ambito: Ambito; doc: SharedDoc<T> }[] => (cloudReady() ? [{ ambito: 'nube', doc: shared }, { ambito: 'local', doc: onlyLocal }] : [{ ambito: 'local', doc: shared }]),
+    of: (ambito: Ambito): SharedDoc<T> => (ambito === 'nube' ? shared : cloudReady() ? onlyLocal : shared),
+  };
+}
