@@ -170,6 +170,14 @@ export function ClaudeAgentChat({
     }
     if (ac.signal.aborted) return;
     const end = ended as AgentEvent | null;
+    // La conexión se cortó sin que Claude terminara (Node corta las peticiones largas a los ~5 min,
+    // y pasa en turnos largos de generar clips o renderizar): se vuelve a conectar y se repinta desde el inicio
+    if (!end) {
+      setTimeout(() => {
+        if (!ac.signal.aborted) void followRef.current(true);
+      }, 1000);
+      return;
+    }
     if (end?.tipo === 'error' && end.codigo && end.codigo !== 'failed' && !end.reanudarEn) setError(end.mensaje);
     setLive(null);
     onChangedRef.current();
