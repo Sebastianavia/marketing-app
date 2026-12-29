@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ScopeBadge, ScopePicker, type Ambito } from './ScopePicker';
 import {
   AlertCircle,
   Check,
@@ -40,6 +41,11 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
   const [brands, setBrands] = useState<BrandOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [compartido, setCompartido] = useState(false);
+  const [nubeDisponible, setNubeDisponible] = useState(false);
+  /** Dónde guardar el estilo que se va a extraer (null = aún no elegido: nube si está, si no local). */
+  const [scopeChoice, setScopeChoice] = useState<Ambito | null>(null);
+  const scope: Ambito = scopeChoice ?? (nubeDisponible ? 'nube' : 'local');
+  const [editScope, setEditScope] = useState<Ambito>('local');
   const [aviso, setAviso] = useState<string | null>(null);
   const [ytdlpDisponible, setYtdlpDisponible] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,6 +81,7 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
       ]);
       setStyles(res.styles);
       setCompartido(res.compartido);
+      setNubeDisponible(Boolean(res.nubeDisponible));
       setAviso(res.aviso);
       setYtdlpDisponible(res.ytdlpDisponible);
       setBrands((brandsRes.marcas ?? []).filter((m: BrandOption) => m.estado === 'activa'));
@@ -100,8 +107,8 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
     try {
       const created =
         sourceTab === 'file'
-          ? await editorApi.extractEditingStyleFromFile(file!, { name: customName, brandId })
-          : await editorApi.extractEditingStyleFromUrl(url, { name: customName, brandId });
+          ? await editorApi.extractEditingStyleFromFile(file!, { name: customName, brandId, ambito: scope })
+          : await editorApi.extractEditingStyleFromUrl(url, { name: customName, brandId, ambito: scope });
       const next = [created, ...styles.filter((s) => s.id !== created.id)];
       setStyles(next);
       onStylesChanged?.(next.length);
@@ -123,6 +130,7 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
     setEditName(s.name);
     setEditDesc(s.description);
     setEditBrandId(s.brandId ?? '');
+    setEditScope(s.ambito ?? 'local');
     setConfirmDeleteId(null);
   };
 
@@ -135,6 +143,7 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
         name: editName.trim(),
         description: editDesc.trim(),
         brandId: editBrandId || null,
+        ambito: editScope,
       });
       setStyles((cur) => cur.map((x) => (x.id === id ? updated : x)));
       if (inspectStyle?.id === id) setInspectStyle(updated);
@@ -179,7 +188,7 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
           <div className="flex items-center gap-2">
             <h2 className="text-[16px] font-semibold text-fg">Estilos de Edición</h2>
             <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-muted">
-              {compartido ? 'Compartido con el equipo (R2)' : 'Guardado en este PC'}
+              {nubeDisponible ? (compartido ? 'Local o nube, a elegir en cada estilo' : 'Sin conexión con la nube') : 'Guardado en este PC'}
             </span>
           </div>
           <p className="max-w-2xl text-[12.5px] text-fg-muted">
@@ -350,6 +359,11 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
             </label>
           </div>
 
+          <div className="space-y-1 text-[12px] text-fg-muted">
+            <span>Dónde guardarlo</span>
+            <ScopePicker value={scope} onChange={setScopeChoice} nubeDisponible={nubeDisponible} disabled={extracting} que="el estilo" />
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <span className="text-[11.5px] text-fg-subtle">
               {extracting ? 'Descargando/analizando cortes, audio y fotogramas con FFmpeg + IA… (puede tardar 15–45 s)' : 'El resultado se guarda en tu biblioteca y queda disponible al editar cualquier video.'}
@@ -420,6 +434,7 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
                         </option>
                       ))}
                     </select>
+                    <ScopePicker value={editScope} onChange={setEditScope} nubeDisponible={nubeDisponible} disabled={savingEdit} que="el estilo" />
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
@@ -439,8 +454,8 @@ export function EditingStylesPanel({ onStylesChanged }: Props) {
                     <div className="space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <h3 className="truncate text-[14px] font-semibold text-fg" title={s.name}>
-                            {s.name}
+                          <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-fg" title={s.name}>
+                            <span className="truncate">{s.name}</span> <ScopeBadge ambito={s.ambito} />
                           </h3>
                           <p className="mt-0.5 line-clamp-2 text-[12px] text-fg-muted">{s.description || s.study.pacing.summary}</p>
                         </div>

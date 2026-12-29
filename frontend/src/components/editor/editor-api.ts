@@ -59,10 +59,11 @@ export const editorApi = {
   },
 
   profiles: () => api<{ perfiles: EditProfile[] }>('/api/editor/profiles').then((d) => d.perfiles),
-  createProfile: (p: ProfileInput) =>
-    api<{ perfil: EditProfile }>('/api/editor/profiles', { method: 'POST', ...json(p) }).then((d) => d.perfil),
-  updateProfile: (id: string, p: ProfileInput) =>
-    api<{ perfil: EditProfile }>(`/api/editor/profiles/${id}`, { method: 'PUT', ...json(p) }).then((d) => d.perfil),
+  profilesWithScope: () => api<{ perfiles: EditProfile[]; nubeDisponible: boolean }>('/api/editor/profiles'),
+  createProfile: (p: ProfileInput, ambito?: 'local' | 'nube') =>
+    api<{ perfil: EditProfile }>('/api/editor/profiles', { method: 'POST', ...json({ ...p, ...(ambito ? { ambito } : {}) }) }).then((d) => d.perfil),
+  updateProfile: (id: string, p: ProfileInput, ambito?: 'local' | 'nube') =>
+    api<{ perfil: EditProfile }>(`/api/editor/profiles/${id}`, { method: 'PUT', ...json({ ...p, ...(ambito ? { ambito } : {}) }) }).then((d) => d.perfil),
   deleteProfile: (id: string) => api<{ ok: boolean }>(`/api/editor/profiles/${id}`, { method: 'DELETE' }),
 
   env: (detectar = false) => api<{ estado: EnvStatus; instalaciones: InstallJob[]; claude: ClaudeToolbox | null }>(`/api/editor/env${detectar ? '?detectar=1' : ''}`),
@@ -87,20 +88,21 @@ export const editorApi = {
     api<{ edicion: EditProject }>('/api/editor/projects', { method: 'POST', ...json(meta) }).then((d) => d.edicion),
 
   editingStyles: () =>
-    api<{ styles: EditingStyle[]; compartido: boolean; aviso: string | null; ytdlpDisponible: boolean }>('/api/editor/editing-styles'),
-  extractEditingStyleFromFile: (file: File, opts: { name?: string; brandId?: string } = {}) => {
+    api<{ styles: EditingStyle[]; compartido: boolean; aviso: string | null; ytdlpDisponible: boolean; nubeDisponible: boolean }>('/api/editor/editing-styles'),
+  extractEditingStyleFromFile: (file: File, opts: { name?: string; brandId?: string; ambito?: 'local' | 'nube' } = {}) => {
     const form = new FormData();
     form.append('video', file);
     if (opts.name?.trim()) form.append('name', opts.name.trim());
     if (opts.brandId?.trim()) form.append('brandId', opts.brandId.trim());
+    if (opts.ambito) form.append('ambito', opts.ambito);
     return api<{ style: EditingStyle }>('/api/editor/editing-styles/extract', { method: 'POST', body: form }).then((d) => d.style);
   },
-  extractEditingStyleFromUrl: (url: string, opts: { name?: string; brandId?: string } = {}) =>
+  extractEditingStyleFromUrl: (url: string, opts: { name?: string; brandId?: string; ambito?: 'local' | 'nube' } = {}) =>
     api<{ style: EditingStyle }>('/api/editor/editing-styles/extract', {
       method: 'POST',
-      ...json({ url: url.trim(), ...(opts.name?.trim() ? { name: opts.name.trim() } : {}), ...(opts.brandId?.trim() ? { brandId: opts.brandId.trim() } : {}) }),
+      ...json({ url: url.trim(), ...(opts.name?.trim() ? { name: opts.name.trim() } : {}), ...(opts.brandId?.trim() ? { brandId: opts.brandId.trim() } : {}), ...(opts.ambito ? { ambito: opts.ambito } : {}) }),
     }).then((d) => d.style),
-  updateEditingStyle: (id: string, patch: { name?: string; description?: string; brandId?: string | null }) =>
+  updateEditingStyle: (id: string, patch: { name?: string; description?: string; brandId?: string | null; ambito?: 'local' | 'nube' }) =>
     api<{ style: EditingStyle }>(`/api/editor/editing-styles/${encodeURIComponent(id)}`, { method: 'PATCH', ...json(patch) }).then((d) => d.style),
   deleteEditingStyle: (id: string) =>
     api<{ ok: boolean }>(`/api/editor/editing-styles/${encodeURIComponent(id)}`, { method: 'DELETE' }),

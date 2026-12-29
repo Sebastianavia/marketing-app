@@ -17,6 +17,7 @@ import {
 import { editorApi, toInput } from './editor-api';
 import { LookDots, LookPreview } from './LookPreview';
 import { DocumentTemplateModal } from './DocumentTemplateModal';
+import { ScopeBadge, ScopePicker, type Ambito } from './ScopePicker';
 
 /**
  * Biblioteca de perfiles de edición ("tu marca"): todo lo que se repite en cada video
@@ -48,6 +49,28 @@ export function ProfilesPanel({ perfiles, onChanged, initialId, musica, onMusicR
     };
   }, []);
   const brandsOf = (id: string) => marcas.filter((m) => m.estado === 'activa' && m.perfilId === id).map((m) => m.nombre);
+
+  // Dónde se guarda cada estilo (solo este PC o compartido); lo elegido para el que se está editando/creando
+  const [nubeDisponible, setNubeDisponible] = useState(false);
+  const [scopeDraft, setScopeDraft] = useState<Record<string, Ambito>>({});
+  useEffect(() => {
+    let alive = true;
+    editorApi
+      .profilesWithScope()
+      .then((d) => alive && setNubeDisponible(Boolean(d.nubeDisponible)))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const scopeKey = selectedId ?? '';
+  const scope: Ambito = scopeDraft[scopeKey] ?? (selected?.ambito as Ambito | undefined) ?? 'local';
+  const scopeBar = (
+    <div className="rounded-xl border border-line bg-surface p-3">
+      <p className="mb-1.5 text-[12px] font-medium text-fg">Dónde se guarda este estilo</p>
+      <ScopePicker value={scope} onChange={(v) => setScopeDraft((d) => ({ ...d, [scopeKey]: v }))} nubeDisponible={nubeDisponible} que="el estilo" />
+    </div>
+  );
 
   const [draftSeed, setDraftSeed] = useState<ProfileInput | null>(null);
   const [refNote, setRefNote] = useState<string | null>(null);
@@ -125,7 +148,9 @@ export function ProfilesPanel({ perfiles, onChanged, initialId, musica, onMusicR
           >
             <LookDots look={p} />
             <span className="min-w-0">
-              <span className="block truncate text-[13px] font-medium text-fg">{p.nombre}</span>
+              <span className="flex items-center gap-1.5 text-[13px] font-medium text-fg">
+                <span className="truncate">{p.nombre}</span> <ScopeBadge ambito={p.ambito} />
+              </span>
               <span className="line-clamp-2 text-[11px] text-fg-subtle">{p.descripcion || 'Sin descripción'}</span>
               {brandsOf(p.id).length > 0 && <span className="mt-0.5 block text-[10px] font-medium text-accent">Marca: {brandsOf(p.id).join(', ')}</span>}
             </span>
@@ -164,28 +189,33 @@ export function ProfilesPanel({ perfiles, onChanged, initialId, musica, onMusicR
       </aside>
 
       {selectedId === 'new' && draftSeed ? (
-        <ProfileForm
+        <div className="min-w-0 space-y-3">
+          {scopeBar}
+          <ProfileForm
           key={`new-${draftSeed.nombre}-${refNote ?? ''}`}
           initial={draftSeed}
           note={refNote}
           musica={musica}
           onMusicRefresh={onMusicRefresh}
           onSave={async (input) => {
-            const created = await editorApi.createProfile(input);
+            const created = await editorApi.createProfile(input, scope);
             const list = await editorApi.profiles();
             onChanged(list, created.id);
             setSelectedId(created.id);
           }}
           onCancel={() => setSelectedId(perfiles[0]?.id ?? null)}
         />
+        </div>
       ) : selected ? (
-        <ProfileForm
+        <div className="min-w-0 space-y-3">
+          {scopeBar}
+          <ProfileForm
           key={selected.id + selected.actualizado}
           initial={toInput(selected)}
           musica={musica}
           onMusicRefresh={onMusicRefresh}
           onSave={async (input) => {
-            await editorApi.updateProfile(selected.id, input);
+            await editorApi.updateProfile(selected.id, input, scope);
             onChanged(await editorApi.profiles(), selected.id);
           }}
           onDuplicate={() => startNew(selected)}
@@ -196,6 +226,7 @@ export function ProfilesPanel({ perfiles, onChanged, initialId, musica, onMusicR
             setSelectedId(list[0]?.id ?? null);
           }}
         />
+        </div>
       ) : (
         <div className="flex items-center justify-center rounded-xl border border-dashed border-line p-12 text-[13px] text-fg-subtle">
           Elige un estilo o crea uno nuevo.

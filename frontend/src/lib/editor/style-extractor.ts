@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { assertScope, type Ambito } from './shared-doc';
 import fsSync from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
@@ -267,7 +268,11 @@ export async function extractEditingStyle(input: {
   url?: string;
   customName?: string;
   brandId?: string;
+  /** Dónde guardarlo: solo este PC o compartido en la nube. */
+  ambito?: Ambito;
 }): Promise<EditingStyle> {
+  // Antes de gastar tiempo extrayendo: la nube debe estar disponible si se pidió
+  if (input.ambito) assertScope(input.ambito);
   if (!input.file && !input.url?.trim()) {
     throw new EditingStyleError('Proporciona un archivo de video o pega un enlace para extraer el estilo.');
   }
@@ -379,6 +384,7 @@ export async function extractEditingStyle(input: {
       name: input.customName?.trim() || object.name,
       description: object.description,
       brandId: input.brandId,
+      ambito: input.ambito,
       source,
       study: object.study,
       metrics,

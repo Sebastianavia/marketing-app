@@ -9,10 +9,11 @@ export const dynamic = 'force-dynamic';
 /** Lista todos los estilos de edición extraídos y si `yt-dlp` está disponible para enlaces sociales. */
 export async function GET() {
   try {
-    const [{ styles, compartido, aviso }, ytdlp] = await Promise.all([listEditingStyles(), resolveYtDlp()]);
+    const [{ styles, compartido, aviso, nubeDisponible }, ytdlp] = await Promise.all([listEditingStyles(), resolveYtDlp()]);
     return NextResponse.json({
       styles,
       compartido,
+      nubeDisponible,
       aviso: aviso ?? null,
       ytdlpDisponible: Boolean(ytdlp),
     });

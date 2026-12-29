@@ -1,14 +1,15 @@
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { getSettings } from '@/lib/data/settings';
-import { sharedDoc } from './shared-doc';
+import { assertScope, cloudReady, scopedDocs, type Ambito } from './shared-doc';
 import type { EditProject } from './types';
 
 /**
  * Módulo "Estilos de Edición":
- * Perfiles de dirección/edición extraídos de videos de referencia (archivo local o enlace)
- * y compartidos en R2 (`_lulo/estilos-edicion.json`) con copia local en `<datos>/editing-styles.json`.
- * Sin R2 configurado funciona 100% en local sin dependencias ni costos extra.
+ * Perfiles de dirección/edición extraídos de videos de referencia (archivo local o enlace).
+ * Cada estilo vive donde la persona elige (`ambito`): «nube» = compartido en R2 (`_lulo/estilos-edicion.json`,
+ * copia en `<datos>/editing-styles.json`) o «local» = solo este PC (`<datos>/editing-styles-locales.json`).
+ * Sin R2 configurado todo es local (en `editing-styles.json`, como antes).
  */
 
 export const EDITING_STYLE_MODES = ['manual', 'auto', 'none'] as const;
@@ -125,6 +126,8 @@ export interface EditingStyle {
   createdAt: string;
   updatedAt: string;
   createdBy?: string;
+  /** Dónde vive (se calcula al leer, no se guarda). */
+  ambito?: Ambito;
 }
 
 interface EditingStylesBook {
@@ -147,18 +150,41 @@ export const EditingStylePatchSchema = z.object({
   description: z.string().trim().max(400).optional(),
   brandId: z.string().trim().max(80).nullable().optional(),
   study: EditingStyleStudySchema.optional(),
+  /** Moverlo a «local» (solo este PC) o a la «nube» (compartido). */
+  ambito: z.enum(['local', 'nube']).optional(),
 });
 
-const store = sharedDoc<EditingStylesBook>('_lulo/estilos-edicion.json', 'editing-styles.json', () => ({
+const docs = scopedDocs<EditingStylesBook>('_lulo/estilos-edicion.json', 'editing-styles.json', 'editing-styles-locales.json', () => ({
   version: 0,
   updatedAt: new Date().toISOString(),
   styles: [],
 }));
 
-export async function listEditingStyles(): Promise<{ styles: EditingStyle[]; compartido: boolean; aviso?: string }> {
-  const { data, compartido, aviso } = await store.load();
-  const styles = [...(data.styles ?? [])].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return { styles, compartido, aviso };
+const strip = (s: EditingStyle): EditingStyle => {
+  const { ambito: _a, ...rest } = s;
+  void _a;
+  return rest;
+};
+
+export async function listEditingStyles(): Promise<{ styles: EditingStyle[]; compartido: boolean; aviso?: string; nubeDisponible: boolean }> {
+  const out: EditingStyle[] = [];
+  let compartido = false;
+  let aviso: string | undefined;
+  for (const { ambito, doc } of docs.all()) {
+    const r = await doc.load();
+    if (ambito === 'nube') {
+      compartido = r.compartido;
+      aviso = r.aviso;
+    } else if (!cloudReady()) aviso = r.aviso;
+    for (const st of r.data.styles ?? []) if (!out.some((x) => x.id === st.id)) out.push({ ...st, ambito });
+  }
+  out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return { styles: out, compartido, aviso, nubeDisponible: cloudReady() };
+}
+
+/** Ámbito donde está guardado un estilo (o null). */
+async function scopeOf(id: string): Promise<Ambito | null> {
+  return (await listEditingStyles()).styles.find((s) => s.id === id)?.ambito ?? null;
 }
 
 export async function getEditingStyle(id: string): Promise<EditingStyle | null> {
@@ -173,7 +199,11 @@ export async function saveEditingStyle(input: {
   source: EditingStyle['source'];
   study: EditingStyleStudy;
   metrics: EditingStyleTechnicalMetrics;
+  /** Dónde guardarlo. Vacío = nube si está configurada (como antes), si no local. */
+  ambito?: Ambito;
 }): Promise<EditingStyle> {
+  const ambito: Ambito = input.ambito ?? (cloudReady() ? 'nube' : 'local');
+  assertScope(ambito);
   const cleanName = input.name.trim().slice(0, 80);
   if (!cleanName) throw new EditingStyleError('El nombre del estilo es obligatorio.');
   const who = (await getSettings().catch(() => ({ personName: '' }))).personName?.trim() || '';
@@ -190,11 +220,11 @@ export async function saveEditingStyle(input: {
     updatedAt: now,
     ...(who ? { createdBy: who } : {}),
   };
-  await store.update((d) => {
+  await docs.of(ambito).update((d) => {
     d.styles = [created, ...(d.styles ?? [])];
     d.updatedAt = now;
   });
-  return created;
+  return { ...created, ambito };
 }
 
 export async function updateEditingStyle(id: string, patch: z.infer<typeof EditingStylePatchSchema>): Promise<EditingStyle> {
@@ -202,7 +232,11 @@ export async function updateEditingStyle(id: string, patch: z.infer<typeof Editi
   if (!valid.success) throw new EditingStyleError('Datos del estilo no válidos.');
   const p = valid.data;
   const now = new Date().toISOString();
-  const { result } = await store.update((d) => {
+  const from = await scopeOf(id);
+  if (!from) throw new EditingStyleError('No existe ese estilo de edición.', 404);
+  if (p.ambito && p.ambito !== from) await moveStyle(id, from, p.ambito);
+  const where = p.ambito ?? from;
+  const { result } = await docs.of(where).update((d) => {
     const idx = (d.styles ?? []).findIndex((x) => x.id === id);
     if (idx === -1) return null;
     const cur = d.styles[idx];
@@ -220,12 +254,30 @@ export async function updateEditingStyle(id: string, patch: z.infer<typeof Editi
     return next;
   });
   if (!result) throw new EditingStyleError('No existe ese estilo de edición.', 404);
-  return result;
+  return { ...result, ambito: where };
+}
+
+/** Pasa un estilo de un ámbito al otro (primero lo copia, luego lo quita del origen). */
+async function moveStyle(id: string, from: Ambito, to: Ambito) {
+  assertScope(to);
+  const { data } = await docs.of(from).load();
+  const st = (data.styles ?? []).find((x) => x.id === id);
+  if (!st) throw new EditingStyleError('No existe ese estilo de edición.', 404);
+  await docs.of(to).update((d) => {
+    d.styles = [strip(st), ...(d.styles ?? []).filter((x) => x.id !== id)];
+    d.updatedAt = new Date().toISOString();
+  });
+  await docs.of(from).update((d) => {
+    d.styles = (d.styles ?? []).filter((x) => x.id !== id);
+    d.updatedAt = new Date().toISOString();
+  });
 }
 
 export async function deleteEditingStyle(id: string): Promise<void> {
   const now = new Date().toISOString();
-  const { result } = await store.update((d) => {
+  const where = await scopeOf(id);
+  if (!where) throw new EditingStyleError('No existe ese estilo de edición.', 404);
+  const { result } = await docs.of(where).update((d) => {
     const before = (d.styles ?? []).length;
     d.styles = (d.styles ?? []).filter((x) => x.id !== id);
     d.updatedAt = now;
@@ -263,7 +315,9 @@ export async function recordStyleLearning(
     quien: input.quien?.trim().slice(0, 60) || 'Claude',
   };
 
-  const { result } = await store.update((d) => {
+  const where = await scopeOf(id);
+  if (!where) throw new EditingStyleError('No existe ese estilo de edición.', 404);
+  const { result } = await docs.of(where).update((d) => {
     const idx = (d.styles ?? []).findIndex((x) => x.id === id);
     if (idx === -1) return null;
     const cur = d.styles[idx];
